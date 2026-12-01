@@ -1,4 +1,4 @@
-.PHONY: build test race vet check cross-build
+.PHONY: build test race vet check cross-build browser-self-check browser
 
 LDFLAGS ?= -s -w
 
@@ -16,6 +16,15 @@ vet:
 
 check: vet test race
 	python3 scripts/check_distribution.py --staged
+
+browser-self-check:
+	python3 scripts/verify_browser.py --self-check
+
+# Optional Headless Chrome acceptance pass over original synthetic fixtures.
+# Never part of `make check`: no browser is required to build or test deepread.
+browser:
+	go run ./internal/testkit/synthbook -o dist/synth
+	python3 scripts/verify_browser.py --html dist/synth/export/translated.html --html dist/synth/export/original.html --html dist/synth/export/bilingual.html --html dist/synth/export/nojs.html --no-js
 
 cross-build:
 	mkdir -p dist
