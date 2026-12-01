@@ -13,12 +13,12 @@ var (
 	purityCodeSpanRE = regexp.MustCompile("`[^`\\n]*`")
 	purityURLRE      = regexp.MustCompile(`(?i)(?:https?://|www\.)\S+|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}`)
 	purityGlossRE    = regexp.MustCompile(`\p{Han}[^()（）\n]{0,100}[（(][^()（）\n]{0,160}[）)]`)
-	purityMixedRE    = regexp.MustCompile(`(?:\p{Han}[\s\p{P}]*([A-Za-z][A-Za-z0-9-]*)|([A-Za-z][A-Za-z0-9-]*)[\s\p{P}]*\p{Han})`)
+	purityMixedRE    = regexp.MustCompile(`(?:\p{Han}[\s\p{Zs}\p{P}]*([A-Za-z][A-Za-z0-9-]*)|([A-Za-z][A-Za-z0-9-]*)[\s\p{Zs}\p{P}]*\p{Han})`)
 	// A number followed by a Latin word inside Chinese prose is the canonical
-	// half-translation shape ("20 million credits"): the Latin word is separated
-	// from the Han text by digits and spaces, so the adjacency rule above never
-	// sees it.
-	purityDigitPhraseRE = regexp.MustCompile(`[0-9][0-9.,_]*\s+([A-Za-z][A-Za-z0-9-]*)`)
+	// half-translation shape ("20 million credits", including NBSP or glued
+	// digits): the Latin word is separated from the Han text by digits and
+	// optional Unicode spaces, so the adjacency rule above never sees it.
+	purityDigitPhraseRE = regexp.MustCompile(`[0-9][0-9.,_]*[\s\p{Zs}]*([A-Za-z][A-Za-z0-9-]*)`)
 	purityHanRE         = regexp.MustCompile(`\p{Han}`)
 )
 

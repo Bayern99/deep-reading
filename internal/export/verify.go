@@ -666,11 +666,6 @@ func buildReviewBinding(docPath string, record review.Record, requireApproved bo
 	}, nil
 }
 
-// verifyRenderedAbove is intentionally absent: the book-level review-record
-// placeholder protocol was removed in favor of the per-chapter
-// .deepread/review-record.json single source of truth, which
-// chapterReviewBindings loads for every chapter.
-
 // verifyRendered runs every final-output check against one rendered document.
 func verifyRendered(rendered []byte, scope verifyScope) (VerifyReport, error) {
 	scan, err := scanRenderedHTML(string(rendered), scope)
@@ -999,7 +994,7 @@ func (s *htmlScan) inProseSurface() bool {
 func proseSurfaceClass(class string) bool {
 	for _, name := range strings.Fields(class) {
 		switch name {
-		case "dr-sec-prose", "dr-face-read", "dr-orig", "dr-translated", "dr-orig-full", "dr-orig-inline", "dr-preview", "dr-quote":
+		case "dr-sec-prose", "dr-face-read", "dr-orig", "dr-translated", "dr-orig-full", "dr-orig-inline", "dr-preview":
 			return true
 		}
 		if strings.HasPrefix(name, "dr-orig-") || strings.HasPrefix(name, "dr-translated-") {

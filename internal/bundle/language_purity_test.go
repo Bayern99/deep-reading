@@ -13,6 +13,8 @@ func TestUnglossedLowercaseLatinCatchesDigitSeparatedEnglish(t *testing.T) {
 		want string
 	}{
 		{"经审阅的承诺总额为 20 million credits。", "million"},
+		{"经审阅的承诺总额为 20\u00a0million credits。", "million"},
+		{"经审阅的承诺总额为 20million credits。", "million"},
 		{"样本在 2025 recorded revenue。", "recorded"},
 		{"这段中文已经完全翻译，没有英文残留。", ""},
 		{"约 120 km 的河段在 2026 年 Q3 被封闭。", ""},
