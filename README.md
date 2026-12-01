@@ -290,7 +290,10 @@ hand-typed for a routine diagram.
   compiles to a 100% catalog-compatible fallback (a multi-column table or the original image), so
   `Mark Go Go` compatibility is unchanged and a `--compat-upstream` export keeps the pure v3 face.
 - **`deepread verify` re-measures every delivered `<svg>` figure** from the HTML itself
-  (`figure-geometry`), so a tampered or hand-edited page fails publication with the same codes.
+  (`figure-geometry`), re-validates every scoped Art stylesheet and hit plate against the same
+  allowlists (`declarative-signal-integrity`), and refuses any delivered subresource that would load a
+  remote origin (`offline-resource-integrity`), so a tampered or hand-edited page fails publication with
+  the same codes.
 
 ### Declarative interactions, per-view islands, and the scoped Art primitive
 
@@ -328,15 +331,30 @@ other past the 64-combination cap. A single view that still exceeds the cap degr
 completely readable render with a `REACTIVE_STATE_EXPLOSION` warning.
 
 `art` is the one custom graphic primitive, and it is gated hard. A host authors an inert SVG fragment
-plus CSS rules that Go scopes to the figure container (`#<fig-id> ...`), a decorative alignment grid
-computed in Go, and Go-measured `<text>` placement through the same geometry checker as every other
-figure. Anything else is rejected at compile time: `url(...)` beyond a same-document fragment,
-`@import`, `<image>`/`xlink:href`/`<use>`, `<script>`, `<style>`, `<foreignObject>`, `on*` handlers,
-`style=""`, `javascript:` and `expression()` (`ART_UNSAFE_SVG`, `ART_UNSAFE_CSS`), plus any factual text
-run with a number and no live claim binding (`ART_UNBOUND_FACT`) or overflowing / sub-12px type
-(`SVG_TEXT_OVERFLOW`, `SVG_FONT_TOO_SMALL`). `Art` compiles into a valid v3 fallback (a faithful table of
+plus CSS rules that Go scopes to the figure container, a decorative alignment grid computed in Go, and
+Go-measured `<text>` placement through the same geometry checker as every other figure. Anything else is
+rejected at compile time: `url(...)` beyond a same-document fragment, `@import`,
+`<image>`/`xlink:href`/`<use>`, `<script>`, `<style>`, `<foreignObject>`, `on*` handlers, `style=""`,
+`javascript:`, `expression()`, and any `scale()`/`matrix()` transform (`ART_UNSAFE_SVG`,
+`ART_UNSAFE_CSS`), plus any factual run with a number and no live claim binding (`ART_UNBOUND_FACT`) or
+overflowing / sub-12px type (`SVG_TEXT_OVERFLOW`, `SVG_FONT_TOO_SMALL`).
+
+Scoped CSS is a strict allowlist, not a blocklist. A rule may only set the SVG presentation properties
+(`fill`, `stroke`, `opacity`, `font-weight`, `letter-spacing`, `text-anchor`, `rx`/`ry`, …) with a hex
+color, a keyword, a plain number, or a documented `var(--token)`; `font-size`, `display`, `visibility`,
+`position`, `content`, `transform`, and every function other than a numeric `rgb()`/`hsl()` are
+refused. A selector is exactly `#<fig-id>` plus descendant spaces, allowlisted SVG tags, `.class`,
+`[data-…]`, and `:hover`/`:focus`/`:focus-visible`/`:active` — so scoped CSS cannot escape the figure
+and hide the book. A factual number is recognised in any script (ASCII, `４２％`, `五十`, `四成`) and in
+`<desc>`/`aria-label` too, authored ids are namespaced with the figure id, and the delivered stylesheet
+plus hit-plate nesting are re-validated by `deepread verify` (`ART_UNSAFE_CSS`, `ART_UNSAFE_SVG`). `Art` compiles into a valid v3 fallback (a faithful table of
 its bound facts), and `--disable-art` keeps that v3 fallback instead of the custom figure, so an operator
 can drop the primitive cleanly if blind evaluation finds it adds no review gain over `Plot`/`Diagram`.
+
+A delivery is one offline file, so no media, frame, stylesheet, or `<use>` may load a remote origin: a
+remote image reference is neutralized to its alt text and `deepread verify` reports
+`EXTERNAL_RESOURCE_FORBIDDEN` for any delivered subresource that would leave the file (prose hyperlinks
+keep their external `href`).
 
 `EXPRESSION_LANG_MISSING` is what stops a silent language fallback: when `zh-CN` is declared (or is
 the requested formal target), every expression — claim, caveat, calculation, assumption, relation,
@@ -415,7 +433,7 @@ records seven editorial decisions, validated deterministically in Go (exit `3`, 
 | `readerQuestions` | the questions this chapter answers | `DESIGN_BRIEF_INCOMPLETE` |
 | `genre` | `investigative_dossier` · `policy_analysis` · `science_explainer` · `profile_obituary` · `field_report` · `data_brief` | `DESIGN_BRIEF_INCOMPLETE` |
 | `spine` | the narrative argument shape (string or summary/beats) + fingerprint | `DESIGN_BRIEF_INCOMPLETE` |
-| `signature` | `kind` + **live `boundClaimIds`** (mandatory when a review record exists) | `SIGNATURE_UNBOUND_CLAIM` |
+| `signature` | `kind` + **live `boundClaimIds`** (mandatory; a flagship chapter without `.deepread/review-record.json` may not declare them) | `SIGNATURE_UNBOUND_CLAIM` |
 | `rhythm` | section pacing / cadence plan | `DESIGN_BRIEF_INCOMPLETE` |
 | `artDirection` | bounded chapter tokens: `paper` · `surface` · `ink` · `muted` · `accent` · `accentSoft` · `density` · `voice` · `headerStyle` | `THEME_CONTRAST_TOO_LOW`, `INVALID_THEME_TOKEN` |
 | `avoid` | the anti-patterns this piece rejects | `DESIGN_BRIEF_INCOMPLETE` |

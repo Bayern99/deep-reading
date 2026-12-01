@@ -9,6 +9,7 @@ import (
 
 	"deepread/internal/design"
 	"deepread/internal/export"
+	"deepread/internal/review"
 	"deepread/internal/testkit"
 )
 
@@ -59,6 +60,20 @@ func cliDesignBook(t *testing.T, twinned bool) *testkit.Fixture {
 	plan := testkit.ConfirmReadingPlan(fixture, func(string) string { return testkit.TierFull })
 	if err := testkit.WriteReadingPlan(fixture.BookDir, plan); err != nil {
 		t.Fatalf("confirm CLI design plan: %v", err)
+	}
+	// A flagship brief may only declare claim ids its reviewed record carries, so
+	// every fixture chapter is reviewed before a brief names one.
+	for _, chapter := range fixture.Chapters {
+		record := review.Record{
+			SchemaVersion: review.SchemaVersion,
+			ChapterID:     chapter.Slug,
+			Claims: []review.Claim{{
+				ID: "c-1", Kind: review.KindReported, Meaning: review.Meaning{Subject: "经审阅的合成主张"},
+			}},
+		}
+		if err := review.Save(chapter.DocPath, record); err != nil {
+			t.Fatalf("write CLI design review record: %v", err)
+		}
 	}
 	return fixture
 }
@@ -130,6 +145,17 @@ func TestCLIReviewSheetBothFlagForms(t *testing.T) {
 		cliBrief(design.GenreFieldReport, "a place, an observation, a limit", "comparison_table", "#4f687d")); err != nil {
 		t.Fatal(err)
 	}
+	// The review sheet compiles every delivered chapter, so each briefed chapter
+	// carries a reviewed, approved record for the design surface it just declared.
+	for _, chapter := range fixture.Chapters {
+		brief, found, err := design.Load(chapter.DocPath)
+		if err != nil || !found {
+			t.Fatalf("load CLI brief: found=%v err=%v", found, err)
+		}
+		if err := testkit.AttachBriefedReviewRecord(chapter, "c-1", "zh-CN", brief.PresentationSurface()); err != nil {
+			t.Fatalf("attach CLI briefed record: %v", err)
+		}
+	}
 	outA := filepath.Join(t.TempDir(), "sheet-a.html")
 	raw := mustRun(t, "", "export", "--review-sheet", fixture.BookDir, "--mode", "translated", "--lang", "zh-CN", "-o", outA)
 	var result export.ReviewSheetResult
@@ -165,6 +191,9 @@ func TestCLIThemeContrastRejectsWithExit3(t *testing.T) {
 	brief.ArtDirection = &design.ArtDirection{Paper: "#ffffff", Ink: "#bbbbbb", Muted: "#cccccc", Accent: "#dddddd"}
 	if err := design.Save(fixture.Chapters[0].DocPath, brief); err != nil {
 		t.Fatal(err)
+	}
+	if err := testkit.AttachBriefedReviewRecord(fixture.Chapters[0], "c-1", "zh-CN", brief.PresentationSurface()); err != nil {
+		t.Fatalf("attach CLI briefed record: %v", err)
 	}
 	_, stderr, code := runCLI(t, "", "export", "--book", fixture.BookDir, "--mode", "translated", "--lang", "zh-CN", "-o", filepath.Join(t.TempDir(), "bad.html"))
 	if code != 3 {

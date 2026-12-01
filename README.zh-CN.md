@@ -239,7 +239,7 @@ deepread review revise   <doc.md> --patch-file <file|-> [--lang <bcp47>] [--msg-
 - **几何被测量。** 每张编译后的图形在导出前按 360px 与 390px 复检：`SVG_TEXT_OVERFLOW`、`SVG_TEXT_OVERLAP`、`SVG_FONT_TOO_SMALL`（等效字号低于 12px）、`SVG_LOW_CONTRAST`（WCAG AA）、`SVG_TOUCH_TARGET_TOO_SMALL`（低于 44px）。图形必须声明窄屏策略（`reflow`、`vertical`、`scroll_with_overview`、`summary_expand`），600px 宽的响应式图形无法把 7px 字号塞进交付。
 - **图由本仓库布局。** 确定性分层布局（环检测、拓扑分层、重心法减少交叉、按测量放置节点与关系标签、独立反馈车道保留每条环边）——EPL-2.0 的 `elk-go` 移植被明确拒绝。声明了流量的 `flow` 图必须守恒（`FLOW_NOT_CONSERVED`）。
 - **一份记录，两种输出。** 富 HTML 渲染测量后的图形、忠实指标表、本地化标注图例与其旁的强制限定；v3 侧车编译成 100% 目录兼容的回退（多列表格或原图），`Mark Go Go` 兼容性不变，`--compat-upstream` 导出仍保持纯 v3 面。
-- **`deepread verify` 会从 HTML 本身重新测量每张 `<svg>` 图形**（`figure-geometry`），被篡改或手改过的页面会以同样的代码被拒绝发布。
+- **`deepread verify` 会从 HTML 本身重新测量每张 `<svg>` 图形**（`figure-geometry`），用同一套白名单重新校验每份作用域 Art 样式表与命中板（`declarative-signal-integrity`），并拒绝任何会加载远程来源的交付子资源（`offline-resource-integrity`、`EXTERNAL_RESOURCE_FORBIDDEN`），被篡改或手改过的页面会以同样的代码被拒绝发布。
 
 ### 声明式交互、按视图拆分的孤岛与受限自绘原语 Art
 
@@ -255,7 +255,11 @@ deepread review revise   <doc.md> --patch-file <file|-> [--lang <bcp47>] [--msg-
 
 响应式 `Source` 孤岛按视图拆分：维度按其真正影响的子区域与动作分组，因此同一个 `Source` 内两个互相独立的响应式视图不会再互相乘到 64 种状态上限之外；若单个视图仍然超限，则降级为静态且完全可读的渲染并给出 `REACTIVE_STATE_EXPLOSION` 警告。
 
-`art` 是唯一的自绘图形原语，门禁很硬。宿主撰写惰性 SVG 片段加 CSS 规则，Go 把规则严格限定在图形容器内（`#<fig-id> ...`），按需生成由 Go 计算的装饰对齐网格，并复用与其他图形相同的几何检查器测量 `<text>` 位置。其余一律在编译期拒绝：除同文档片段外的 `url(...)`、`@import`、`<image>`/`xlink:href`/`<use>`、`<script>`、`<style>`、`<foreignObject>`、`on*` 事件属性、`style=""`、`javascript:` 与 `expression()`（`ART_UNSAFE_SVG`、`ART_UNSAFE_CSS`），以及任何带数字却没有绑定现存主张的事实文本（`ART_UNBOUND_FACT`），或溢出／等效字号低于 12px 的文本（`SVG_TEXT_OVERFLOW`、`SVG_FONT_TOO_SMALL`）。`Art` 编译成合法的 v3 回退（其绑定事实的忠实表格）；`--disable-art` 保留该 v3 回退而不呈现自绘图，因此若盲评认为它相对 `Plot`/`Diagram` 没有带来审阅增益，运营方可以干净地关掉这个原语。
+`art` 是唯一的自绘图形原语，门禁很硬。宿主撰写惰性 SVG 片段加 CSS 规则，Go 把规则严格限定在图形容器内（`#<fig-id> ...`），按需生成由 Go 计算的装饰对齐网格，并复用与其他图形相同的几何检查器测量 `<text>` 位置。其余一律在编译期拒绝：除同文档片段外的 `url(...)`、`@import`、`<image>`/`xlink:href`/`<use>`、`<script>`、`<style>`、`<foreignObject>`、`on*` 事件属性、`style=""`、`javascript:`、`expression()`，以及任何 `scale()`/`matrix()` 变换（`ART_UNSAFE_SVG`、`ART_UNSAFE_CSS`），以及任何带数字却没有绑定现存主张的事实文本（`ART_UNBOUND_FACT`），或溢出／等效字号低于 12px 的文本（`SVG_TEXT_OVERFLOW`、`SVG_FONT_TOO_SMALL`）。
+
+作用域 CSS 是严格白名单而非黑名单：只能设置 SVG 呈现属性（`fill`、`stroke`、`opacity`、`font-weight`、`letter-spacing`、`text-anchor`、`rx`/`ry` 等），值只能是十六进制颜色、关键字、纯数字或已登记的 `var(--token)`；`font-size`、`display`、`visibility`、`position`、`content`、`transform`，以及除数值型 `rgb()`/`hsl()` 之外的所有函数都会被拒绝。选择器只能是 `#<fig-id>` 加后代空格、白名单 SVG 标签、`.class`、`[data-…]` 与 `:hover`/`:focus`/`:focus-visible`/`:active`，因此作用域 CSS 永远无法逃出图形容器去隐藏整本书。任意文字系统里的数字（ASCII、`４２％`、`五十`、`四成`）以及 `<desc>`/`aria-label` 中的数字都算事实，作者 `id` 会加上图形 id 前缀，交付后的样式表与命中板嵌套由 `deepread verify` 重新校验（`ART_UNSAFE_CSS`、`ART_UNSAFE_SVG`）。`Art` 编译成合法的 v3 回退（其绑定事实的忠实表格）；`--disable-art` 保留该 v3 回退而不呈现自绘图，因此若盲评认为它相对 `Plot`/`Diagram` 没有带来审阅增益，运营方可以干净地关掉这个原语。
+
+一份交付就是一个离线文件，因此任何媒体、框架、样式表或 `<use>` 都不得加载远程来源：远程图片会退化为其替代文字，`deepread verify` 对任何会离开文件的子资源报 `EXTERNAL_RESOURCE_FORBIDDEN`（正文超链接仍保留外部 `href`）。
 
 `EXPRESSION_LANG_MISSING` 拦住静默语言回退：当 `zh-CN` 已被声明（或就是请求的正式目标语言）时，每条表述——主张、限定、计算、假设、关系、标题与图注——都必须带该语言。`EXPRESSION_VALUE_MISMATCH` 拦住数字漂移：量化主张的表述若手写数字（没有 `{{value:}}`/`{{calc:}}` 槽位），必须与审阅值一致。
 
@@ -293,7 +297,7 @@ JSON
 | `readerQuestions` | 本章要回答的问题 | `DESIGN_BRIEF_INCOMPLETE` |
 | `genre` | `investigative_dossier` · `policy_analysis` · `science_explainer` · `profile_obituary` · `field_report` · `data_brief` | `DESIGN_BRIEF_INCOMPLETE` |
 | `spine` | 叙事论证形状（字符串或 summary/beats）+ 指纹 | `DESIGN_BRIEF_INCOMPLETE` |
-| `signature` | `kind` + **真实 `boundClaimIds`**（有审读记录时必须存在） | `SIGNATURE_UNBOUND_CLAIM` |
+| `signature` | `kind` + **真实 `boundClaimIds`**（必须有；旗舰章没有 `.deepread/review-record.json` 时不得声明） | `SIGNATURE_UNBOUND_CLAIM` |
 | `rhythm` | 章节节奏 / 段落媒介计划 | `DESIGN_BRIEF_INCOMPLETE` |
 | `artDirection` | 有界章级令牌：`paper` · `surface` · `ink` · `muted` · `accent` · `accentSoft` · `density` · `voice` · `headerStyle` | `THEME_CONTRAST_TOO_LOW`、`INVALID_THEME_TOKEN` |
 | `avoid` | 本篇明确拒绝的反模式 | `DESIGN_BRIEF_INCOMPLETE` |

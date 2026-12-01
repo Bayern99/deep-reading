@@ -917,9 +917,22 @@ func TestPublishKeepsTheExistingPairWhenProvenanceCannotBeWritten(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(provenanceAfter) != string(provenanceBefore) {
+	if string(withoutGeneratedAt(provenanceAfter)) != string(withoutGeneratedAt(provenanceBefore)) {
 		t.Fatalf("the republished provenance is not the deterministic pair of the same input")
 	}
+}
+
+// withoutGeneratedAt blanks the one documented non-deterministic provenance field
+// (the second-resolution export timestamp) so a determinism assertion never
+// depends on two exports landing inside the same wall-clock second.
+func withoutGeneratedAt(raw []byte) []byte {
+	lines := strings.Split(string(raw), "\n")
+	for index, line := range lines {
+		if strings.HasPrefix(strings.TrimSpace(line), `"generatedAt"`) {
+			lines[index] = `  "generatedAt": "",`
+		}
+	}
+	return []byte(strings.Join(lines, "\n"))
 }
 
 // TestVerifyReportsTheRecordedCheckSet pins Nit 3 and Nit 2: the reported check

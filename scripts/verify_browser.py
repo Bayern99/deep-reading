@@ -17,6 +17,9 @@ with --no-js):
   * every visible text node (walked element by element, no `TreeWalker`
     callback, so the scripting-disabled pass can measure too) below 12px,
     and SVG type below 12 effective screen pixels,
+  * the language-branch prose sampled from the delivery's reading face when it
+    ships one, so a dual-face export's pre-rendered GenUI surface cannot make the
+    bilingual co-display check vacuous,
   * WCAG AA contrast with alpha *and* ancestor `opacity` compositing,
   * touch targets below 44x44 CSS pixels (standalone list links are measured,
     inline links inside running prose are not),
@@ -697,11 +700,22 @@ MEASURE_JS = r"""
   });
 
   // Visible prose, used to prove a language switch changed what is read.
+  // Sample the reading face when the delivery carries one: a dual-face export
+  // stacks the pre-rendered GenUI surface beside the reading surface, and only
+  // the reading face is the prose the language mode actually governs.
   const prose = [];
+  const readFace = Array.from(document.querySelectorAll('[data-face-panel="read"]'));
+  const proseScope = readFace.length ? readFace : [document];
+  const proseNodes = [];
+  proseScope.forEach((scope) => {
+    scope.querySelectorAll('article[data-chapter] p, main p, p.dr-reading-block').forEach((paragraph) => {
+      if (!proseNodes.includes(paragraph)) proseNodes.push(paragraph);
+    });
+  });
   // Sample a bounded but representative set: the first six paragraphs can all
   // belong to one branch, which would make the bilingual co-display check
   // vacuous, so keep collecting until both branches are represented.
-  document.querySelectorAll('article[data-chapter] p, main p').forEach((paragraph) => {
+  proseNodes.forEach((paragraph) => {
     if (prose.length >= 24) return;
     if (!visible(paragraph)) return;
     const text = (paragraph.textContent || '').replace(/\s+/g, ' ').trim();

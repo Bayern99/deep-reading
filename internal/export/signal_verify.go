@@ -32,9 +32,16 @@ const (
 
 // forbiddenArtElements never reach a delivery, whatever authored them.
 var forbiddenArtElements = map[string]bool{
-	"script": true, "foreignObject": true, "image": true, "use": true,
-	"iframe": true, "style": true, "a": true,
+	"script": true, "foreignobject": true, "image": true, "use": true,
+	"iframe": true, "style": true, "a": true, "object": true, "embed": true,
 }
+
+// artFactCarrierAttributes carry authored wording outside a text element, so a
+// number there needs the same live claim binding a <text> run needs.
+var artFactCarrierAttributes = []string{"aria-label", "data-label", "title"}
+
+// artFactCarrierElements render authored wording beside the drawing.
+var artFactCarrierElements = map[string]bool{"text": true, "tspan": true, "desc": true}
 
 // signalIntegrityIssues re-reads the delivered document's interaction surface.
 func signalIntegrityIssues(rendered []byte) []VerifyIssue {
@@ -55,8 +62,9 @@ func signalIntegrityIssues(rendered []byte) []VerifyIssue {
 	targets := make([]string, 0, 4)
 	payloads := map[string]bool{}
 	scripts := 0
-	var walk func(node *xhtml.Node, inSVG, inArt bool, figureID string)
-	walk = func(node *xhtml.Node, inSVG, inArt bool, figureID string) {
+	hitPlates := 0
+	var walk func(node *xhtml.Node, inSVG, inArt bool, figureID string, artRoot *xhtml.Node)
+	walk = func(node *xhtml.Node, inSVG, inArt bool, figureID string, artRoot *xhtml.Node) {
 		if node.Type == xhtml.ElementNode {
 			name := strings.ToLower(node.Data)
 			attributes := map[string]string{}
@@ -101,28 +109,15 @@ func signalIntegrityIssues(rendered []byte) []VerifyIssue {
 				inSVG = true
 				if strings.EqualFold(attributes["data-dr-art"], "true") {
 					inArt = true
+					artRoot = node
+					figureID = strings.TrimSpace(attributes["data-dr-figure"])
 				}
 			case "div":
 				if id := attributes["data-evidence-drawer"]; id != "" {
 					drawers[id] = true
 				}
 			}
-			if inSVG && inArt && name == "style" {
-				// A scoped stylesheet is the one authored style surface allowed
-				// inside a custom graphic; it may never load or evaluate anything.
-				css := strings.ToLower(nodeText(node))
-				if strings.Contains(css, "@import") || strings.Contains(css, "expression(") || unsafeSVGValue(css) {
-					issues = append(issues, VerifyIssue{Code: CodeArtUnsafeCSS, ID: figureID,
-						Message: "the delivered custom graphic stylesheet loads or evaluates something",
-						Hint:    "Scoped Art CSS declares plain properties only: no url() beyond a same-document fragment, no @import."})
-				}
-			}
 			if inSVG {
-				if forbiddenArtElements[node.Data] && inArt && figureID != "" && name != "style" {
-					issues = append(issues, VerifyIssue{Code: CodeArtUnsafeSVG, ID: figureID,
-						Message: "the delivered custom graphic carries the forbidden element <" + name + ">",
-						Hint:    "A custom graphic is inert markup only: no script, image, use, style, or foreignObject."})
-				}
 				for key, value := range attributes {
 					if strings.HasPrefix(key, "on") {
 						issues = append(issues, VerifyIssue{Code: CodeArtUnsafeSVG, ID: figureID,
@@ -140,15 +135,65 @@ func signalIntegrityIssues(rendered []byte) []VerifyIssue {
 							Hint:    "Figures are self-contained; remove the external reference."})
 					}
 				}
-				if name == "text" && inArt {
+			}
+			if inArt {
+				// A custom graphic is inert SVG only. Anything in the HTML namespace
+				// inside it means markup or CSS broke out of the figure scope (an
+				// injected <img>, a smuggled <style> sibling, a stray hit plate).
+				if node.Namespace != "svg" {
+					issues = append(issues, VerifyIssue{Code: CodeArtUnsafeSVG, ID: figureID, Mark: name,
+						Message: "a delivered custom graphic carries the non-SVG element <" + name + ">",
+						Hint:    "A custom graphic is inert SVG markup only; an HTML element means the figure scope was broken."})
+				}
+				switch {
+				case name == "style":
+					// The scoped stylesheet is re-validated against the same strict
+					// selector and declaration allowlists the compiler enforces, so a
+					// tampered delivery cannot hide the book or load a resource.
+					for _, issue := range viz.VerifyArtStylesheet(figureID, nodeText(node)) {
+						issues = append(issues, VerifyIssue{Code: issue.Code, ID: figureID, Mark: issue.Mark,
+							Label: issue.Label, Message: issue.Detail, Hint: issue.Hint})
+					}
+				case forbiddenArtElements[name]:
+					issues = append(issues, VerifyIssue{Code: CodeArtUnsafeSVG, ID: figureID,
+						Message: "the delivered custom graphic carries the forbidden element <" + name + ">",
+						Hint:    "A custom graphic is inert markup only: no script, image, use, style, or foreignObject."})
+				}
+				if node != artRoot {
+					for _, carrier := range artFactCarrierAttributes {
+						text := strings.TrimSpace(attributes[carrier])
+						if text == "" || strings.TrimSpace(attributes["data-claim"]) != "" || !viz.HasFactualNumeral(text) {
+							continue
+						}
+						issues = append(issues, VerifyIssue{Code: CodeArtUnboundFact, ID: figureID, Label: text,
+							Message: "a delivered custom graphic prints a number in the " + carrier + " attribute without a live claim binding",
+							Hint:    "Bind the factual wording to a claim id, or remove the number from the custom graphic."})
+					}
+				}
+				// The compiler's own accessible <title> carries the reviewed figure
+				// title, so only authored title/desc/text wording is measured here.
+				textBearing := artFactCarrierElements[name] || (name == "title" && node.Parent != artRoot)
+				if textBearing {
 					text := strings.TrimSpace(nodeText(node))
 					claim := strings.TrimSpace(attributes["data-claim"])
-					if viz.HasDigit(text) && claim == "" {
+					if viz.HasFactualNumeral(text) && claim == "" {
 						issues = append(issues, VerifyIssue{Code: CodeArtUnboundFact, ID: figureID, Label: text,
 							Message: "a delivered SVG text run prints a number without a live claim binding",
 							Hint:    "Bind the factual text to a claim id, or remove the number from the custom graphic."})
 					}
 				}
+				if artHitPlateClass(attributes["class"]) {
+					hitPlates++
+					if node.Namespace != "svg" {
+						issues = append(issues, VerifyIssue{Code: CodeArtUnsafeSVG, ID: figureID, Mark: attributes["data-claim"],
+							Message: "a measured art hit plate sits outside the SVG namespace",
+							Hint:    "Re-export the delivery; the compiler keeps every hit plate inside <svg data-dr-art>."})
+					}
+				}
+			} else if artHitPlateClass(attributes["class"]) {
+				issues = append(issues, VerifyIssue{Code: CodeArtUnsafeSVG, ID: figureID, Mark: attributes["data-claim"],
+					Message: "a measured art hit plate is delivered outside its <svg data-dr-art> ancestor",
+					Hint:    "Re-export the delivery; the compiled wrapper closes after the measured hit plates."})
 			}
 			if target := attributes["data-evidence-target"]; target != "" {
 				targets = append(targets, target)
@@ -179,10 +224,10 @@ func signalIntegrityIssues(rendered []byte) []VerifyIssue {
 			}
 		}
 		for child := node.FirstChild; child != nil; child = child.NextSibling {
-			walk(child, inSVG, inArt, figureID)
+			walk(child, inSVG, inArt, figureID, artRoot)
 		}
 	}
-	walk(doc, false, false, "")
+	walk(doc, false, false, "", nil)
 	for _, target := range targets {
 		if drawers[target] {
 			continue
@@ -228,6 +273,17 @@ func unsafeSVGValue(value string) bool {
 			return true
 		}
 	}
+}
+
+// artHitPlateClass reports whether one delivered element is a measured art hit
+// plate. Every such element must stay inside its <svg data-dr-art> ancestor.
+func artHitPlateClass(class string) bool {
+	for _, name := range strings.Fields(class) {
+		if name == "dr-art-hit" {
+			return true
+		}
+	}
+	return false
 }
 
 func nodeText(node *xhtml.Node) string {

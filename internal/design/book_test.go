@@ -65,6 +65,22 @@ func flagshipPair(t *testing.T, chartChart bool) *testkit.Fixture {
 	if err := testkit.WriteReadingPlan(fixture.BookDir, plan); err != nil {
 		t.Fatalf("confirm reading plan: %v", err)
 	}
+	// A flagship design brief may only declare claim ids its reviewed record
+	// carries: a signature that names a claim no record proves cannot be read as
+	// reviewed. CollectBook only parses the record, so a parseable claim set is
+	// enough here.
+	for _, chapter := range fixture.Chapters {
+		record := review.Record{
+			SchemaVersion: review.SchemaVersion,
+			ChapterID:     chapter.Slug,
+			Claims: []review.Claim{{
+				ID: "c-alpha", Kind: review.KindReported, Meaning: review.Meaning{Subject: "经审阅的合成主张"},
+			}},
+		}
+		if err := review.Save(chapter.DocPath, record); err != nil {
+			t.Fatalf("write fixture review record: %v", err)
+		}
+	}
 	return fixture
 }
 

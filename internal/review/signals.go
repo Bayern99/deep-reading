@@ -198,10 +198,16 @@ func checkSignals(record Record, findings *collector) {
 					"A predict-before-reveal interaction is only allowed when the bound source records the answer; declare answer and answerEvidence.")
 				continue
 			}
-			if _, ok := record.EvidenceForSignalAnswer(signal.AnswerEvidence); !ok {
+			answerEvidence, hasAnswer := record.EvidenceForSignalAnswer(signal.AnswerEvidence)
+			if !hasAnswer {
 				findings.add("PREDICT_MISSING_ANSWER", path+"/answerEvidence",
 					fmt.Sprintf("predict signal %q points at unknown evidence %q", id, signal.AnswerEvidence),
 					"Point answerEvidence at the live evidence whose excerpt records the answer.")
+			} else if bound := signalBoundClaims(record, signal); len(bound) > 0 && !answerEvidenceSupports(record, answerEvidence, bound) {
+				findings.add("PREDICT_ANSWER_UNBOUND", path+"/answerEvidence",
+					fmt.Sprintf("predict signal %q records its answer in evidence %q, which supports none of the claims the interaction binds (%s)",
+						id, signal.AnswerEvidence, strings.Join(bound, ", ")),
+					"Record the answer in the evidence of a claim the panel binds, so the reveal restates a reviewed fact instead of an unrelated paragraph.")
 			}
 			if len(signal.Choices) < 2 {
 				findings.add("SIGNAL_PREDICT_CHOICES", path+"/choices",
@@ -614,4 +620,65 @@ func signalsDigestKey(signals []Signal) []string {
 		out = append(out, string(raw))
 	}
 	return out
+}
+
+// signalBoundClaims resolves every live claim one signal binds, including the
+// claims of the graphic or layout container it targets.
+func signalBoundClaims(record Record, signal Signal) []string {
+	seen := map[string]bool{}
+	out := make([]string, 0, 4)
+	add := func(id string) {
+		id = strings.TrimSpace(id)
+		if id == "" || seen[id] {
+			return
+		}
+		if _, ok := record.ClaimByID(id); !ok {
+			return
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	for _, id := range signalClaimRefs(signal) {
+		add(id)
+	}
+	if graphic, ok := signalGraphicTarget(record, signal.Target); ok {
+		for _, id := range GraphicClaimRefs(graphic) {
+			add(id)
+		}
+	}
+	if block, ok := layoutBlockByID(record, signal.Target); ok {
+		for _, id := range LayoutClaimRefs(block) {
+			add(id)
+		}
+	}
+	return out
+}
+
+// answerEvidenceSupports reports whether one evidence entry is reachable from at
+// least one claim the interaction binds: same evidence id, or the same live
+// source block. An answer recorded in an unrelated paragraph (a voices block
+// quoted by another claim) therefore never backs a predict reveal.
+func answerEvidenceSupports(record Record, evidence Evidence, bound []string) bool {
+	for _, claimID := range bound {
+		claim, ok := record.ClaimByID(claimID)
+		if !ok {
+			continue
+		}
+		for _, evidenceID := range claim.Evidence {
+			if strings.TrimSpace(evidenceID) == evidence.ID {
+				return true
+			}
+			candidate, ok := record.EvidenceByID(evidenceID)
+			if !ok {
+				continue
+			}
+			if candidate.BlockID != "" && candidate.BlockID == evidence.BlockID {
+				return true
+			}
+			if candidate.ExcerptHash != "" && candidate.ExcerptHash == evidence.ExcerptHash {
+				return true
+			}
+		}
+	}
+	return false
 }

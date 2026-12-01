@@ -189,7 +189,7 @@ func TestExportInlineImageRejectsUnsafePathsAndInvalidContent(t *testing.T) {
 	}
 }
 
-func TestExportInlineImageNeutralizesUnsafeSchemesAndPreservesLinksSecurity(t *testing.T) {
+func TestExportInlineImageNeutralizesUnsafeSchemesAndOfflineSubresources(t *testing.T) {
 	dir := t.TempDir()
 	docPath := filepath.Join(dir, "article.md")
 	outPath := filepath.Join(dir, "article.html")
@@ -198,7 +198,7 @@ func TestExportInlineImageNeutralizesUnsafeSchemesAndPreservesLinksSecurity(t *t
 		"![HTML](data:text/html;base64,PHNjcmlwdD4=)",
 		"![SVG](data:image/svg+xml;base64,PHN2Zz4=)",
 		"![Remote](https://example.com/remote.png)",
-		"[script](javascript:alert(1)) [data](data:text/html,boom)",
+		"[script](javascript:alert(1)) [data](data:text/html,boom) [site](https://example.com)",
 	}, "\n\n")
 	if err := os.WriteFile(docPath, []byte(raw), 0o644); err != nil {
 		t.Fatal(err)
@@ -220,8 +220,16 @@ func TestExportInlineImageNeutralizesUnsafeSchemesAndPreservesLinksSecurity(t *t
 			t.Errorf("unsafe URL survived as %q: %s", banned, rendered)
 		}
 	}
-	if !strings.Contains(rendered, `src="https://example.com/remote.png"`) {
-		t.Fatalf("remote HTTPS image was not preserved: %s", rendered)
+	// A delivery is one offline file, so a remote subresource is neutralized to its
+	// alt text instead of becoming a live third-party request when the reader opens
+	// the chapter. Ordinary prose links keep their https href.
+	for _, banned := range []string{"remote.png", "http://", "https://example.com/remote"} {
+		if strings.Contains(rendered, banned) {
+			t.Fatalf("remote subresource %q survived in the offline delivery: %s", banned, rendered)
+		}
+	}
+	if !strings.Contains(rendered, "<a href=\"https://example.com\">") {
+		t.Fatalf("a prose hyperlink should keep its external href: %s", rendered)
 	}
 }
 

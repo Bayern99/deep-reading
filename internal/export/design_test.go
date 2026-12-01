@@ -55,6 +55,8 @@ func TestDesignTokensAreInjectedPerChapter(t *testing.T) {
 	briefB.ArtDirection.Paper = "#fffefb"
 	writeChapterBrief(t, fixture.Chapters[0].DocPath, briefA)
 	writeChapterBrief(t, fixture.Chapters[1].DocPath, briefB)
+	reviewBriefedChapter(t, fixture.Chapters[0], "c-1", "zh-CN", briefA.PresentationSurface())
+	reviewBriefedChapter(t, fixture.Chapters[1], "c-1", "zh-CN", briefB.PresentationSurface())
 
 	out := filepath.Join(t.TempDir(), "themed.html")
 	if _, err := ExportBook(fixture.BookDir, nil, out, ExportOptions{Mode: bundle.ReadModeTranslated, Lang: "zh-CN"}); err != nil {
@@ -89,6 +91,7 @@ func TestIncompleteDesignBriefRejectsDelivery(t *testing.T) {
 	brief := flagshipBrief(design.GenreDataBrief, "one dataset", "chart", "#7d5f4c", design.VoiceSerif, design.DensityEditorial)
 	brief.Avoid = nil
 	writeChapterBrief(t, fixture.Chapters[0].DocPath, brief)
+	reviewBriefedChapter(t, fixture.Chapters[0], "c-1", "zh-CN", brief.PresentationSurface())
 	out := filepath.Join(t.TempDir(), "incomplete.html")
 	_, err := ExportBook(fixture.BookDir, nil, out, ExportOptions{Mode: bundle.ReadModeTranslated, Lang: "zh-CN"})
 	if err == nil {
@@ -109,6 +112,7 @@ func TestLowContrastThemeRejectsDelivery(t *testing.T) {
 	brief.ArtDirection.Ink = "#bbbbbb"
 	brief.ArtDirection.Muted = "#cccccc"
 	writeChapterBrief(t, fixture.Chapters[0].DocPath, brief)
+	reviewBriefedChapter(t, fixture.Chapters[0], "c-1", "zh-CN", brief.PresentationSurface())
 	out := filepath.Join(t.TempDir(), "contrast.html")
 	_, err := ExportBook(fixture.BookDir, nil, out, ExportOptions{Mode: bundle.ReadModeTranslated, Lang: "zh-CN"})
 	if err == nil {
@@ -206,6 +210,7 @@ func TestCrossChapterCollisionsAreReportedAsWarnings(t *testing.T) {
 	brief := flagshipBrief(design.GenreDataBrief, "stalled promise → policy failure → who pays", "plot", "#7d5f4c", design.VoiceSerif, design.DensityEditorial)
 	for _, chapter := range fixture.Chapters {
 		writeChapterBrief(t, chapter.DocPath, brief)
+		reviewBriefedChapter(t, chapter, "c-1", "zh-CN", brief.PresentationSurface())
 	}
 	out := filepath.Join(t.TempDir(), "twinned.html")
 	result, err := ExportBook(fixture.BookDir, nil, out, ExportOptions{Mode: bundle.ReadModeTranslated, Lang: "zh-CN"})
@@ -213,7 +218,10 @@ func TestCrossChapterCollisionsAreReportedAsWarnings(t *testing.T) {
 		t.Fatalf("twin briefs should warn, not block: %v", err)
 	}
 	joined := strings.Join(result.Warnings, "\n")
-	for _, want := range []string{"SKELETON_COLLISION:spine", "SKELETON_COLLISION:skeleton", "Review prompt"} {
+	// A compiled review record renders a prose-only sidecar, so the cross-chapter
+	// skeleton collision itself is asserted by internal/design's CollectBook test;
+	// here the shared narrative spine still warns instead of blocking.
+	for _, want := range []string{"SKELETON_COLLISION:spine", "Review prompt"} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("export warnings omit %q:\n%s", want, joined)
 		}
@@ -226,6 +234,13 @@ func TestReviewSheetIsOfflineWithBothViewports(t *testing.T) {
 		flagshipBrief(design.GenreDataBrief, "one dataset, one question", "chart", "#7d5f4c", design.VoiceSerif, design.DensityEditorial))
 	writeChapterBrief(t, fixture.Chapters[1].DocPath,
 		flagshipBrief(design.GenreFieldReport, "a place, an observation, a limit", "comparison_table", "#4f687d", design.VoiceEditorialSans, design.DensityCompact))
+	for _, chapter := range fixture.Chapters {
+		brief, found, err := design.Load(chapter.DocPath)
+		if err != nil || !found {
+			t.Fatalf("load brief for %s: found=%v err=%v", chapter.DocPath, found, err)
+		}
+		reviewBriefedChapter(t, chapter, "c-1", "zh-CN", brief.PresentationSurface())
+	}
 
 	out := filepath.Join(t.TempDir(), "review-sheet.html")
 	result, err := ReviewSheet(fixture.BookDir, out, ExportOptions{Mode: bundle.ReadModeTranslated, Lang: "zh-CN"})
@@ -272,23 +287,24 @@ func TestReviewSheetIsOfflineWithBothViewports(t *testing.T) {
 	}
 }
 
-func TestReviewSheetMarksSkeletonCollisions(t *testing.T) {
+func TestReviewSheetMarksCollisions(t *testing.T) {
 	fixture := designBook(t, "Collision Sheet", twinnedFlagshipSpecs())
 	brief := flagshipBrief(design.GenreDataBrief, "stalled promise → policy failure → who pays", "plot", "#7d5f4c", design.VoiceSerif, design.DensityEditorial)
 	for _, chapter := range fixture.Chapters {
 		writeChapterBrief(t, chapter.DocPath, brief)
+		reviewBriefedChapter(t, chapter, "c-1", "zh-CN", brief.PresentationSurface())
 	}
 	out := filepath.Join(t.TempDir(), "collision-sheet.html")
 	result, err := ReviewSheet(fixture.BookDir, out, ExportOptions{Mode: bundle.ReadModeTranslated, Lang: "zh-CN"})
 	if err != nil {
 		t.Fatalf("generate collision sheet: %v", err)
 	}
-	if len(result.Collisions) < 2 {
-		t.Fatalf("expected spine and skeleton collisions, got %#v", result.Collisions)
+	if len(result.Collisions) < 1 {
+		t.Fatalf("expected a cross-chapter collision, got %#v", result.Collisions)
 	}
 	raw, _ := os.ReadFile(out)
 	doc := string(raw)
-	for _, want := range []string{`data-collision-badge="spine"`, `data-collision-badge="skeleton"`, `SKELETON_COLLISION`, "Review prompt"} {
+	for _, want := range []string{`data-collision-badge="spine"`, `SKELETON_COLLISION`, "Review prompt"} {
 		if !strings.Contains(doc, want) {
 			t.Fatalf("collision sheet omits %q", want)
 		}
@@ -368,5 +384,15 @@ func reviewInput(t *testing.T, docPath string) review.Input {
 		Manifest:   manifest,
 		Blocks:     bundle.ExtractBlocks(docBytes, manifest),
 		ChapterDir: filepath.Dir(docPath),
+	}
+}
+
+// reviewBriefedChapter turns one briefed fixture chapter into a reviewed chapter:
+// a design brief's signature may only declare claim ids a reviewed record
+// carries, so the fixture record must exist, be approved, and compile.
+func reviewBriefedChapter(t *testing.T, chapter testkit.Chapter, claimID, lang, surface string) {
+	t.Helper()
+	if err := testkit.AttachBriefedReviewRecord(chapter, claimID, lang, surface); err != nil {
+		t.Fatalf("attach briefed review record for %s: %v", chapter.DocPath, err)
 	}
 }

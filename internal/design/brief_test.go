@@ -93,9 +93,28 @@ func TestSignatureMustBindLiveClaimsWhenRecordExists(t *testing.T) {
 	if !strings.Contains(issues.Issues[0].Message, `"c9"`) {
 		t.Fatalf("issue does not name the unknown claim: %s", issues.Issues[0].Message)
 	}
-	// Without a record there is nothing to bind to; a non-empty list is enough.
-	if err := Validate(brief, Options{Flagship: true}); err != nil {
-		t.Fatalf("an unrecorded chapter may name its intended claims: %v", err)
+	// A flagship signature with no review record names claims nothing can verify,
+	// so the delivery gate refuses it instead of trusting the declaration.
+	err = Validate(brief, Options{Flagship: true})
+	if err == nil {
+		t.Fatalf("an unrecorded flagship signature was accepted")
+	}
+	unrecorded := err.(*Issues)
+	if len(unrecorded.Issues) != 2 {
+		t.Fatalf("unrecorded flagship issues = %v", unrecorded.Issues)
+	}
+	for _, issue := range unrecorded.Issues {
+		if issue.Code != "SIGNATURE_UNBOUND_CLAIM" || issue.Path != "signature/boundClaimIds" {
+			t.Fatalf("unexpected issue: %v", issue)
+		}
+		if !strings.Contains(issue.Message, "no .deepread/review-record.json") {
+			t.Fatalf("issue does not explain the missing record: %s", issue.Message)
+		}
+	}
+	// A standard-tier chapter keeps the documented upgrade path: it may name the
+	// claims its design will bind once the record is written.
+	if err := Validate(brief, Options{}); err != nil {
+		t.Fatalf("a standard chapter may name its intended claims: %v", err)
 	}
 }
 

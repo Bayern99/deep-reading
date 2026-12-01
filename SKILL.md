@@ -162,7 +162,7 @@ with an exact field path):
 | `readerQuestions` | at least one question the chapter answers | `DESIGN_BRIEF_INCOMPLETE` |
 | `genre` | `investigative_dossier`, `policy_analysis`, `science_explainer`, `profile_obituary`, `field_report`, `data_brief` (or a documented local genre) | `DESIGN_BRIEF_INCOMPLETE` |
 | `spine` | the narrative argument shape (string or summary/beats) | `DESIGN_BRIEF_INCOMPLETE` |
-| `signature` | `kind` + **non-empty `boundClaimIds`**; when `.deepread/review-record.json` exists every id must be a live claim | `SIGNATURE_UNBOUND_CLAIM` |
+| `signature` | `kind` + **non-empty `boundClaimIds`**; when `.deepread/review-record.json` exists every id must be a live claim, and a flagship chapter without a record may not name claim ids at all | `SIGNATURE_UNBOUND_CLAIM` |
 | `rhythm` | pacing / section cadence plan | `DESIGN_BRIEF_INCOMPLETE` |
 | `artDirection` | chapter identity tokens; `{}` accepts the book defaults; WCAG AA is enforced | `THEME_CONTRAST_TOO_LOW`, `INVALID_THEME_TOKEN` |
 | `avoid` | at least one anti-pattern this piece rejects | `DESIGN_BRIEF_INCOMPLETE` |
@@ -671,7 +671,10 @@ codes `SVG_TEXT_OVERFLOW`, `SVG_TEXT_OVERLAP`, `SVG_FONT_TOO_SMALL` (<12px effec
 One record still produces both outputs: the HTML renders the measured figure with its faithful metric
 table, legend, and `requires[]` qualifications beside it, while `review compile` emits a 100% catalog-
 compatible v3 fallback (multi-column table or original image). `deepread verify` re-measures every
-delivered `<svg>` figure (`figure-geometry`), and `--compat-upstream` keeps the pure v3 face.
+delivered `<svg>` figure (`figure-geometry`), re-validates every scoped Art stylesheet and its hit plates
+(`declarative-signal-integrity`), refuses any delivered subresource that would load a remote origin
+(`offline-resource-integrity`, `EXTERNAL_RESOURCE_FORBIDDEN`), and `--compat-upstream` keeps the pure v3
+face.
 
 ### Declarative interaction signals (`signals[]`)
 
@@ -700,20 +703,44 @@ past the 64-combination cap; only a single view that still exceeds it degrades t
 ### Custom graphic primitive `art` (gated, sanitized)
 
 `graphics[]` also accepts `kind: "art"`: an authored inert SVG fragment (`body`), CSS rules Go scopes to
-the figure container (`#<fig-id> ...`), an optional decorative `grid`, and `textBindings[]`. Every text
-run containing a number must bind a live claim (`data-claim` on the element or an entry in
-`textBindings`), otherwise `ART_UNBOUND_FACT`. The sanitizer rejects — with exit `3` — any `url(...)`
-beyond a same-document `#fragment`, `@import`, `<image>`/`xlink:href`/`<use>`/`<foreignObject>`,
-`<script>`, `<style>`, `on*` handler, `style=""` attribute, `javascript:`/`expression()`, and namespaced
-references (`ART_UNSAFE_SVG`, `ART_UNSAFE_CSS`). Text is measured by the same geometry checker as every
-other figure (`SVG_TEXT_OVERFLOW`, `SVG_FONT_TOO_SMALL`). Art compiles into a valid v3 fallback (a
-faithful table of its bound facts) and into the rich figure; `deepread export --disable-art` keeps the v3
-fallback instead, so the primitive can be dropped cleanly if it adds no review gain over Plot/Diagram.
+the figure container, an optional decorative `grid`, and `textBindings[]`. Every factual run — a number in
+any script (ASCII, full-width `４２％`, CJK `五十`, `四成`, `两亿`) in `<text>`, `<tspan>`, `<title>`,
+`<desc>`, or a `aria-label`/`data-label`/`title` attribute — must bind a live claim (`data-claim` on the
+element or an entry in `textBindings`), otherwise `ART_UNBOUND_FACT`. The sanitizer rejects — with exit
+`3` — any `url(...)` beyond a same-document `#fragment`, `@import`, `<image>`/`xlink:href`/`<use>`/
+`<foreignObject>`, `<script>`, `<style>`, `on*` handler, `style=""` attribute, `javascript:`/
+`expression()`, namespaced references, and any `scale()`/`matrix()` transform (`ART_UNSAFE_SVG`,
+`ART_UNSAFE_CSS`); a scaling transform could shrink type past the measured 12px floor, so the drawing must
+be authored at its final size. Authored `id`s and same-document `url(#…)` references are namespaced with
+the figure id (`#<fig-id>-<authored>`), so they can never shadow a book DOM id.
+
+Scoped CSS is a strict **allowlist**, not a blocklist: a rule may set only `fill`, `fill-opacity`,
+`fill-rule`, `stroke`, `stroke-width`, `stroke-opacity`, `stroke-dasharray`, `stroke-dashoffset`,
+`stroke-linecap`, `stroke-linejoin`, `opacity`, `font-weight`, `font-style`, `letter-spacing`,
+`text-anchor`, `dominant-baseline`, `paint-order`, `rx`, and `ry` — never `font-size`, `display`,
+`visibility`, `position`, `content`, `transform`, `filter`, `clip-path`, or any `background*`. A value is
+a hex color, a documented keyword, a plain number/percentage/px length or dash list, a numeric-only
+`rgb()`/`rgba()`/`hsl()`/`hsla()`, or `var(--paper|--surface|--ink|--muted|--accent|--accent-soft|--rule)`;
+`{`, `}`, `<`, `>`, `;`, `\`, `@`, `!`, quotes, control characters, top-level commas, and every other
+function (`url()`, `image-set()`, `expression()`, `attr()`, …) are `ART_UNSAFE_CSS`. A selector must be
+exactly `#<fig-id>` followed only by descendant spaces, allowlisted SVG tag names, `.class`, `[data-…]`,
+and `:hover`/`:focus`/`:focus-visible`/`:active` — `~`, `+`, `>`, `*`, `,`, `:has`, `:is`, `:not`,
+`:root`, and `#<fig-id>other` are rejected, so scoped CSS can never escape the figure and hide the book.
+
+Text is measured by the same geometry checker as every other figure (`SVG_TEXT_OVERFLOW`,
+`SVG_FONT_TOO_SMALL`), the measured 44px hit plates ship inside `<svg data-dr-art>` (never after its end
+tag), and `deepread verify` re-validates the delivered stylesheet against the same allowlists
+(`ART_UNSAFE_CSS`) and re-parses the hit plates in the SVG namespace. Art compiles into a valid v3
+fallback (a faithful table of its bound facts) and into the rich figure; `deepread export --disable-art`
+keeps the v3 fallback instead, so the primitive can be dropped cleanly if it adds no review gain over
+Plot/Diagram.
 
 #### Partial revision and atomic generation publish
 
 `review revise` is the correction path for an already reviewed chapter. The patch is a JSON object
-addressed by record id; nested objects merge, arrays replace, and `null` removes a key:
+addressed by record id (`claims`, `evidence`, `relations`, `calculations`, `media`, `path`,
+`expressions`, `graphics`, `signals`, `layout`); nested objects merge, arrays replace, and `null` removes
+a key:
 
 ```json
 {"claims":[{"id":"c-target","evidence":["e-published"],"meaning":{"targetYear":"2026"}}],
@@ -728,9 +755,14 @@ record, and the compiler re-renders every affected face from it.
 
 - `--dry-run` writes nothing (and prints no `revision`) and reports `impact`: `invalidationKind`
   (`semantic` vs `presentation`), `affectedClaims`, `affectedCalculations`, `affectedRelations`,
-  `affectedPathItems`, `affectedMedia`, `affectedExpressions` (per language — a wording-only patch
-  reports only the languages it touched), `affectedCitations`, `caveatsNeedingReReview`,
-  `unaffectedClaims`, and `preservedReviews`.
+  `affectedPathItems`, `affectedMedia`, `affectedGraphics`, `affectedSignals`, `affectedLayout`,
+  `affectedExpressions` (per language — a wording-only patch reports only the languages it touched),
+  `affectedCitations`, `caveatsNeedingReReview`, `unaffectedClaims`, and `preservedReviews`.
+- A figure, interaction, or layout container is part of the claim's closure: moving a fact lists every
+  graphic and signal that restate it, so one patch can update the claim **and** the figure atomically.
+  A plotted datum bound to exactly one reviewed claim must agree with that claim's value (or its
+  recomputed calculation) within the declared precision, otherwise the revision and the delivery fail
+  with `GRAPHIC_VALUE_MISMATCH` — a stale `240` next to a corrected `250` can never ship.
 - The closure is fully transitive: `claim:`/`calc:`/`evidence:` calculation inputs, every
   `calc -> calc -> result claim` hop, and every `{{calc:}}`/`{{claim:}}`/`{{value:}}` slot reference.
   Changing a root operand therefore re-reviews every downstream calculation, its result claim, and the

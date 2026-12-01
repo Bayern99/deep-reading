@@ -47,6 +47,9 @@ type Patch struct {
 	Media        []json.RawMessage `json:"media,omitempty"`
 	Path         []json.RawMessage `json:"path,omitempty"`
 	Expressions  []json.RawMessage `json:"expressions,omitempty"`
+	Graphics     []json.RawMessage `json:"graphics,omitempty"`
+	Signals      []json.RawMessage `json:"signals,omitempty"`
+	Layout       []json.RawMessage `json:"layout,omitempty"`
 }
 
 // PatchSeeds names every record entry the patch targeted, in patch order.
@@ -58,13 +61,17 @@ type PatchSeeds struct {
 	Media           []string            `json:"media,omitempty"`
 	Path            []string            `json:"path,omitempty"`
 	Expressions     []string            `json:"expressions,omitempty"`
+	Graphics        []string            `json:"graphics,omitempty"`
+	Signals         []string            `json:"signals,omitempty"`
+	Layout          []string            `json:"layout,omitempty"`
 	ExpressionLangs map[string][]string `json:"expressionLangs,omitempty"`
 }
 
 // Empty reports whether the patch targets no entry at all.
 func (s PatchSeeds) Empty() bool {
 	return len(s.Claims) == 0 && len(s.Evidence) == 0 && len(s.Relations) == 0 &&
-		len(s.Calculations) == 0 && len(s.Media) == 0 && len(s.Path) == 0 && len(s.Expressions) == 0
+		len(s.Calculations) == 0 && len(s.Media) == 0 && len(s.Path) == 0 && len(s.Expressions) == 0 &&
+		len(s.Graphics) == 0 && len(s.Signals) == 0 && len(s.Layout) == 0
 }
 
 // AffectedExpression is one expression id whose wording may change, with the
@@ -92,20 +99,27 @@ type ClaimInvalidation struct {
 
 // Impact is the complete dry-run report of one proposed revision.
 type Impact struct {
-	DocPath                string                 `json:"docPath"`
-	DryRun                 bool                   `json:"dryRun"`
-	MsgID                  string                 `json:"msgId,omitempty"`
-	Lang                   string                 `json:"lang,omitempty"`
-	InvalidationKind       string                 `json:"invalidationKind"`
-	ChangedClaims          []string               `json:"changedClaims,omitempty"`
-	AffectedClaims         []string               `json:"affectedClaims,omitempty"`
-	AffectedEvidence       []string               `json:"affectedEvidence,omitempty"`
-	AffectedCalculations   []string               `json:"affectedCalculations,omitempty"`
-	AffectedRelations      []string               `json:"affectedRelations,omitempty"`
-	AffectedPathItems      []string               `json:"affectedPathItems,omitempty"`
-	AffectedMedia          []string               `json:"affectedMedia,omitempty"`
-	AffectedExpressions    []AffectedExpression   `json:"affectedExpressions,omitempty"`
-	AffectedCitations      []AffectedCitation     `json:"affectedCitations,omitempty"`
+	DocPath              string               `json:"docPath"`
+	DryRun               bool                 `json:"dryRun"`
+	MsgID                string               `json:"msgId,omitempty"`
+	Lang                 string               `json:"lang,omitempty"`
+	InvalidationKind     string               `json:"invalidationKind"`
+	ChangedClaims        []string             `json:"changedClaims,omitempty"`
+	AffectedClaims       []string             `json:"affectedClaims,omitempty"`
+	AffectedEvidence     []string             `json:"affectedEvidence,omitempty"`
+	AffectedCalculations []string             `json:"affectedCalculations,omitempty"`
+	AffectedRelations    []string             `json:"affectedRelations,omitempty"`
+	AffectedPathItems    []string             `json:"affectedPathItems,omitempty"`
+	AffectedMedia        []string             `json:"affectedMedia,omitempty"`
+	AffectedExpressions  []AffectedExpression `json:"affectedExpressions,omitempty"`
+	AffectedCitations    []AffectedCitation   `json:"affectedCitations,omitempty"`
+	// AffectedGraphics and AffectedSignals name every declared figure and
+	// interaction whose bound facts moved, and AffectedLayout every Studio
+	// container that arranges them, so a partial revision never ships a stale
+	// figure beside its own corrected prose.
+	AffectedGraphics       []string               `json:"affectedGraphics,omitempty"`
+	AffectedSignals        []string               `json:"affectedSignals,omitempty"`
+	AffectedLayout         []string               `json:"affectedLayout,omitempty"`
 	CaveatsNeedingReReview []string               `json:"caveatsNeedingReReview,omitempty"`
 	UnaffectedClaims       []string               `json:"unaffectedClaims,omitempty"`
 	PreservedReviews       []PreservedClaimReview `json:"preservedReviews,omitempty"`
@@ -136,15 +150,22 @@ func ParsePatch(raw []byte) (Patch, error) {
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&patch); err != nil {
 		return Patch{}, newError("INVALID_PATCH", "patch", fmt.Sprintf("parse revision patch: %v", err),
-			"Use only the documented keys: langs, claims, evidence, relations, calculations, media, path, expressions.")
+			"Use only the documented keys: langs, claims, evidence, relations, calculations, media, path, expressions, graphics, signals, layout.")
 	}
 	if patch.Empty() && len(patch.Langs) == 0 {
 		return patch, newError("INVALID_PATCH", "patch", "revision patch targets no record entry",
-			"Name at least one claim, expression, evidence, relation, calculation, media, or path entry by id.")
+			"Name at least one claim, expression, evidence, relation, calculation, media, path, graphic, signal, or layout entry by id.")
 	}
-	for _, raw := range patch.Claims {
-		if _, err := rawID(raw); err != nil {
-			return Patch{}, patchEntryError("claims", err)
+	for kind, entries := range map[string][]json.RawMessage{
+		"claims": patch.Claims, "evidence": patch.Evidence, "relations": patch.Relations,
+		"calculations": patch.Calculations, "media": patch.Media, "path": patch.Path,
+		"expressions": patch.Expressions, "graphics": patch.Graphics,
+		"signals": patch.Signals, "layout": patch.Layout,
+	} {
+		for _, raw := range entries {
+			if _, err := rawID(raw); err != nil {
+				return Patch{}, patchEntryError(kind, err)
+			}
 		}
 	}
 	return patch, nil
@@ -154,7 +175,8 @@ func ParsePatch(raw []byte) (Patch, error) {
 func (p Patch) Empty() bool {
 	return len(p.Langs) == 0 && len(p.Claims) == 0 && len(p.Evidence) == 0 &&
 		len(p.Relations) == 0 && len(p.Calculations) == 0 && len(p.Media) == 0 &&
-		len(p.Path) == 0 && len(p.Expressions) == 0
+		len(p.Path) == 0 && len(p.Expressions) == 0 && len(p.Graphics) == 0 &&
+		len(p.Signals) == 0 && len(p.Layout) == 0
 }
 
 // ApplyPatch deep-merges the patch into a copy of record and reports the
@@ -186,6 +208,15 @@ func ApplyPatch(record Record, patch Patch, defaultLang string) (Record, PatchSe
 		return Record{}, seeds, err
 	}
 	if out.Expressions, seeds.Expressions, seeds.ExpressionLangs, err = mergeExpressionList(out.Expressions, patch.Expressions, defaultLang); err != nil {
+		return Record{}, seeds, err
+	}
+	if out.Graphics, seeds.Graphics, err = mergeRecordList("graphics", out.Graphics, patch.Graphics, allowCreate); err != nil {
+		return Record{}, seeds, err
+	}
+	if out.Signals, seeds.Signals, err = mergeRecordList("signals", out.Signals, patch.Signals, allowCreate); err != nil {
+		return Record{}, seeds, err
+	}
+	if out.Layout, seeds.Layout, err = mergeRecordList("layout", out.Layout, patch.Layout, allowCreate); err != nil {
 		return Record{}, seeds, err
 	}
 	return out, seeds, nil
@@ -235,6 +266,9 @@ func claimSubRecord(record Record, claimID string) Record {
 	mediaSet := map[string]bool{}
 	pathSet := map[string]bool{}
 	exprSet := map[string]bool{}
+	graphicSet := map[string]bool{}
+	signalSet := map[string]bool{}
+	layoutSet := map[string]bool{}
 	for node := range nodes {
 		kind, id := splitNode(node)
 		switch kind {
@@ -252,6 +286,12 @@ func claimSubRecord(record Record, claimID string) Record {
 			pathSet[id] = true
 		case nodeExpr:
 			exprSet[id] = true
+		case nodeGraphic:
+			graphicSet[id] = true
+		case nodeSignal:
+			signalSet[id] = true
+		case nodeLayout:
+			layoutSet[id] = true
 		}
 	}
 
@@ -289,6 +329,21 @@ func claimSubRecord(record Record, claimID string) Record {
 	for _, expression := range record.Expressions {
 		if exprSet[expression.ID] {
 			out.Expressions = append(out.Expressions, expression)
+		}
+	}
+	for _, graphic := range record.Graphics {
+		if graphicSet[graphic.ID] {
+			out.Graphics = append(out.Graphics, graphic)
+		}
+	}
+	for _, signal := range record.Signals {
+		if signalSet[signal.ID] {
+			out.Signals = append(out.Signals, signal)
+		}
+	}
+	for _, block := range record.Layout {
+		if layoutSet[block.ID] {
+			out.Layout = append(out.Layout, block)
 		}
 	}
 	return out
@@ -363,6 +418,29 @@ func ComputeImpact(before, after Record, seeds PatchSeeds, docPath string, citat
 			addSeed(node, false)
 		}
 	}
+	// A patched figure restates the facts it plots, so the claims it binds are
+	// re-reviewed with it. A patched interaction or layout container re-reviews
+	// the content it hangs on in the same call.
+	for _, id := range seeds.Graphics {
+		markNode(graphicNode(id))
+		for _, node := range graph.members[graphicNode(id)] {
+			if nodeKind(node) == nodeClaim {
+				addSeed(node, true)
+			}
+		}
+	}
+	for _, id := range seeds.Signals {
+		markNode(signalNode(id))
+		for _, node := range graph.members[signalNode(id)] {
+			addSeed(node, true)
+		}
+	}
+	for _, id := range seeds.Layout {
+		markNode(layoutNode(id))
+		for _, node := range graph.members[layoutNode(id)] {
+			addSeed(node, false)
+		}
+	}
 	for _, id := range seeds.Expressions {
 		addSeed(exprNode(id), false)
 		// A wording patch restates every entity the wording still quotes, so the
@@ -391,6 +469,9 @@ func ComputeImpact(before, after Record, seeds PatchSeeds, docPath string, citat
 	affectedPath := map[string]bool{}
 	affectedMedia := map[string]bool{}
 	affectedExpr := map[string]bool{}
+	affectedGraphics := map[string]bool{}
+	affectedSignals := map[string]bool{}
+	affectedLayout := map[string]bool{}
 	for node := range marked {
 		kind, id := splitNode(node)
 		switch kind {
@@ -435,6 +516,21 @@ func ComputeImpact(before, after Record, seeds PatchSeeds, docPath string, citat
 				continue
 			}
 			affectedExpr[id] = true
+		case nodeGraphic:
+			if _, ok := after.GraphicByID(id); !ok {
+				continue
+			}
+			affectedGraphics[id] = true
+		case nodeSignal:
+			if !hasSignalItem(after, id) {
+				continue
+			}
+			affectedSignals[id] = true
+		case nodeLayout:
+			if _, ok := layoutBlockByID(after, id); !ok {
+				continue
+			}
+			affectedLayout[id] = true
 		}
 	}
 
@@ -520,6 +616,9 @@ func ComputeImpact(before, after Record, seeds PatchSeeds, docPath string, citat
 	impact.AffectedRelations = sortedKeys(affectedRelations)
 	impact.AffectedPathItems = sortedKeys(affectedPath)
 	impact.AffectedMedia = sortedKeys(affectedMedia)
+	impact.AffectedGraphics = sortedKeys(affectedGraphics)
+	impact.AffectedSignals = sortedKeys(affectedSignals)
+	impact.AffectedLayout = sortedKeys(affectedLayout)
 	impact.CaveatsNeedingReReview = sortedKeys(caveatSet)
 	for _, claimID := range impact.AffectedClaims {
 		kind := claimKinds[claimID]
@@ -544,6 +643,16 @@ func ComputeImpact(before, after Record, seeds PatchSeeds, docPath string, citat
 	}
 	impact.PreservedReviews = preservedReviews(before, after, affectedClaimIDs, caveatSet)
 	return impact
+}
+
+// hasSignalItem reports whether id names a declared signal of the record.
+func hasSignalItem(record Record, id string) bool {
+	for _, signal := range record.Signals {
+		if signal.ID == strings.TrimSpace(id) {
+			return true
+		}
+	}
+	return false
 }
 
 // hasPathItem reports whether id names a reading-path step of the record.
@@ -622,6 +731,9 @@ const (
 	nodeMedia    = "media"
 	nodePath     = "path"
 	nodeExpr     = "expr"
+	nodeGraphic  = "graphic"
+	nodeSignal   = "signal"
+	nodeLayout   = "layout"
 )
 
 func claimNode(id string) string    { return nodeClaim + ":" + strings.TrimSpace(id) }
@@ -631,6 +743,9 @@ func relationNode(id string) string { return nodeRelation + ":" + strings.TrimSp
 func mediaNode(id string) string    { return nodeMedia + ":" + strings.TrimSpace(id) }
 func pathNode(id string) string     { return nodePath + ":" + strings.TrimSpace(id) }
 func exprNode(id string) string     { return nodeExpr + ":" + strings.TrimSpace(id) }
+func graphicNode(id string) string  { return nodeGraphic + ":" + strings.TrimSpace(id) }
+func signalNode(id string) string   { return nodeSignal + ":" + strings.TrimSpace(id) }
+func layoutNode(id string) string   { return nodeLayout + ":" + strings.TrimSpace(id) }
 
 // splitNode splits a graph node back into its kind and record id. The id keeps
 // any further colons, so `expr:claim:c1` yields ("expr", "claim:c1").
@@ -837,6 +952,45 @@ func buildDepGraph(records ...Record) depGraph {
 			g.identify(pathNode(target), mediaID)
 			g.group(mediaID, claimNode(target))
 			g.invalidate(mediaID, pathNode(target))
+		}
+		for _, graphic := range record.Graphics {
+			graphicID := graphicNode(graphic.ID)
+			for _, claimID := range GraphicClaimRefs(graphic) {
+				claimID := claimNode(claimID)
+				g.identify(claimID, graphicID)
+				g.invalidate(claimID, graphicID)
+				g.group(graphicID, claimID)
+			}
+		}
+		for _, signal := range record.Signals {
+			signalID := signalNode(signal.ID)
+			if graphic, ok := signalGraphicTarget(record, signal.Target); ok {
+				// A signal is presented by the figure it drives: changing the figure
+				// restates the interaction, and patching the interaction re-reviews
+				// the figure it hangs on.
+				g.identify(graphicNode(graphic.ID), signalID)
+				g.invalidate(graphicNode(graphic.ID), signalID)
+				g.group(signalID, graphicNode(graphic.ID))
+			}
+			if block, ok := layoutBlockByID(record, signal.Target); ok {
+				g.identify(layoutNode(block.ID), signalID)
+				g.invalidate(layoutNode(block.ID), signalID)
+				g.group(signalID, layoutNode(block.ID))
+			}
+			for _, claimID := range signalBoundClaims(record, signal) {
+				claimID := claimNode(claimID)
+				g.identify(claimID, signalID)
+				g.invalidate(claimID, signalID)
+				g.group(signalID, claimID)
+			}
+		}
+		for _, block := range record.Layout {
+			layoutID := layoutNode(block.ID)
+			for _, claimID := range LayoutClaimRefs(block) {
+				claimID := claimNode(claimID)
+				g.identify(claimID, layoutID)
+				g.group(layoutID, claimID)
+			}
 		}
 		for _, expression := range record.Expressions {
 			expressionID := exprNode(expression.ID)

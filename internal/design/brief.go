@@ -282,6 +282,17 @@ func Validate(brief Brief, opts Options) error {
 					"Bind the signature to an existing claim id, or add the claim and re-review the record.")
 			}
 		}
+	} else if opts.Flagship {
+		// A flagship signature declares the claims its graphic restates. Without a
+		// reviewed record those declarations cannot be verified at all, so the
+		// delivery gate refuses a signature that only names claim ids: an
+		// unbound flagship signature would otherwise ship as a decorative figure
+		// with a factual claim id nobody can check.
+		for _, id := range bound {
+			issues.add("SIGNATURE_UNBOUND_CLAIM", "signature/boundClaimIds",
+				fmt.Sprintf("signature references claim %q, but this flagship chapter has no .deepread/review-record.json to verify it against", id),
+				"Write the reviewed reading record for the chapter (or drop the signature claim binding) so every declared claim id is provable.")
+		}
 	}
 	if strings.TrimSpace(brief.Rhythm.Summary) == "" && len(nonEmptyStrings(brief.Rhythm.Sections)) == 0 {
 		issues.add("DESIGN_BRIEF_INCOMPLETE", "rhythm",

@@ -5,6 +5,8 @@ package review_test
 // text, no private artwork, no machine paths.
 
 import (
+	"encoding/json"
+	"os"
 	"strings"
 	"testing"
 
@@ -235,4 +237,132 @@ func TestGraphicsInvalidateTheReviewWhenAFactMoves(t *testing.T) {
 	if report.Status != review.StatusStaleSemantic {
 		t.Fatalf("expected stale_semantic after a graphic edit, got %s", report.Status)
 	}
+}
+
+// TestGraphicsRejectStaleDatumAgainstReviewedValue covers the stale-figure class:
+// a plotted point bound to exactly one reviewed claim may never contradict that
+// claim's value, so a Y=999 (or a 240 left behind after the claim moved to 250)
+// fails with GRAPHIC_VALUE_MISMATCH instead of shipping beside corrected prose.
+func TestGraphicsRejectStaleDatumAgainstReviewedValue(t *testing.T) {
+	fixture, err := testkit.BuildSignalChapter(t.TempDir())
+	if err != nil {
+		t.Fatalf("build signal fixture: %v", err)
+	}
+	input := review.Input{
+		DocBytes:   mustReadFile(t, fixture.DocPath),
+		Manifest:   fixture.Manifest,
+		Blocks:     fixture.Blocks,
+		ChapterDir: fixture.Dir,
+	}
+	record := fixture.Record
+	if _, err := review.Validate(record, review.ValidateOptions{Input: input}); err != nil {
+		t.Fatalf("baseline reviewed record is invalid: %v", err)
+	}
+	stale := record
+	stale.Graphics = append([]review.Graphic(nil), record.Graphics...)
+	index := -1
+	for position, graphic := range stale.Graphics {
+		if graphic.ID == "p-funding" && graphic.Plot != nil {
+			index = position
+			break
+		}
+	}
+	if index < 0 {
+		t.Fatalf("signal fixture carries no funding plot")
+	}
+	plot := *stale.Graphics[index].Plot
+	series := append([]viz.PlotSeries(nil), plot.Series...)
+	points := append([]viz.Point(nil), series[0].Points...)
+	wrong := 999.0
+	points[0].Y = &wrong
+	series[0].Points = points
+	plot.Series = series
+	stale.Graphics[index].Plot = &plot
+
+	_, err = review.Validate(stale, review.ValidateOptions{Input: input})
+	if err == nil {
+		t.Fatal("a plotted datum contradicting its reviewed claim was accepted")
+	}
+	if !strings.Contains(err.Error(), "GRAPHIC_VALUE_MISMATCH") {
+		t.Fatalf("validation error = %v, want GRAPHIC_VALUE_MISMATCH", err)
+	}
+}
+
+// TestPatchUpdatesGraphicsSignalsAndLayoutTogether proves one partial revision can
+// move a claim and the figure, interaction, and container that restate it, and
+// that the impact preview names all three instead of leaving a stale figure behind.
+func TestPatchUpdatesGraphicsSignalsAndLayoutTogether(t *testing.T) {
+	fixture, err := testkit.BuildSignalChapter(t.TempDir())
+	if err != nil {
+		t.Fatalf("build signal fixture: %v", err)
+	}
+	graphic, found := fixture.Record.GraphicByID("p-funding")
+	if !found {
+		t.Fatalf("signal fixture lost its funding plot")
+	}
+	plot := *graphic.Plot
+	series := append([]viz.PlotSeries(nil), plot.Series...)
+	points := append([]viz.Point(nil), series[0].Points...)
+	raised := 250.0
+	points[0].Y = &raised
+	series[0].Points = points
+	plot.Series = series
+	graphic.Plot = &plot
+	rawGraphic, err := json.Marshal(graphic)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, found := layoutBlockForTest(fixture.Record, "l-tiers")
+	if !found {
+		t.Fatalf("signal fixture lost its steps container")
+	}
+	block.Chrome = review.ChromeMinimal
+	rawLayout, err := json.Marshal(block)
+	if err != nil {
+		t.Fatal(err)
+	}
+	patch := review.Patch{
+		Claims:   []json.RawMessage{json.RawMessage(`{"id":"c-fund-north","meaning":{"value":{"amount":"250"}}}`)},
+		Graphics: []json.RawMessage{rawGraphic},
+		Layout:   []json.RawMessage{rawLayout},
+	}
+	after, seeds, err := review.ApplyPatch(fixture.Record, patch, "zh-CN")
+	if err != nil {
+		t.Fatalf("apply patch: %v", err)
+	}
+	if len(seeds.Graphics) != 1 || seeds.Graphics[0] != "p-funding" || len(seeds.Layout) != 1 || seeds.Layout[0] != "l-tiers" {
+		t.Fatalf("patch seeds = %#v", seeds)
+	}
+	impact := review.ComputeImpact(fixture.Record, after, seeds, fixture.DocPath, nil)
+	if !containsString(impact.AffectedGraphics, "p-funding") {
+		t.Fatalf("impact does not name the patched figure: %#v", impact.AffectedGraphics)
+	}
+	if !containsString(impact.AffectedSignals, "sel-funding") {
+		t.Fatalf("impact does not name the signal bound to the patched figure: %#v", impact.AffectedSignals)
+	}
+	if !containsString(impact.AffectedLayout, "l-tiers") {
+		t.Fatalf("impact does not name the patched layout container: %#v", impact.AffectedLayout)
+	}
+	if !containsString(impact.AffectedClaims, "c-fund-north") {
+		t.Fatalf("impact does not name the re-reviewed claim: %#v", impact.AffectedClaims)
+	}
+}
+
+// layoutBlockForTest resolves one layout container by id.
+func layoutBlockForTest(record review.Record, id string) (review.LayoutBlock, bool) {
+	for _, block := range record.Layout {
+		if block.ID == id {
+			return block, true
+		}
+	}
+	return review.LayoutBlock{}, false
+}
+
+func mustReadFile(t *testing.T, path string) []byte {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
 }

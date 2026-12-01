@@ -310,6 +310,11 @@ func ParseSVG(markup string) (Geometry, bool) {
 		depth     int
 		textDepth int
 	)
+	// scales tracks the cumulative scale()/matrix() factor of the open element
+	// chain. A delivered figure may carry a scaling transform, so the measured
+	// type size is the *rendered* size: a scale(0.3) group cannot hide a 14px
+	// label behind a 12px gate that only reads the authored font-size attribute.
+	scales := []float64{1}
 	for {
 		token, err := decoder.Token()
 		if err == io.EOF {
@@ -323,6 +328,18 @@ func ParseSVG(markup string) (Geometry, bool) {
 			depth++
 			name := strings.ToLower(element.Name.Local)
 			attrs := attributeMap(element.Attr)
+			parentScale := scales[len(scales)-1]
+			if name == "svg" && parentScale == 0 {
+				parentScale = 1
+			}
+			scale := parentScale * transformScale(attrs["transform"])
+			if scale <= 0 {
+				// A zero or negative scale makes the drawing invisible or mirrored;
+				// clamp to a value the font gate always rejects instead of dropping
+				// the text from the measurement.
+				scale = 1e-6
+			}
+			scales = append(scales, scale)
 			switch name {
 			case "svg":
 				if geo.HasViewBox {
@@ -359,7 +376,7 @@ func ParseSVG(markup string) (Geometry, bool) {
 				textBuf.Reset()
 				current = TextMark{
 					MarkID:  firstNonEmpty(attrs["data-mark"], attrs["id"], attrs["class"]),
-					Size:    parseNumber(attrs["font-size"], 14),
+					Size:    parseNumber(attrs["font-size"], 14) * scale,
 					Anchor:  attrs["text-anchor"],
 					Bold:    strings.EqualFold(attrs["font-weight"], "bold") || parseNumber(attrs["font-weight"], 0) >= 600,
 					Fill:    attrs["fill"],
@@ -408,6 +425,9 @@ func ParseSVG(markup string) (Geometry, bool) {
 				}
 			}
 		case xml.EndElement:
+			if len(scales) > 1 {
+				scales = scales[:len(scales)-1]
+			}
 			if inText && depth == textDepth {
 				current.Text = strings.Join(strings.Fields(textBuf.String()), " ")
 				if current.Text != "" && current.Size > 0 {
@@ -443,6 +463,49 @@ func parseNumber(raw string, fallback float64) float64 {
 		return fallback
 	}
 	return parsed
+}
+
+// transformScale multiplies every scale() factor and every matrix() axis scale in
+// one transform attribute. Rotations and translations leave it at 1.
+func transformScale(transform string) float64 {
+	lower := strings.ToLower(strings.TrimSpace(transform))
+	if lower == "" {
+		return 1
+	}
+	factor := 1.0
+	for _, call := range []string{"scale(", "matrix("} {
+		rest := lower
+		for {
+			at := strings.Index(rest, call)
+			if at < 0 {
+				break
+			}
+			rest = rest[at+len(call):]
+			end := strings.Index(rest, ")")
+			if end < 0 {
+				break
+			}
+			fields := strings.FieldsFunc(rest[:end], func(r rune) bool { return r == ' ' || r == ',' })
+			if call == "scale(" {
+				if len(fields) == 0 {
+					break
+				}
+				first := math.Abs(parseNumber(fields[0], 1))
+				second := first
+				if len(fields) > 1 {
+					second = math.Abs(parseNumber(fields[1], 1))
+				}
+				factor *= math.Min(first, second)
+				continue
+			}
+			// matrix(a b c d e f): a and d are the axis scales.
+			if len(fields) < 4 {
+				break
+			}
+			factor *= math.Min(math.Abs(parseNumber(fields[0], 1)), math.Abs(parseNumber(fields[3], 1)))
+		}
+	}
+	return factor
 }
 
 // parseRotation reads the angle of a `rotate(a[,cx,cy])` transform, which is the

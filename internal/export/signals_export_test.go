@@ -19,6 +19,8 @@ import (
 	"deepread/internal/testkit"
 	"deepread/internal/view"
 	"deepread/internal/viz"
+
+	xhtml "golang.org/x/net/html"
 )
 
 func buildSignalFixture(t *testing.T) *testkit.ReviewedFixture {
@@ -403,5 +405,116 @@ func TestSignalBrowserArtifacts(t *testing.T) {
 		if _, err := Export(fixture.DocPath, outPath, opts); err != nil {
 			t.Fatalf("export %s: %v", name, err)
 		}
+	}
+}
+
+// TestPredictAnswerEvidenceMustSupportBoundClaims pins the answer-binding gate: a
+// reveal whose recorded answer lives in an unrelated paragraph (a voices block)
+// backs no claim the panel binds, so it is refused instead of staging a fact the
+// interaction never restates.
+func TestPredictAnswerEvidenceMustSupportBoundClaims(t *testing.T) {
+	fixture := buildSignalFixture(t)
+	mutated := fixture.Record
+	mutated.Signals = append([]review.Signal(nil), fixture.Record.Signals...)
+	found := false
+	for index := range mutated.Signals {
+		if mutated.Signals[index].ID == "pd-risk" {
+			mutated.Signals[index].AnswerEvidence = "e-voices"
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("synthetic signal record lost its predict interaction")
+	}
+	mutated = review.Sign(mutated, "synthetic-reviewer", review.VerdictApproved, "moved the answer", "2026-12-01T00:00:00Z")
+	if err := review.Save(fixture.DocPath, mutated); err != nil {
+		t.Fatalf("save mutated record: %v", err)
+	}
+	_, err := Export(fixture.DocPath, filepath.Join(t.TempDir(), "unbound-answer.html"), ExportOptions{Mode: bundle.ReadModeTranslated, Lang: "zh-CN"})
+	if err == nil {
+		t.Fatal("a predict answer recorded in an unrelated paragraph must not publish")
+	}
+	if !strings.Contains(err.Error(), "PREDICT_ANSWER_UNBOUND") {
+		t.Fatalf("expected PREDICT_ANSWER_UNBOUND, got %v", err)
+	}
+}
+
+// TestArtHitPlatesStayInsideTheSVGNamespace re-parses the delivered HTML as an
+// HTML5 document: the measured 44px hit plates must live in the SVG namespace
+// under <svg data-dr-art>, never after the wrapper's end tag where an HTML5 parser
+// would turn them into stray HTML elements.
+func TestArtHitPlatesStayInsideTheSVGNamespace(t *testing.T) {
+	html := exportSignalHTML(t, buildSignalFixture(t), ExportOptions{Mode: bundle.ReadModeTranslated, Lang: "zh-CN"})
+	doc, err := xhtml.Parse(strings.NewReader(html))
+	if err != nil {
+		t.Fatalf("parse delivered HTML: %v", err)
+	}
+	inside, outside := 0, 0
+	var walk func(node *xhtml.Node, artAncestors int)
+	walk = func(node *xhtml.Node, artAncestors int) {
+		if node.Type == xhtml.ElementNode {
+			if strings.EqualFold(htmlAttribute(node, "data-dr-art"), "true") {
+				artAncestors++
+			}
+			for _, class := range strings.Fields(htmlAttribute(node, "class")) {
+				if class != "dr-art-hit" {
+					continue
+				}
+				if artAncestors > 0 && node.Namespace == "svg" {
+					inside++
+					continue
+				}
+				outside++
+			}
+		}
+		for child := node.FirstChild; child != nil; child = child.NextSibling {
+			walk(child, artAncestors)
+		}
+	}
+	walk(doc, 0)
+	if inside == 0 {
+		t.Fatal("the delivered Art figure lost its measured hit plates")
+	}
+	if outside != 0 {
+		t.Fatalf("%d hit plate(s) were delivered outside <svg data-dr-art>", outside)
+	}
+}
+
+// TestVerifyRejectsTamperedArtStylesheetAndRemoteSubresource proves the release
+// gate re-validates a delivered Art stylesheet against the strict allowlist and
+// refuses a remote subresource, so a hand-edited HTML file cannot hide the book or
+// fetch a third-party origin when the reader opens it.
+func TestVerifyRejectsTamperedArtStylesheetAndRemoteSubresource(t *testing.T) {
+	fixture := buildSignalFixture(t)
+	outPath := filepath.Join(t.TempDir(), "tampered.html")
+	if _, err := Export(fixture.DocPath, outPath, ExportOptions{Mode: bundle.ReadModeTranslated, Lang: "zh-CN"}); err != nil {
+		t.Fatalf("export signal chapter: %v", err)
+	}
+	raw, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := string(raw)
+	honest := `<style>#art-tiers .plate{fill:#f2eee8;stroke:#866e5d;stroke-width:1.2}</style>`
+	if !strings.Contains(doc, honest) {
+		t.Fatal("compiled Art stylesheet is not present verbatim")
+	}
+	tampered := strings.Replace(doc, honest,
+		`<style>#art-tiers .plate{fill:#f2eee8}; main, body, .dr-document{display:none !important}</style>`+
+			`<img src="https://evil.example/x.png" alt="">`, 1)
+	tamperedPath := filepath.Join(t.TempDir(), "tampered-dark.html")
+	if err := os.WriteFile(tamperedPath, []byte(tampered), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	report, err := Verify(tamperedPath, VerifyOptions{})
+	if err == nil {
+		t.Fatalf("tampered delivery verified clean: %#v", report)
+	}
+	joined := err.Error()
+	if !strings.Contains(joined, "ART_UNSAFE_CSS") {
+		t.Fatalf("tampered Art stylesheet was not rejected: %v", joined)
+	}
+	if !strings.Contains(joined, "EXTERNAL_RESOURCE_FORBIDDEN") {
+		t.Fatalf("remote subresource was not rejected: %v", joined)
 	}
 }

@@ -687,6 +687,12 @@ func (r *genuiRenderer) renderImage(el *openuilang.Element) (string, error) {
 	} else if _, ok := safeOpenUIURL(src); !ok && strings.HasPrefix(strings.ToLower(src), "data:") {
 		return `<span class="dr-image-missing" role="img">Image unavailable</span>`, nil
 	}
+	if isRemoteResourceURL(strings.ToLower(strings.TrimSpace(src))) {
+		// The delivery is one offline file: a remote image would be a live network
+		// request on open, so it degrades to the same visible placeholder a missing
+		// asset uses.
+		return `<span class="dr-image-missing" role="img">Image unavailable</span>`, nil
+	}
 	style := safeCSSRadius(property(p, "radius"))
 	if ratio, ok := finiteNumber(property(p, "aspectRatio")); ok && ratio >= 0.2 && ratio <= 8 {
 		style += ";aspect-ratio:" + formatFloat(ratio)

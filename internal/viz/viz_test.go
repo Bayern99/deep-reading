@@ -516,3 +516,131 @@ func TestFigureHTMLDeclaresStrategyAndTables(t *testing.T) {
 		}
 	}
 }
+
+// artScratchBindings is the minimal live claim set the viz.Art gate tests bind to.
+func artScratchBindings() viz.Bindings { return viz.Bindings{"c1": {ClaimID: "c1"}} }
+
+// artScratchFigure is the smallest safe authored Art the rejection cases mutate.
+func artScratchFigure() viz.Art {
+	return viz.Art{ID: "art-x", Title: "Synthetic", Width: 300, Height: 150,
+		Body: `<text x="10" y="40" font-size="14" data-claim="c1">12 units</text>`}
+}
+
+// TestArtScopedCSSRejectsBreakoutAndEscape covers the S6 security regression: a
+// declaration or selector outside the strict allowlist is a compile-time
+// ART_UNSAFE_CSS rejection instead of a style that hides the whole book or
+// loads a remote resource.
+func TestArtScopedCSSRejectsBreakoutAndEscape(t *testing.T) {
+	cases := []struct {
+		name string
+		rule viz.ArtRule
+	}{
+		{"declaration breakout", viz.ArtRule{Selector: ".p", Declarations: "fill:#f2eee8} main, body, .dr-document{display:none !important"}},
+		{"style injection", viz.ArtRule{Selector: ".p", Declarations: `fill:#f2eee8</style><img src="https://evil.example/x.png"/><style>`}},
+		{"css escape", viz.ArtRule{Selector: ".p", Declarations: `fill:\75 rl(https://evil.example/x)`}},
+		{"image-set", viz.ArtRule{Selector: ".p", Declarations: `fill:image-set('//evil.example/x.png')`}},
+		{"font size", viz.ArtRule{Selector: ".p", Declarations: "font-size:4px"}},
+		{"display", viz.ArtRule{Selector: ".p", Declarations: "display:none"}},
+		{"visibility", viz.ArtRule{Selector: ".p", Declarations: "visibility:hidden"}},
+		{"transform", viz.ArtRule{Selector: ".p", Declarations: "transform:translate(-999px,0)"}},
+		{"content", viz.ArtRule{Selector: ".p", Declarations: `content:"hidden"`}},
+		{"undeclared token", viz.ArtRule{Selector: ".p", Declarations: "fill:var(--brand)"}},
+		{"keyword", viz.ArtRule{Selector: ".p", Declarations: "fill:hidden"}},
+		{"sibling combinator", viz.ArtRule{Selector: "#art-x ~ *", Declarations: "fill:#000000"}},
+		{"adjacent combinator", viz.ArtRule{Selector: "#art-x + section", Declarations: "fill:#000000"}},
+		{"child combinator", viz.ArtRule{Selector: "#art-x > text", Declarations: "fill:#000000"}},
+		{"prefix collision", viz.ArtRule{Selector: "#art-xother", Declarations: "fill:#000000"}},
+		{"has selector", viz.ArtRule{Selector: "#art-x:has(*) ~ *", Declarations: "fill:#000000"}},
+		{"root selector", viz.ArtRule{Selector: "#art-x :root", Declarations: "fill:#000000"}},
+		{"selector list", viz.ArtRule{Selector: "#art-x .a, body", Declarations: "fill:#000000"}},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			art := artScratchFigure()
+			art.CSS = []viz.ArtRule{testCase.rule}
+			_, diagnostics := viz.CompileArt(art, artScratchBindings(), viz.Labels{}, viz.CompileOptions{})
+			if !diagnostics.Has(viz.CodeArtUnsafeCSS) {
+				t.Fatalf("%s was accepted: %v", testCase.name, diagnostics.Issues)
+			}
+		})
+	}
+	for _, rule := range []viz.ArtRule{
+		{Selector: ".plate", Declarations: "fill:#f2eee8;stroke:#866e5d;stroke-width:1.2"},
+		{Selector: "#art-x text", Declarations: "fill:var(--ink)"},
+		{Selector: "#art-x .plate:hover", Declarations: "fill:rgba(18,52,86,0.5)"},
+		{Selector: "[data-claim=\"c1\"]", Declarations: "font-weight:600"},
+		{Selector: "#art-x g.plate[data-mark=\"grid\"] text", Declarations: "stroke-dasharray:3 4;opacity:0.8"},
+	} {
+		art := artScratchFigure()
+		art.CSS = []viz.ArtRule{rule}
+		if _, diagnostics := viz.CompileArt(art, artScratchBindings(), viz.Labels{}, viz.CompileOptions{}); !diagnostics.Empty() {
+			t.Fatalf("safe rule %q %q was rejected: %v", rule.Selector, rule.Declarations, diagnostics.Issues)
+		}
+	}
+}
+
+// TestArtFactGateSeesEveryScriptAndAttribute proves a numeral is a fact in any
+// script and in any text-bearing surface, and that a scaling transform can never
+// shrink type past the measured floor.
+func TestArtFactGateSeesEveryScriptAndAttribute(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		code string
+	}{
+		{"fullwidth", `<text x="10" y="40" font-size="14">４２％</text>`, viz.CodeArtUnboundFact},
+		{"cjk phrase", `<text x="10" y="40" font-size="14">四成</text>`, viz.CodeArtUnboundFact},
+		{"cjk compound", `<text x="10" y="40" font-size="14">五十</text>`, viz.CodeArtUnboundFact},
+		{"desc", `<desc>about 50 units</desc><rect x="1" y="1" width="10" height="10"/>`, viz.CodeArtUnboundFact},
+		{"aria label", `<rect x="1" y="1" width="10" height="10" aria-label="50 units"/>`, viz.CodeArtUnboundFact},
+		{"data label", `<rect x="1" y="1" width="10" height="10" data-label="50 units"/>`, viz.CodeArtUnboundFact},
+		{"scaled text", `<g transform="scale(0.3)"><text x="10" y="40" font-size="14" data-claim="c1">12 units</text></g>`, viz.CodeArtUnsafeSVG},
+		{"matrix text", `<g transform="matrix(0.4 0 0 0.4 0 0)"><text x="10" y="40" font-size="14" data-claim="c1">12 units</text></g>`, viz.CodeArtUnsafeSVG},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			art := artScratchFigure()
+			art.Body = testCase.body
+			_, diagnostics := viz.CompileArt(art, artScratchBindings(), viz.Labels{}, viz.CompileOptions{})
+			if !diagnostics.Has(testCase.code) {
+				t.Fatalf("%s: got %v want %s", testCase.name, diagnostics.Issues, testCase.code)
+			}
+		})
+	}
+	// An ordinal such as 第一层 is not a fact, so a bound label without a claim
+	// stays legal for pure wording.
+	art := artScratchFigure()
+	art.Body = `<text x="10" y="40" font-size="14">第一层说明文字</text>`
+	if _, diagnostics := viz.CompileArt(art, artScratchBindings(), viz.Labels{}, viz.CompileOptions{}); !diagnostics.Empty() {
+		t.Fatalf("ordinal wording was treated as a fact: %v", diagnostics.Issues)
+	}
+}
+
+// TestArtKeepsHitPlatesInsideTheSVGAndNamespacesAuthoredIDs covers the two
+// structural regressions: the compiled wrapper must close after the measured hit
+// plates, and an authored id may never shadow a book DOM id.
+func TestArtKeepsHitPlatesInsideTheSVGAndNamespacesAuthoredIDs(t *testing.T) {
+	art := artScratchFigure()
+	art.Body = `<defs><clipPath id="cut"><rect x="0" y="0" width="100" height="100"/></clipPath></defs>` +
+		`<rect id="dr-runtime" x="1" y="1" width="10" height="10" clip-path="url(#cut)"/>` +
+		`<text x="10" y="40" font-size="14" data-claim="c1">12 units</text>`
+	compiled, diagnostics := viz.CompileArt(art, artScratchBindings(), viz.Labels{}, viz.CompileOptions{})
+	if !diagnostics.Empty() {
+		t.Fatalf("safe namespaced declaration was rejected: %v", diagnostics.Issues)
+	}
+	svg := compiled.SVG
+	if !strings.HasSuffix(svg, "</svg>") {
+		t.Fatalf("the compiled wrapper must close last: %s", svg)
+	}
+	hitAt := strings.Index(svg, `class="dr-art-hit"`)
+	closeAt := strings.LastIndex(svg, "</svg>")
+	if hitAt < 0 || closeAt < hitAt {
+		t.Fatalf("the measured hit plates are not inside the SVG: %s", svg)
+	}
+	if strings.Contains(svg, `id="dr-runtime"`) || strings.Contains(svg, `id="cut"`) {
+		t.Fatalf("an authored id was not figure-namespaced: %s", svg)
+	}
+	if !strings.Contains(svg, `id="art-x-dr-runtime"`) || !strings.Contains(svg, `url(#art-x-cut)`) {
+		t.Fatalf("the authored id namespace was not applied consistently: %s", svg)
+	}
+}

@@ -324,3 +324,42 @@ func PresentedClaimIDs(layout []LayoutBlock) []string {
 	}
 	return out
 }
+
+// LayoutClaimRefs returns every live claim id one layout container presents, in
+// a stable order. The impact preview and the signal gate both read it, so a
+// container and the claims it arranges stay bound together.
+func LayoutClaimRefs(block LayoutBlock) []string {
+	seen := map[string]bool{}
+	out := make([]string, 0, 8)
+	add := func(id string) {
+		id = strings.TrimSpace(id)
+		if id == "" || seen[id] {
+			return
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	for _, id := range block.ClaimIDs {
+		add(id)
+	}
+	for _, id := range block.Aside {
+		add(id)
+	}
+	for _, pane := range block.Panes {
+		for _, id := range pane.ClaimIDs {
+			add(id)
+		}
+	}
+	for _, id := range block.Stage {
+		add(id)
+	}
+	for _, step := range block.Steps {
+		for _, id := range step.ClaimIDs {
+			add(id)
+		}
+	}
+	if pullQuote := strings.TrimSpace(block.PullQuote); pullQuote != "" {
+		add(pullQuote)
+	}
+	return out
+}

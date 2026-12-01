@@ -412,6 +412,9 @@ func canonicalPatchJSON(patch Patch, lang string, noteIDs []string, approve bool
 		Media        []any
 		Path         []any
 		Expressions  []any
+		Graphics     []any
+		Signals      []any
+		Layout       []any
 	}
 	out := canonical{
 		Lang: strings.TrimSpace(lang), Approve: approve,
@@ -437,6 +440,15 @@ func canonicalPatchJSON(patch Patch, lang string, noteIDs []string, approve bool
 		return nil, err
 	}
 	if out.Expressions, err = canonicalList(patch.Expressions); err != nil {
+		return nil, err
+	}
+	if out.Graphics, err = canonicalList(patch.Graphics); err != nil {
+		return nil, err
+	}
+	if out.Signals, err = canonicalList(patch.Signals); err != nil {
+		return nil, err
+	}
+	if out.Layout, err = canonicalList(patch.Layout); err != nil {
 		return nil, err
 	}
 	sort.Strings(out.Langs)

@@ -316,6 +316,11 @@ html:not(.dr-js) .dr-source-popover:popover-open, html:not(.dr-js) .dr-popover-c
 .dr-orig-inline { display: none; margin-top: .35rem; color: var(--muted); font-size: .9em; line-height: 1.65; }
 .dr-js[data-lang-mode="bilingual"] .dr-orig-inline { display: block; }
 .dr-js[data-lang-mode="bilingual"] .dr-reading-block { margin-bottom: 1.65rem; }
+/* The static document follows its own delivery mode, so a reader with scripting
+   disabled still sees both faces of a bilingual delivery (the constant runtime
+   only has to move them when the reader switches language at run time). */
+html[data-lang-mode="bilingual"] .dr-orig-inline { display: block; }
+html[data-lang-mode="bilingual"] .dr-reading-block { margin-bottom: 1.65rem; }
 .dr-fig { margin: 1.75rem 0 1.5rem; font-family: var(--sans); }
 .dr-fig-title { font-family: var(--serif); font-size: 1.05rem; font-weight: 600; line-height: 1.5; margin-bottom: .5rem; }
 .dr-fig-subtitle { display: block; font-family: var(--sans); font-size: .8rem; font-weight: 400; color: var(--muted); margin-top: .2rem; }
@@ -331,7 +336,7 @@ html:not(.dr-js) .dr-source-popover:popover-open, html:not(.dr-js) .dr-popover-c
 .dr-fig-table-wrap { overflow-x: auto; margin: .85rem 0 0; }
 .dr-fig-table { width: 100%; border-collapse: collapse; font-size: .8rem; line-height: 1.5; border-top: 1px solid var(--rule); }
 .dr-fig-table caption { text-align: left; font-size: .78rem; color: var(--muted); padding: .35rem 0; }
-.dr-fig-table th, .dr-fig-table td { text-align: left; padding: .4rem .5rem; border-bottom: 1px solid var(--rule); vertical-align: top; }
+.dr-fig-table th, .dr-fig-table td { text-align: left; padding: .4rem .5rem; border-bottom: 1px solid var(--rule); vertical-align: top; overflow-wrap: anywhere; word-break: normal; hyphens: auto; }
 .dr-fig-table th { font-weight: 600; color: var(--ink); }
 .dr-fig-table-group th { color: var(--muted); font-weight: 500; }
 .dr-fig-compare-cell { color: var(--muted); }

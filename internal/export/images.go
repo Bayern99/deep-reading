@@ -125,7 +125,12 @@ func (t *imageTransformer) transformImage(image *ast.Image) error {
 	destination := strings.TrimSpace(string(image.Destination))
 	probe := strings.ToLower(urlSchemeProbe(destination))
 	switch {
-	case strings.HasPrefix(probe, "http://"), strings.HasPrefix(probe, "https://"):
+	case isRemoteResourceURL(probe):
+		// A delivery is one offline file. A remote image would fetch a third-party
+		// origin the moment the reader opens the chapter (and would report the
+		// reader to that origin), so the reference is neutralized to its alt text
+		// instead of shipping a live subresource request.
+		image.Destination = nil
 		return nil
 	case strings.HasPrefix(probe, "data:"):
 		if !safeDataImageURI(probe) {

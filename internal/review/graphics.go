@@ -11,7 +11,9 @@ package review
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"sort"
+	"strconv"
 	"strings"
 
 	"deepread/internal/viz"
@@ -300,6 +302,7 @@ func checkGraphics(record Record, lang string, findings *collector) {
 		for index, table := range graphic.Tables {
 			checkMetricTable(table, fmt.Sprintf("%s/tables/%d", path, index), findings)
 		}
+		checkGraphicValues(record, graphic, path, findings)
 		if figure, err := GraphicFigure(record, graphic, lang, nil); err != nil {
 			if compiled, ok := err.(*graphicError); ok {
 				for _, issue := range compiled.diagnostics.Issues {
@@ -376,6 +379,260 @@ func graphicsDigestKey(graphics []Graphic) []string {
 			raw = []byte(graphic.ID)
 		}
 		out = append(out, string(raw))
+	}
+	return out
+}
+
+// --- claim-value binding -------------------------------------------------
+
+// claimNumericValue is the reviewed numeric value one claim carries.
+type claimNumericValue struct {
+	value     float64
+	tolerance float64
+}
+
+// claimNumericValues resolves every claim's reviewed value: the recorded
+// Meaning.Value, or the recomputed result of the calculation that produces it.
+// A graph point bound to one of these claims may never contradict it.
+func claimNumericValues(record Record) map[string]claimNumericValue {
+	out := make(map[string]claimNumericValue, len(record.Claims))
+	for _, claim := range record.Claims {
+		if claim.Meaning.Value == nil {
+			continue
+		}
+		amount, err := parseAmount(claim.Meaning.Value.Amount)
+		if err != nil {
+			continue
+		}
+		value, _ := amount.Float64()
+		if math.IsNaN(value) || math.IsInf(value, 0) {
+			continue
+		}
+		out[claim.ID] = claimNumericValue{value: value, tolerance: claimValueTolerance(claim.Meaning.Precision, value)}
+	}
+	computed, err := ComputeAll(record)
+	if err != nil {
+		return out
+	}
+	for _, result := range computed {
+		if _, exists := out[result.ClaimID]; exists {
+			continue
+		}
+		value, convErr := strconv.ParseFloat(strings.TrimSpace(result.Value), 64)
+		if convErr != nil || math.IsNaN(value) || math.IsInf(value, 0) {
+			continue
+		}
+		tolerance := 0.5 * math.Pow(10, -float64(result.Precision))
+		out[result.ClaimID] = claimNumericValue{value: value, tolerance: tolerance}
+	}
+	return out
+}
+
+// claimValueTolerance reads the reviewed display precision (decimal places) and
+// falls back to a half-percent of the value, so a rounded display still matches
+// while a stale or invented number does not.
+func claimValueTolerance(precision string, value float64) float64 {
+	if places, err := strconv.Atoi(strings.TrimSpace(precision)); err == nil && places >= 0 && places <= 6 {
+		return 0.5 * math.Pow(10, -float64(places))
+	}
+	tolerance := math.Abs(value) * 0.005
+	if tolerance < 1e-9 {
+		tolerance = 1e-9
+	}
+	return tolerance
+}
+
+// graphicValueDatum is one plotted (or printed) number bound to a claim.
+type graphicValueDatum struct {
+	mark  string
+	claim string
+	value float64
+}
+
+// graphicValueData collects every datum of one graphic that can be compared with
+// a reviewed claim value: plot points, plot rules, and Art text bindings.
+func graphicValueData(record Record, graphic Graphic, lang string) []graphicValueDatum {
+	out := make([]graphicValueDatum, 0, 8)
+	addPlot := func(plot *viz.Plot) {
+		if plot == nil {
+			return
+		}
+		groups := append([]viz.PlotSeries(nil), plot.Series...)
+		for _, facet := range plot.Facets {
+			groups = append(groups, facet.Series...)
+		}
+		for _, series := range groups {
+			for _, point := range series.Points {
+				claim := strings.TrimSpace(point.ClaimID)
+				if claim == "" {
+					claim = strings.TrimSpace(series.ClaimID)
+				}
+				if claim == "" || point.Y == nil {
+					continue
+				}
+				out = append(out, graphicValueDatum{mark: series.Name + "/" + point.X, claim: claim, value: *point.Y})
+			}
+		}
+		for _, rule := range plot.Rules {
+			if claim := strings.TrimSpace(rule.ClaimID); claim != "" && rule.Y != nil {
+				out = append(out, graphicValueDatum{mark: firstNonEmpty(rule.ID, rule.Label), claim: claim, value: *rule.Y})
+			}
+		}
+	}
+	addPlot(graphic.Plot)
+	if strings.EqualFold(strings.TrimSpace(graphic.Kind), GraphicArt) && graphic.Art != nil {
+		compiled, diagnostics := viz.CompileArt(*graphic.Art, GraphicBindings(record), VizLabels(lang), viz.CompileOptions{})
+		if diagnostics.Empty() {
+			for _, fact := range compiled.Facts {
+				if strings.TrimSpace(fact.ClaimID) == "" {
+					continue
+				}
+				numbers := numericTokens(fact.Text)
+				if len(numbers) != 1 {
+					continue
+				}
+				out = append(out, graphicValueDatum{mark: fact.Text, claim: fact.ClaimID, value: numbers[0]})
+			}
+		}
+	}
+	return out
+}
+
+// numericTokens extracts the plain decimal numbers of one text run.
+func numericTokens(text string) []float64 {
+	out := make([]float64, 0, 2)
+	start := -1
+	for index, r := range text {
+		isNumber := (r >= '0' && r <= '9') || r == '.' || (r == '-' && start == index)
+		if isNumber {
+			if start < 0 {
+				start = index
+			}
+			continue
+		}
+		if start >= 0 {
+			if value, err := strconv.ParseFloat(text[start:index], 64); err == nil {
+				out = append(out, value)
+			}
+			start = -1
+		}
+	}
+	if start >= 0 {
+		if value, err := strconv.ParseFloat(text[start:], 64); err == nil {
+			out = append(out, value)
+		}
+	}
+	return out
+}
+
+// checkGraphicValues proves a plotted or printed number never contradicts the
+// reviewed claim it binds, so a stale figure (`Y=999`, or `240` left behind after
+// a revision moved the claim to `250`) is refused at compile time with
+// GRAPHIC_VALUE_MISMATCH instead of shipping beside its own corrected prose.
+//
+// The check only speaks when the binding is unambiguous: one claim that carries
+// exactly one datum in this figure. A claim bound to several points (a trend, a
+// scenario fan) keeps its reviewed value as the series contract, not as one
+// plotted coordinate.
+func checkGraphicValues(record Record, graphic Graphic, path string, findings *collector) {
+	values := claimNumericValues(record)
+	if len(values) == 0 {
+		return
+	}
+	data := graphicValueData(record, graphic, record.PrimaryLang())
+	if len(data) == 0 {
+		return
+	}
+	uses := map[string]int{}
+	for _, datum := range data {
+		uses[datum.claim]++
+	}
+	for _, datum := range data {
+		if uses[datum.claim] != 1 {
+			continue
+		}
+		reviewed, ok := values[datum.claim]
+		if !ok {
+			continue
+		}
+		if math.Abs(datum.value-reviewed.value) <= reviewed.tolerance+1e-9 {
+			continue
+		}
+		findings.add("GRAPHIC_VALUE_MISMATCH", path,
+			fmt.Sprintf("graphic %q plots %s for claim %q, but the reviewed value is %s (tolerance %s)",
+				graphic.ID, formatGraphicNumber(datum.value), datum.claim,
+				formatGraphicNumber(reviewed.value), formatGraphicNumber(reviewed.tolerance)),
+			fmt.Sprintf("Update the datum to the reviewed value (or revise the claim and the datum together in one review revise patch): mark %q.", datum.mark))
+	}
+}
+
+// formatGraphicNumber renders a measured value without trailing noise.
+func formatGraphicNumber(value float64) string {
+	return strconv.FormatFloat(value, 'f', -1, 64)
+}
+
+// GraphicClaimRefs returns every live claim id one graphic binds: the plot
+// series, points, rules, and annotations, the diagram nodes and edges, the image
+// hotspots, the Art text bindings, the metric-table rows, and the mandatory
+// requires[] qualification list. The impact preview and the predict-answer gate
+// both read it, so a figure and the claims it restates never drift apart.
+func GraphicClaimRefs(graphic Graphic) []string {
+	seen := map[string]bool{}
+	out := make([]string, 0, 8)
+	add := func(id string) {
+		id = strings.TrimSpace(id)
+		if id == "" || seen[id] {
+			return
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	for _, id := range graphic.Requires {
+		add(id)
+	}
+	if plot := graphic.Plot; plot != nil {
+		series := append([]viz.PlotSeries(nil), plot.Series...)
+		for _, facet := range plot.Facets {
+			series = append(series, facet.Series...)
+		}
+		for _, entry := range series {
+			add(entry.ClaimID)
+			for _, point := range entry.Points {
+				add(point.ClaimID)
+			}
+		}
+		for _, rule := range plot.Rules {
+			add(rule.ClaimID)
+		}
+		for _, annotation := range plot.Annotations {
+			add(annotation.ClaimID)
+		}
+		for _, region := range plot.Unreported {
+			add(region.ClaimID)
+		}
+	}
+	if diagram := graphic.Diagram; diagram != nil {
+		for _, node := range diagram.Nodes {
+			add(node.ClaimID)
+		}
+		for _, edge := range diagram.Edges {
+			add(edge.ClaimID)
+		}
+	}
+	if image := graphic.Image; image != nil {
+		for _, hotspot := range image.Hotspots {
+			add(hotspot.ClaimID)
+		}
+	}
+	if art := graphic.Art; art != nil {
+		for _, binding := range art.TextBindings {
+			add(binding.ClaimID)
+		}
+	}
+	for _, table := range graphic.Tables {
+		for _, row := range table.Rows {
+			add(row.ClaimID)
+		}
 	}
 	return out
 }

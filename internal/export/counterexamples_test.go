@@ -42,6 +42,8 @@ import (
 	"deepread/internal/testkit"
 	"deepread/internal/view"
 	"deepread/internal/viz"
+
+	xhtml "golang.org/x/net/html"
 )
 
 const (
@@ -1720,6 +1722,169 @@ func counterexamples(t *testing.T, book *synthBook) []testkit.Counterexample {
 					Detail: fmt.Sprintf("island regions=%d, per-view templates=%d", regions, templates)}, nil
 			},
 		},
+		{
+			ID: "CX-38-06", Issue: "#38", Class: "art-sanitization",
+			Trigger:  "author a scoped Art CSS rule whose value closes the declaration block, hides the book, or injects markup",
+			Expected: "the declaration allowlist rejects the value with ART_UNSAFE_CSS instead of shipping a stylesheet that can hide the delivery or load a remote image",
+			Run: func() (testkit.Outcome, error) {
+				payloads := []string{
+					"fill:#f2eee8} main, body, .dr-document{display:none !important",
+					`fill:#f2eee8</style><img src="https://evil.example/x.png"/><style>`,
+					`fill:\75 rl(https://evil.example/x.png)`,
+					`fill:image-set('//evil.example/x.png')`,
+				}
+				rejected := 0
+				for _, declarations := range payloads {
+					art := viz.Art{ID: "art-probe", Title: "Synthetic", Width: 300, Height: 150,
+						Body: `<text x="10" y="40" font-size="14" data-claim="c1">12 units</text>`,
+						CSS:  []viz.ArtRule{{Selector: ".p", Declarations: declarations}}}
+					_, diagnostics := viz.CompileArt(art, viz.Bindings{"c1": {ClaimID: "c1"}}, viz.Labels{}, viz.CompileOptions{})
+					if diagnostics.Has("ART_UNSAFE_CSS") {
+						rejected++
+					}
+				}
+				passing := rejected == len(payloads)
+				return testkit.Outcome{Reproduced: !passing, Passing: passing,
+					Detail: fmt.Sprintf("breakout/injection payloads rejected=%d/%d", rejected, len(payloads))}, nil
+			},
+		},
+		{
+			ID: "CX-38-07", Issue: "#38", Class: "art-sanitization",
+			Trigger:  "scope an Art CSS selector with a sibling combinator, a prefix collision, or :has",
+			Expected: "every selector must parse as #<figure-id> plus descendant compounds, so the escape is ART_UNSAFE_CSS",
+			Run: func() (testkit.Outcome, error) {
+				selectors := []string{"#art-probe ~ *", "#art-probe + section", "#art-probe > text", "#art-probeother", "#art-probe:has(*) ~ *"}
+				rejected := 0
+				for _, selector := range selectors {
+					art := viz.Art{ID: "art-probe", Title: "Synthetic", Width: 300, Height: 150,
+						Body: `<text x="10" y="40" font-size="14" data-claim="c1">12 units</text>`,
+						CSS:  []viz.ArtRule{{Selector: selector, Declarations: "fill:#1c1b18"}}}
+					_, diagnostics := viz.CompileArt(art, viz.Bindings{"c1": {ClaimID: "c1"}}, viz.Labels{}, viz.CompileOptions{})
+					if diagnostics.Has("ART_UNSAFE_CSS") {
+						rejected++
+					}
+				}
+				passing := rejected == len(selectors)
+				return testkit.Outcome{Reproduced: !passing, Passing: passing,
+					Detail: fmt.Sprintf("selector escapes rejected=%d/%d", rejected, len(selectors))}, nil
+			},
+		},
+		{
+			ID: "CX-38-08", Issue: "#38", Class: "art-sanitization",
+			Trigger:  "open the delivered Art figure and inspect where its measured 44px hit plates sit",
+			Expected: "every .dr-art-hit plate is a child of <svg data-dr-art> in the SVG namespace, never after the wrapper's end tag",
+			Run: func() (testkit.Outcome, error) {
+				html := exportSignalHTML(t, buildSignalFixture(t), ExportOptions{Mode: bundle.ReadModeTranslated, Lang: "zh-CN"})
+				doc, err := xhtml.Parse(strings.NewReader(html))
+				if err != nil {
+					return testkit.Outcome{}, err
+				}
+				inside, outside := 0, 0
+				var walk func(node *xhtml.Node, inArt bool)
+				walk = func(node *xhtml.Node, inArt bool) {
+					if node.Type == xhtml.ElementNode {
+						if strings.EqualFold(htmlAttribute(node, "data-dr-art"), "true") {
+							inArt = true
+						}
+						if hasClass(attrNodeMap(node), "dr-art-hit") {
+							if inArt && node.Namespace == "svg" {
+								inside++
+							} else {
+								outside++
+							}
+						}
+					}
+					for child := node.FirstChild; child != nil; child = child.NextSibling {
+						walk(child, inArt)
+					}
+				}
+				walk(doc, false)
+				passing := inside > 0 && outside == 0
+				return testkit.Outcome{Reproduced: !passing, Passing: passing,
+					Detail: fmt.Sprintf("hit plates inside <svg data-dr-art>=%d, outside=%d", inside, outside)}, nil
+			},
+		},
+		{
+			ID: "CX-38-09", Issue: "#38", Class: "art-sanitization",
+			Trigger:  "print a full-width or CJK numeral, describe the figure in <desc>/aria-label, or shrink the drawing with scale(0.3)",
+			Expected: "the fact gate reads every script and every text-bearing surface, and a scaling transform can never shrink type below the 12px floor",
+			Run: func() (testkit.Outcome, error) {
+				cases := []struct {
+					body string
+					code string
+				}{
+					{`<text x="10" y="40" font-size="14">４２％</text>`, "ART_UNBOUND_FACT"},
+					{`<text x="10" y="40" font-size="14">四成</text>`, "ART_UNBOUND_FACT"},
+					{`<text x="10" y="40" font-size="14">五十</text>`, "ART_UNBOUND_FACT"},
+					{`<desc>about 50 units</desc><rect x="1" y="1" width="10" height="10"/>`, "ART_UNBOUND_FACT"},
+					{`<rect x="1" y="1" width="10" height="10" aria-label="50 units"/>`, "ART_UNBOUND_FACT"},
+					{`<g transform="scale(0.3)"><text x="10" y="40" font-size="14" data-claim="c1">12 units</text></g>`, "ART_UNSAFE_SVG"},
+				}
+				rejected := 0
+				for _, testCase := range cases {
+					art := viz.Art{ID: "art-probe", Title: "Synthetic", Width: 300, Height: 150, Body: testCase.body}
+					_, diagnostics := viz.CompileArt(art, viz.Bindings{"c1": {ClaimID: "c1"}}, viz.Labels{}, viz.CompileOptions{})
+					if diagnostics.Has(testCase.code) {
+						rejected++
+					}
+				}
+				passing := rejected == len(cases)
+				return testkit.Outcome{Reproduced: !passing, Passing: passing,
+					Detail: fmt.Sprintf("unbound numeral / hidden type cases rejected=%d/%d", rejected, len(cases))}, nil
+			},
+		},
+		{
+			ID: "CX-38-10", Issue: "#38", Class: "graphic-claim-binding",
+			Trigger:  "revise a claim from 240 to 250 while the plot bound to it still plots 240",
+			Expected: "the stale datum is refused with GRAPHIC_VALUE_MISMATCH, and patching the figure in the same revision reports both the figure and the signal that hang on the claim",
+			Run: func() (testkit.Outcome, error) {
+				fixture, err := testkit.BuildSignalChapter(t.TempDir())
+				if err != nil {
+					return testkit.Outcome{}, err
+				}
+				claimPatch := json.RawMessage(`{"id":"c-fund-north","meaning":{"value":{"amount":"250"}}}`)
+				_, staleErr := review.Revise(fixture.DocPath, review.ReviseOptions{
+					Patch:  review.Patch{Claims: []json.RawMessage{claimPatch}},
+					DryRun: true, Force: true, Lang: "zh-CN",
+				})
+				mismatch := staleErr != nil && strings.Contains(staleErr.Error(), "GRAPHIC_VALUE_MISMATCH")
+				graphic, found := fixture.Record.GraphicByID("p-funding")
+				if !found {
+					return testkit.Outcome{}, errors.New("synthetic signal record lost its funding plot")
+				}
+				plot := *graphic.Plot
+				series := append([]viz.PlotSeries(nil), plot.Series...)
+				points := append([]viz.Point(nil), series[0].Points...)
+				raised := 250.0
+				points[0].Y = &raised
+				series[0].Points = points
+				plot.Series = series
+				graphic.Plot = &plot
+				rawGraphic, err := json.Marshal(graphic)
+				if err != nil {
+					return testkit.Outcome{}, err
+				}
+				dry, err := review.Revise(fixture.DocPath, review.ReviseOptions{
+					Patch: review.Patch{
+						Claims:   []json.RawMessage{claimPatch},
+						Graphics: []json.RawMessage{rawGraphic},
+					},
+					DryRun: true, Force: true, Lang: "zh-CN",
+				})
+				if err != nil {
+					return testkit.Outcome{Reproduced: true, Detail: fmt.Sprintf("stale mismatch=%v, complete revision error=%v", mismatch, err)}, nil
+				}
+				impact := dry.Impact
+				graphics, signals := []string{}, []string{}
+				if impact != nil {
+					graphics, signals = impact.AffectedGraphics, impact.AffectedSignals
+				}
+				named := contains(graphics, "p-funding") && contains(signals, "sel-funding")
+				passing := mismatch && named
+				return testkit.Outcome{Reproduced: !passing, Passing: passing,
+					Detail: fmt.Sprintf("stale datum refused=%v, affected graphics=%v signals=%v", mismatch, graphics, signals)}, nil
+			},
+		},
 	}
 }
 
@@ -1934,6 +2099,11 @@ var expectedPassingIDs = []string{
 	"CX-38-03",
 	"CX-38-04",
 	"CX-38-05",
+	"CX-38-06",
+	"CX-38-07",
+	"CX-38-08",
+	"CX-38-09",
+	"CX-38-10",
 }
 
 func TestCounterexampleRegistry(t *testing.T) {
@@ -2010,4 +2180,24 @@ func TestCounterexampleRegistryHygiene(t *testing.T) {
 	if err != nil {
 		t.Fatalf("walk synthetic book: %v", err)
 	}
+}
+
+// contains reports whether values holds target.
+func contains(values []string, target string) bool {
+	for _, value := range values {
+		if value == target {
+			return true
+		}
+	}
+	return false
+}
+
+// attrNodeMap projects one parsed element's attributes into a lowercase map, so a
+// registry case can read a delivered figure's markers exactly as the gate does.
+func attrNodeMap(node *xhtml.Node) map[string]string {
+	out := make(map[string]string, len(node.Attr))
+	for _, attr := range node.Attr {
+		out[strings.ToLower(attr.Key)] = attr.Val
+	}
+	return out
 }

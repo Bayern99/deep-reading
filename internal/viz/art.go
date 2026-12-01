@@ -19,7 +19,9 @@ import (
 	"html"
 	"io"
 	"math"
+	"regexp"
 	"strings"
+	"unicode"
 )
 
 // Structured Art codes. They are stable: an Agent branches on them, the CLI
@@ -122,6 +124,7 @@ var artAllowedAttributes = map[string]bool{
 	"transform": true, "font-size": true, "font-family": true, "font-weight": true,
 	"text-anchor": true, "dominant-baseline": true, "letter-spacing": true,
 	"class": true, "id": true, "data-claim": true, "data-mark": true,
+	"data-label": true, "title": true, "pointer-events": true,
 	"data-dr-strategy": true, "aria-label": true, "role": true, "tabindex": true,
 	"vector-effect": true, "marker-end": true, "clip-path": true,
 	"offset": true, "stop-color": true, "stop-opacity": true,
@@ -130,10 +133,15 @@ var artAllowedAttributes = map[string]bool{
 }
 
 // artForbiddenAttributeValue rejects an attribute value that could load or run
-// anything.
+// anything. A same-document fragment reference such as url(#clip) never leaves
+// the delivery, so it is the one allowed url() form; the sanitizer later
+// namespaces the fragment with the figure id.
 func artForbiddenAttributeValue(value string) (string, bool) {
 	lower := strings.ToLower(value)
-	for _, needle := range []string{"url(", "javascript:", "@import", "expression(", "data:text/html", "vbscript:"} {
+	for _, needle := range []string{
+		"javascript:", "@import", "expression(", "data:text/html", "vbscript:",
+		"image-set(", "cross-fade(", "element(", "-moz-binding",
+	} {
 		if strings.Contains(lower, needle) {
 			return needle, true
 		}
@@ -141,8 +149,6 @@ func artForbiddenAttributeValue(value string) (string, bool) {
 	if strings.Contains(lower, "://") {
 		return "://", true
 	}
-	// A same-document fragment reference (url(#dr-arrow)) never leaves the
-	// delivery, so it is the one allowed url() form.
 	for rest := lower; ; {
 		at := strings.Index(rest, "url(")
 		if at < 0 {
@@ -152,6 +158,15 @@ func artForbiddenAttributeValue(value string) (string, bool) {
 		if !strings.HasPrefix(rest, "#") {
 			return "url(", true
 		}
+		end := strings.IndexByte(rest, ')')
+		if end < 0 {
+			return "url(", true
+		}
+		fragment := rest[1:end]
+		if fragment == "" || strings.ContainsAny(fragment, " \t\"'") {
+			return "url(", true
+		}
+		rest = rest[end+1:]
 	}
 }
 
@@ -235,7 +250,7 @@ func CompileArt(art Art, bindings Bindings, labels Labels, opts CompileOptions) 
 		out.WriteString(artGrid(width, height, art.Grid))
 	}
 	out.WriteString(body)
-	out.WriteString(artHitTargets(body, width))
+	out.WriteString(artHitTargets(body, width, artHitPlateSize(width, strategy, opts)))
 	out.WriteString(`</svg>`)
 
 	compiled := CompiledArt{
@@ -260,10 +275,29 @@ func CompileArt(art Art, bindings Bindings, labels Labels, opts CompileOptions) 
 	return compiled, Diagnostics{Issues: issues}
 }
 
-// artHitTargets emits one measured 44px hit plate per factual text run, so a
-// bound fact is a real pointer target instead of a 14px word. The plates carry
-// the same claim binding as the text they cover.
-func artHitTargets(body string, canvasWidth float64) string {
+// artHitPlateSize returns the hit-plate size in user units that still renders at
+// the 44px CSS minimum at every measured viewport. A plate authored as exactly 44
+// user units would render at 43.7px inside a 300-unit canvas on a 360px phone, so
+// the compiler solves the scale instead of leaving the gate to fail.
+func artHitPlateSize(canvasWidth float64, strategy Strategy, opts CompileOptions) float64 {
+	options := figureGeometryOptions(strategy, opts).withDefaults()
+	size := options.MinTouchTarget
+	for _, viewport := range options.Viewports {
+		scale := EffectiveScaleWithin(strategy, canvasWidth, viewport, options.ContentInset)
+		if scale <= 0 {
+			continue
+		}
+		if needed := options.MinTouchTarget / scale; needed > size {
+			size = needed
+		}
+	}
+	return math.Ceil(size)
+}
+
+// artHitTargets emits one measured hit plate per factual text run, so a bound
+// fact is a real pointer target instead of a 14px word. The plates carry the
+// same claim binding as the text they cover, and they stay inside the SVG.
+func artHitTargets(body string, canvasWidth, plate float64) string {
 	var out strings.Builder
 	rest := body
 	for {
@@ -291,9 +325,9 @@ func artHitTargets(body string, canvasWidth float64) string {
 			} else if anchor == "end" {
 				x -= width
 			}
-			plateWidth, plateHeight := math.Max(44, width+8), 44.0
+			plateWidth, plateHeight := math.Max(plate, width+8), plate
 			if x+plateWidth > canvasWidth {
-				plateWidth = math.Max(44, canvasWidth-x)
+				plateWidth = math.Max(plate, canvasWidth-x)
 			}
 			plateY := math.Max(0, y-size)
 			out.WriteString(`<rect class="dr-art-hit" data-dr-hit="true" data-claim="` + html.EscapeString(claim) + `"` +
@@ -369,6 +403,18 @@ func artTable(art Art, facts []ArtTextBinding, labels Labels) TableSpec {
 // sanitizeArt parses the authored fragment, rejects everything outside the safe
 // inert subset, re-serializes the validated markup, scopes the CSS, and returns
 // the factual text runs together with their declared claim bindings.
+//
+// Three properties are load-bearing for the delivery contract:
+//
+//   - Every authored character run (text, title, desc, and any stray markup text)
+//     and every text-bearing attribute (aria-label, data-label, title) is checked
+//     for a factual numeral, including full-width and CJK numerals, so a number
+//     can never reach the reader without the reviewed claim that carries it.
+//   - Authored ids and same-document url(#…) references are namespaced with the
+//     figure id, so an authored id can never collide with a book DOM id (for
+//     example an id the constant runtime owns).
+//   - The wrapper <svg> the sanitizer skips is never closed early: the measured
+//     hit plates the compiler appends stay inside the SVG namespace.
 func sanitizeArt(id, body string, rules []ArtRule, bindingsByText map[string]string) (string, []string, []ArtTextBinding, []Issue) {
 	issues := make([]Issue, 0)
 	add := func(code, mark, claim, detail, hint string) {
@@ -382,33 +428,46 @@ func sanitizeArt(id, body string, rules []ArtRule, bindingsByText map[string]str
 	decoder := xml.NewDecoder(strings.NewReader(wrapped))
 	decoder.Strict = false
 	var (
-		out     strings.Builder
-		stack   []string
-		inText  bool
-		runText strings.Builder
-		claim   string
+		out       strings.Builder
+		stack     []string
+		wrapper   bool
+		depth     int
+		textDepth int
+		inText    bool
+		claim     string
+		runText   strings.Builder
 	)
 	facts := make([]ArtTextBinding, 0, 4)
+	seenFact := map[string]bool{}
+	bindFact := func(text, elementClaim string) {
+		current := strings.Join(strings.Fields(text), " ")
+		if current == "" {
+			return
+		}
+		declared := strings.TrimSpace(bindingsByText[current])
+		bound := strings.TrimSpace(elementClaim)
+		if bound == "" {
+			bound = declared
+		}
+		if bound == "" && !HasFactualNumeral(current) {
+			return
+		}
+		if bound == "" {
+			add(CodeArtUnboundFact, current, "",
+				fmt.Sprintf("art %q prints the factual text %q without a claim binding", id, current),
+				"Attach data-claim=\"<claim-id>\" to the text element, or declare it in textBindings, so the number stays reviewed.")
+		}
+		if seenFact[current] {
+			return
+		}
+		seenFact[current] = true
+		facts = append(facts, ArtTextBinding{Text: current, ClaimID: bound})
+	}
 	flushText := func() {
 		if !inText {
 			return
 		}
-		current := strings.Join(strings.Fields(runText.String()), " ")
-		if strings.TrimSpace(current) != "" {
-			declared := bindingsByText[current]
-			if hasDigit(current) || claim != "" || strings.TrimSpace(declared) != "" {
-				bound := claim
-				if bound == "" {
-					bound = declared
-				}
-				if bound == "" {
-					add(CodeArtUnboundFact, current, "",
-						fmt.Sprintf("art %q prints the factual text %q without a claim binding", id, current),
-						"Attach data-claim=\"<claim-id>\" to the text element, or declare it in textBindings, so the number stays reviewed.")
-				}
-				facts = append(facts, ArtTextBinding{Text: current, ClaimID: bound})
-			}
-		}
+		bindFact(runText.String(), claim)
 		inText = false
 		claim = ""
 		runText.Reset()
@@ -425,10 +484,13 @@ func sanitizeArt(id, body string, rules []ArtRule, bindingsByText map[string]str
 		}
 		switch element := token.(type) {
 		case xml.StartElement:
+			depth++
 			name := strings.ToLower(element.Name.Local)
 			if name == "svg" && len(stack) == 0 {
+				// The wrapper; the compiler emits the real one.
 				stack = append(stack, name)
-				continue // the wrapper; the compiler emits the real one
+				wrapper = true
+				continue
 			}
 			if reason, forbidden := artForbiddenElements[name]; forbidden {
 				add(CodeArtUnsafeSVG, name, "", fmt.Sprintf("art %q uses %s, which the custom graphic contract forbids", id, reason),
@@ -442,6 +504,7 @@ func sanitizeArt(id, body string, rules []ArtRule, bindingsByText map[string]str
 			}
 			attrs := make([]string, 0, len(element.Attr))
 			elementClaim := ""
+			labelled := make([]string, 0, 2)
 			for _, attr := range element.Attr {
 				key := strings.ToLower(attr.Name.Local)
 				if attr.Name.Space != "" {
@@ -474,35 +537,63 @@ func sanitizeArt(id, body string, rules []ArtRule, bindingsByText map[string]str
 						"url(), @import, expression(), javascript:, and every external reference are rejected.")
 					return "", scoped, facts, issues
 				}
-				if key == "data-claim" {
-					elementClaim = strings.TrimSpace(attr.Value)
+				value := attr.Value
+				switch {
+				case key == "data-claim":
+					elementClaim = strings.TrimSpace(value)
+				case key == "id":
+					// Every authored id is figure-namespaced, so it can never
+					// shadow a book DOM id such as one the runtime owns.
+					value = artNamespaceID(figureID, value)
+				case key == "transform":
+					if artScalingTransform(value) {
+						add(CodeArtUnsafeSVG, name, "", fmt.Sprintf("art %q resizes its own drawing with the transform %q", id, value),
+							"Design the artwork at its final size: a scale()/matrix() transform would shrink type below the 12px reading floor without the measured gate seeing it.")
+						return "", scoped, facts, issues
+					}
+				case key == "aria-label", key == "data-label", key == "title":
+					labelled = append(labelled, value)
 				}
-				attrs = append(attrs, ` `+key+`="`+html.EscapeString(attr.Value)+`"`)
+				attrs = append(attrs, ` `+key+`="`+html.EscapeString(artNamespaceURLRefs(figureID, value))+`"`)
 			}
 			out.WriteString("<" + name + strings.Join(attrs, "") + ">")
 			stack = append(stack, name)
-			if name == "text" {
+			for _, text := range labelled {
+				bindFact(text, elementClaim)
+			}
+			if textual := name == "text" || name == "title" || name == "desc"; textual && !inText {
 				inText = true
+				textDepth = depth
 				claim = elementClaim
 				runText.Reset()
 			}
 		case xml.EndElement:
 			name := strings.ToLower(element.Name.Local)
-			if len(stack) == 0 {
-				continue
-			}
-			if name == "text" {
+			if inText && depth == textDepth {
 				flushText()
 			}
-			if len(stack) > 0 && stack[len(stack)-1] == name {
-				out.WriteString("</" + name + ">")
-				stack = stack[:len(stack)-1]
+			depth--
+			if len(stack) == 0 || stack[len(stack)-1] != name {
+				continue
 			}
+			stack = stack[:len(stack)-1]
+			if name == "svg" && len(stack) == 0 && wrapper {
+				// Never emit the skipped wrapper's end tag: the compiler closes the
+				// real <svg data-dr-art> after the measured hit plates.
+				wrapper = false
+				continue
+			}
+			out.WriteString("</" + name + ">")
 		case xml.CharData:
+			raw := string(element)
 			if inText {
-				runText.Write([]byte(element))
+				runText.WriteString(raw)
+			} else if trimmed := strings.TrimSpace(raw); trimmed != "" {
+				// Text outside a text container is still authored wording; SVG never
+				// renders it, so it may not carry an unbound number either.
+				bindFact(trimmed, "")
 			}
-			out.WriteString(html.EscapeString(string(element)))
+			out.WriteString(html.EscapeString(raw))
 		case xml.Comment, xml.ProcInst, xml.Directive:
 			// Comments and processing instructions never reach a delivery.
 		}
@@ -510,8 +601,75 @@ func sanitizeArt(id, body string, rules []ArtRule, bindingsByText map[string]str
 	return out.String(), scoped, facts, issues
 }
 
-// sanitizeArtCSS scopes every rule to the figure container and rejects any
-// construct that could load a resource or run code.
+// --- scoped CSS: strict allowlist grammar ---------------------------------
+
+// artCSSAllowedProperties is the closed list of SVG presentation properties a
+// scoped Art rule may set. Type size (font-size), layout (display, visibility,
+// position, transform), content, painting effects (filter, clip-path), and every
+// resource-loading property stay outside the contract, so scoped CSS can never
+// shrink text below the reading minimum, hide a mark, or move it.
+var artCSSAllowedProperties = map[string]bool{
+	"fill": true, "fill-opacity": true, "fill-rule": true,
+	"stroke": true, "stroke-width": true, "stroke-opacity": true,
+	"stroke-dasharray": true, "stroke-dashoffset": true,
+	"stroke-linecap": true, "stroke-linejoin": true,
+	"opacity": true, "font-weight": true, "font-style": true,
+	"letter-spacing": true, "text-anchor": true, "dominant-baseline": true,
+	"paint-order": true, "rx": true, "ry": true,
+}
+
+// artCSSColorKeywords is the closed keyword set of a color declaration.
+var artCSSColorKeywords = map[string]bool{
+	"none": true, "currentcolor": true, "transparent": true,
+}
+
+// artCSSKeywords is the closed keyword set of the non-color declarations.
+var artCSSKeywords = map[string]bool{
+	"none": true, "normal": true, "italic": true, "bold": true,
+	"nonzero": true, "evenodd": true,
+	"butt": true, "round": true, "square": true, "miter": true, "bevel": true,
+	"start": true, "middle": true, "end": true,
+	"auto": true, "alphabetic": true, "central": true, "hanging": true,
+	"text-before-edge": true, "text-after-edge": true, "ideographic": true, "mathematical": true,
+	"fill": true, "stroke": true, "markers": true,
+}
+
+// artCSSVariables is the closed set of design tokens a value may read. A host
+// may not invent a token, and no token can carry a url() or a function.
+var artCSSVariables = map[string]bool{
+	"--paper": true, "--surface": true, "--ink": true, "--muted": true,
+	"--accent": true, "--accent-soft": true, "--rule": true,
+}
+
+// artCSSFunctions is the closed set of value functions. Every one of them takes
+// numeric arguments only; url(), image-set(), expression(), attr(), env(), and
+// every other function are rejected with ART_UNSAFE_CSS.
+var artCSSFunctions = map[string]bool{
+	"var": true, "rgb": true, "rgba": true, "hsl": true, "hsla": true,
+}
+
+// artCSSBannedRunes can break out of a declaration block or a <style> element,
+// escape the grammar, or evaluate code. None of them may appear in a selector or
+// a declaration value.
+const artCSSBannedRunes = "{}<>;\\@!|/*~+"
+
+// artSelectorTags is the closed tag vocabulary a scoped selector may name.
+var artSelectorTags = map[string]bool{
+	"g": true, "rect": true, "circle": true, "ellipse": true, "line": true,
+	"polyline": true, "polygon": true, "path": true, "text": true, "tspan": true,
+	"defs": true, "lineargradient": true, "radialgradient": true, "stop": true,
+	"clippath": true, "marker": true, "title": true, "desc": true,
+}
+
+// artSelectorPseudoClasses is the closed pseudo-class vocabulary: interaction
+// affordances only. :has, :is, :where, :not, :root, and every structural pseudo
+// class are rejected.
+var artSelectorPseudoClasses = []string{"hover", "focus-visible", "focus", "active"}
+
+// sanitizeArtCSS scopes every rule to the figure container, validates the
+// selector against the strict allowlist grammar, and validates every declaration
+// against the strict property and value allowlists. Nothing is silently dropped:
+// an unsupported construct is a structured ART_UNSAFE_CSS rejection.
 func sanitizeArtCSS(figureID string, rules []ArtRule) ([]string, []Issue) {
 	issues := make([]Issue, 0)
 	out := make([]string, 0, len(rules))
@@ -520,83 +678,590 @@ func sanitizeArtCSS(figureID string, rules []ArtRule) ([]string, []Issue) {
 		if declarations == "" {
 			continue
 		}
-		lower := strings.ToLower(declarations)
-		rejected := ""
-		for _, needle := range []string{"url(", "@import", "expression(", "behavior:", "-moz-binding", "javascript:", "content:"} {
-			if strings.Contains(lower, needle) {
-				rejected = needle
-				break
-			}
-		}
-		if rejected != "" {
+		selector, ok := artScopedSelector(figureID, rule.Selector)
+		if !ok {
 			issues = append(issues, Issue{Code: CodeArtUnsafeCSS, Figure: figureID, Mark: rule.Selector,
-				Detail: fmt.Sprintf("art %q scopes a rule that uses %q", figureID, rejected),
-				Hint:   "A custom graphic styles itself with plain declarations; it never loads, imports, or evaluates anything."})
+				Detail: fmt.Sprintf("art %q scopes the selector %q outside the allowed figure-scoped grammar", figureID, rule.Selector),
+				Hint:   "Start every selector with #<figure-id> and follow it only with descendant spaces, SVG tag names, .class, [data-…], or :hover/:focus/:focus-visible/:active."})
 			continue
 		}
-		selectors := make([]string, 0, 2)
-		bad := false
-		for _, part := range strings.Split(rule.Selector, ",") {
-			selector := strings.TrimSpace(part)
-			if selector == "" {
-				bad = true
-				break
-			}
-			switch {
-			case strings.HasPrefix(selector, "#"):
-				if !strings.HasPrefix(selector, "#"+figureID) {
-					bad = true
-					continue
-				}
-			case strings.HasPrefix(selector, "."), strings.HasPrefix(selector, "["):
-				selector = "#" + figureID + " " + selector
-			default:
-				bad = true
-			}
-			if bad {
-				break
-			}
-			if strings.ContainsAny(selector, "{}<>;") {
-				bad = true
-				break
-			}
-			selectors = append(selectors, selector)
-		}
-		if bad || len(selectors) == 0 {
+		properties, bad, detail := artCSSDeclarations(declarations)
+		if bad {
 			issues = append(issues, Issue{Code: CodeArtUnsafeCSS, Figure: figureID, Mark: rule.Selector,
-				Detail: fmt.Sprintf("art %q scopes the selector %q outside its own figure container", figureID, rule.Selector),
-				Hint:   "Every rule starts with the figure id or a class; CSS never leaks into the rest of the delivery."})
+				Detail: fmt.Sprintf("art %q declares %s", figureID, detail),
+				Hint:   "Scoped Art CSS sets only the documented SVG presentation properties with plain colors, numbers, keywords, or a documented var(--token)."})
 			continue
 		}
-		properties := make([]string, 0, 4)
-		valid := true
-		for _, declaration := range strings.Split(declarations, ";") {
-			declaration = strings.TrimSpace(declaration)
-			if declaration == "" {
-				continue
-			}
-			colon := strings.IndexByte(declaration, ':')
-			if colon <= 0 {
-				valid = false
-				break
-			}
-			property := strings.ToLower(strings.TrimSpace(declaration[:colon]))
-			value := strings.TrimSpace(declaration[colon+1:])
-			if property == "" || value == "" || strings.ContainsAny(property, "{}<>") {
-				valid = false
-				break
-			}
-			properties = append(properties, property+":"+value)
-		}
-		if !valid {
-			issues = append(issues, Issue{Code: CodeArtUnsafeCSS, Figure: figureID, Mark: rule.Selector,
-				Detail: fmt.Sprintf("art %q declares a malformed CSS rule %q", figureID, rule.Declarations),
-				Hint:   "Write plain `property: value` declarations so the scoped stylesheet stays auditable."})
-			continue
-		}
-		out = append(out, strings.Join(selectors, ",")+"{"+strings.Join(properties, ";")+"}")
+		out = append(out, selector+"{"+strings.Join(properties, ";")+"}")
 	}
 	return out, issues
+}
+
+// artCSSDeclarations validates one declaration block and returns its canonical
+// `property:value` pairs.
+func artCSSDeclarations(declarations string) ([]string, bool, string) {
+	properties := make([]string, 0, 4)
+	for _, raw := range strings.Split(declarations, ";") {
+		declaration := strings.TrimSpace(raw)
+		if declaration == "" {
+			continue
+		}
+		colon := strings.IndexByte(declaration, ':')
+		if colon <= 0 {
+			return nil, true, fmt.Sprintf("the malformed declaration %q", declaration)
+		}
+		property := strings.ToLower(strings.TrimSpace(declaration[:colon]))
+		value := strings.TrimSpace(declaration[colon+1:])
+		if property == "" || value == "" || strings.ContainsAny(property, artCSSBannedRunes) {
+			return nil, true, fmt.Sprintf("the malformed declaration %q", declaration)
+		}
+		if !artCSSAllowedProperties[property] {
+			return nil, true, fmt.Sprintf("the property %q, which is outside the Art styling allowlist", property)
+		}
+		if reason, unsafe := artCSSUnsafeValue(property, value); unsafe {
+			return nil, true, fmt.Sprintf("the value %q for %q (%s)", value, property, reason)
+		}
+		properties = append(properties, property+":"+value)
+	}
+	if len(properties) == 0 {
+		return nil, true, "no declaration at all"
+	}
+	return properties, false, ""
+}
+
+// artCSSUnsafeValue reports why a declaration value is outside the allowlist.
+func artCSSUnsafeValue(property, value string) (string, bool) {
+	lower := strings.ToLower(value)
+	depth := 0
+	for _, r := range value {
+		switch {
+		case r < 0x20 || r == 0x7f:
+			return "a control character", true
+		case strings.ContainsRune(artCSSBannedRunes, r):
+			return fmt.Sprintf("the character %q", r), true
+		case r == '(':
+			depth++
+		case r == ')':
+			depth--
+			if depth < 0 {
+				return "an unbalanced parenthesis", true
+			}
+		case r == ',' && depth == 0:
+			return "a top-level comma list", true
+		}
+	}
+	if depth != 0 {
+		return "an unbalanced parenthesis", true
+	}
+	if !artCSSFunctionsAllowed(lower) {
+		return "a value function outside var()/rgb()/rgba()/hsl()/hsla()", true
+	}
+	if artCSSIsVar(lower) {
+		if artCSSKnownVar(lower) {
+			return "", false
+		}
+		return "an undeclared design token", true
+	}
+	switch property {
+	case "fill", "stroke":
+		return "a value that is not a hex color, keyword, or numeric rgb()/hsl()", !artCSSColorValue(lower)
+	case "fill-rule":
+		return "a value that is not nonzero/evenodd", !artCSSOneOf(lower, "nonzero", "evenodd")
+	case "stroke-linecap":
+		return "a value that is not butt/round/square", !artCSSOneOf(lower, "butt", "round", "square")
+	case "stroke-linejoin":
+		return "a value that is not miter/round/bevel", !artCSSOneOf(lower, "miter", "round", "bevel")
+	case "font-weight":
+		return "a value that is not normal/bold/100–900", !artCSSFontWeight(lower)
+	case "font-style":
+		return "a value that is not normal/italic", !artCSSOneOf(lower, "normal", "italic")
+	case "text-anchor":
+		return "a value that is not start/middle/end", !artCSSOneOf(lower, "start", "middle", "end")
+	case "dominant-baseline":
+		return "a value outside the dominant-baseline keywords", !artCSSOneOf(lower, "auto", "alphabetic", "middle", "central", "hanging",
+			"text-before-edge", "text-after-edge", "ideographic", "mathematical")
+	case "paint-order":
+		return "a value outside the paint-order keywords", !artCSSKeywordList(lower)
+	case "stroke-dasharray":
+		if lower == "none" {
+			return "", false
+		}
+		return "a dash list that is not plain numbers", !artCSSNumericList(lower)
+	default:
+		return "a value that is not a plain number, percentage, or px length", !artCSSNumericValue(lower)
+	}
+}
+
+// artCSSFunctionsAllowed proves every function call in the value is allowlisted.
+func artCSSFunctionsAllowed(lower string) bool {
+	for position := 0; position < len(lower); position++ {
+		if lower[position] != '(' {
+			continue
+		}
+		start := position
+		for start > 0 && artCSSIdentRune(lower[start-1]) {
+			start--
+		}
+		name := lower[start:position]
+		if name == "" || !artCSSFunctions[name] {
+			return false
+		}
+	}
+	return true
+}
+
+func artCSSIdentRune(r byte) bool {
+	return r == '-' || r == '_' || (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9')
+}
+
+// artCSSIsVar reports whether the whole value is one var(--token) reference.
+func artCSSIsVar(value string) bool {
+	return strings.HasPrefix(value, "var(") && strings.HasSuffix(value, ")") && strings.Count(value, "(") == 1
+}
+
+func artCSSKnownVar(value string) bool {
+	inner := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(value, "var("), ")"))
+	return artCSSVariables[inner]
+}
+
+func artCSSOneOf(value string, allowed ...string) bool {
+	for _, candidate := range allowed {
+		if value == candidate {
+			return true
+		}
+	}
+	return false
+}
+
+// artCSSColorValue validates a fill/stroke value: a hex color, a documented
+// keyword, or a numeric-only rgb()/hsl() call.
+func artCSSColorValue(value string) bool {
+	if strings.HasPrefix(value, "#") {
+		digits := value[1:]
+		if len(digits) != 3 && len(digits) != 4 && len(digits) != 6 && len(digits) != 8 {
+			return false
+		}
+		for _, r := range digits {
+			if !artCSSHexRune(r) {
+				return false
+			}
+		}
+		return true
+	}
+	if artCSSColorKeywords[value] {
+		return true
+	}
+	return artCSSNumericFunction(value)
+}
+
+// artCSSNumericFunction validates a numeric-only rgb()/rgba()/hsl()/hsla() call.
+func artCSSNumericFunction(value string) bool {
+	for _, name := range []string{"rgb", "rgba", "hsl", "hsla"} {
+		prefix := name + "("
+		if !strings.HasPrefix(value, prefix) || !strings.HasSuffix(value, ")") {
+			continue
+		}
+		inner := strings.TrimSpace(value[len(prefix) : len(value)-1])
+		if inner == "" || strings.ContainsAny(inner, "()") {
+			return false
+		}
+		arguments := strings.FieldsFunc(inner, func(r rune) bool {
+			return r == ',' || r == ' ' || r == '/' || r == '\t'
+		})
+		if len(arguments) == 0 {
+			return false
+		}
+		for _, argument := range arguments {
+			if !artCSSNumericToken(argument) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// artCSSNumericValue validates a single numeric length, percentage, or number.
+func artCSSNumericValue(value string) bool { return artCSSNumericToken(value) }
+
+func artCSSNumericList(value string) bool {
+	tokens := strings.FieldsFunc(value, func(r rune) bool {
+		return r == ' ' || r == ',' || r == '\t'
+	})
+	if len(tokens) == 0 {
+		return false
+	}
+	for _, token := range tokens {
+		if !artCSSNumericToken(token) {
+			return false
+		}
+	}
+	return true
+}
+
+// artCSSNumericToken validates one number with an optional %/px/deg unit.
+func artCSSNumericToken(token string) bool {
+	value := token
+	for _, unit := range []string{"px", "%", "deg"} {
+		value = strings.TrimSuffix(value, unit)
+	}
+	if value == "" {
+		return false
+	}
+	digits := 0
+	dot := false
+	for index, r := range value {
+		switch {
+		case r >= '0' && r <= '9':
+			digits++
+		case r == '.':
+			if dot || index == 0 || index == len(value)-1 {
+				return false
+			}
+			dot = true
+		case r == '-' && index == 0:
+		default:
+			return false
+		}
+	}
+	return digits > 0
+}
+
+func artCSSFontWeight(value string) bool {
+	if value == "normal" || value == "bold" {
+		return true
+	}
+	return len(value) == 3 && value[0] >= '1' && value[0] <= '9' && value[1:] == "00"
+}
+
+func artCSSKeywordList(value string) bool {
+	tokens := strings.Fields(value)
+	if len(tokens) == 0 {
+		return false
+	}
+	for _, token := range tokens {
+		if !artCSSKeywords[token] {
+			return false
+		}
+	}
+	return true
+}
+
+func artCSSHexRune(r rune) bool {
+	return (r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F')
+}
+
+// artScopedSelector scopes one authored selector to the figure container and
+// validates it against the strict allowlist grammar.
+func artScopedSelector(figureID, raw string) (string, bool) {
+	selector := strings.TrimSpace(raw)
+	if selector == "" || strings.ContainsAny(selector, artCSSBannedRunes) {
+		return "", false
+	}
+	for _, r := range selector {
+		if r < 0x20 || r == 0x7f {
+			return "", false
+		}
+	}
+	switch selector[0] {
+	case '#':
+		if !strings.HasPrefix(selector, "#"+figureID) || !artSelectorTailOK(figureID, selector) {
+			return "", false
+		}
+		return selector, true
+	case '.', '[':
+		if consumed, ok := scanArtSimples(selector); !ok || consumed != len(selector) {
+			return "", false
+		}
+		return "#" + figureID + " " + selector, true
+	}
+	return "", false
+}
+
+// artSelectorTailOK validates everything after `#<figure-id>`: zero or more
+// simple selectors attached to the figure element, then descendant compounds
+// only. `~`, `+`, `>`, `*`, `,`, `:has`, and `#<figure-id>other` never parse.
+func artSelectorTailOK(figureID, selector string) bool {
+	rest := selector[len("#"+figureID):]
+	if rest == "" {
+		return true
+	}
+	parts := strings.Split(rest, " ")
+	if parts[0] != "" {
+		if consumed, ok := scanArtSimples(parts[0]); !ok || consumed != len(parts[0]) {
+			return false
+		}
+	}
+	for _, part := range parts[1:] {
+		if part == "" {
+			return false
+		}
+		if consumed, ok := scanArtCompound(part); !ok || consumed != len(part) {
+			return false
+		}
+	}
+	return true
+}
+
+// scanArtCompound validates one descendant compound: an optional allowlisted SVG
+// tag name followed by zero or more simple selectors, or simple selectors alone.
+func scanArtCompound(part string) (int, bool) {
+	position := scanArtTagName(part)
+	consumed, ok := scanArtSimples(part[position:])
+	position += consumed
+	if position == 0 || !ok {
+		return position, false
+	}
+	return position, true
+}
+
+// scanArtSimples validates a run of `.class`, `[data-…]`, and allowlisted
+// pseudo-classes, returning the consumed length.
+func scanArtSimples(part string) (int, bool) {
+	position := 0
+	for position < len(part) {
+		switch part[position] {
+		case '.':
+			next := scanArtIdent(part, position+1)
+			if next < 0 {
+				return position, false
+			}
+			position = next
+		case '[':
+			next := scanArtAttribute(part, position)
+			if next < 0 {
+				return position, false
+			}
+			position = next
+		case ':':
+			next := scanArtPseudo(part, position)
+			if next < 0 {
+				return position, false
+			}
+			position = next
+		default:
+			return position, true
+		}
+	}
+	return position, true
+}
+
+func scanArtTagName(part string) int {
+	end := 0
+	for end < len(part) && ((part[end] >= 'a' && part[end] <= 'z') || (part[end] >= 'A' && part[end] <= 'Z')) {
+		end++
+	}
+	if end == 0 || !artSelectorTags[strings.ToLower(part[:end])] {
+		return 0
+	}
+	return end
+}
+
+func scanArtIdent(part string, start int) int {
+	if start >= len(part) {
+		return -1
+	}
+	head := part[start]
+	if !(head == '_' || (head >= 'a' && head <= 'z') || (head >= 'A' && head <= 'Z')) {
+		return -1
+	}
+	for start < len(part) {
+		r := part[start]
+		if r == '_' || r == '-' || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
+			start++
+			continue
+		}
+		break
+	}
+	return start
+}
+
+// scanArtAttribute validates `[data-name]`, `[data-name=value]`, and
+// `[data-name="value"]`.
+func scanArtAttribute(part string, start int) int {
+	if !strings.HasPrefix(part[start:], "[data-") {
+		return -1
+	}
+	position := start + len("[data-")
+	nameStart := position
+	for position < len(part) && artCSSIdentRune(part[position]) {
+		position++
+	}
+	if position == nameStart {
+		return -1
+	}
+	if position < len(part) && part[position] == ']' {
+		return position + 1
+	}
+	if position >= len(part) || part[position] != '=' {
+		return -1
+	}
+	position++
+	if position < len(part) && (part[position] == '"' || part[position] == '\'') {
+		quote := part[position]
+		position++
+		valueStart := position
+		for position < len(part) && part[position] != quote {
+			if !artSelectorValueRune(part[position]) {
+				return -1
+			}
+			position++
+		}
+		if position == valueStart || position >= len(part) {
+			return -1
+		}
+		position++
+	} else {
+		valueStart := position
+		for position < len(part) && artSelectorValueRune(part[position]) {
+			position++
+		}
+		if position == valueStart {
+			return -1
+		}
+	}
+	if position < len(part) && part[position] == ']' {
+		return position + 1
+	}
+	return -1
+}
+
+func artSelectorValueRune(r byte) bool {
+	return r == '_' || r == '-' || r == '.' || (r >= 'a' && r <= 'z') ||
+		(r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')
+}
+
+func scanArtPseudo(part string, start int) int {
+	rest := part[start+1:]
+	for _, name := range artSelectorPseudoClasses {
+		if strings.HasPrefix(rest, name) {
+			return start + 1 + len(name)
+		}
+	}
+	return -1
+}
+
+// VerifyArtStylesheet re-validates one delivered `<style>` block against exactly
+// the selector and declaration allowlists the compiler enforces, including the
+// canonical serialization it emits. `deepread verify` therefore re-proves the
+// shipped stylesheet instead of trusting the authored record.
+func VerifyArtStylesheet(figureID, css string) []Issue {
+	rules, ok := parseArtStylesheet(css)
+	if !ok {
+		return []Issue{{Code: CodeArtUnsafeCSS, Figure: figureID,
+			Detail: fmt.Sprintf("art %q ships a stylesheet that is not a sequence of scoped rules", figureID),
+			Hint:   "Re-export the delivery; a scoped Art stylesheet is generated by Go, never hand-edited."}}
+	}
+	scoped, issues := sanitizeArtCSS(figureID, rules)
+	if len(issues) > 0 {
+		return issues
+	}
+	if strings.Join(scoped, "") != strings.TrimSpace(css) {
+		return []Issue{{Code: CodeArtUnsafeCSS, Figure: figureID,
+			Detail: fmt.Sprintf("art %q ships a stylesheet the compiler did not emit (%q)", figureID, strings.TrimSpace(css)),
+			Hint:   "Re-export the delivery; a tampered stylesheet is rejected at the release gate."}}
+	}
+	return nil
+}
+
+// parseArtStylesheet splits a delivered `selector{declarations}` stylesheet back
+// into rules so it can be re-validated.
+func parseArtStylesheet(css string) ([]ArtRule, bool) {
+	rules := make([]ArtRule, 0, 2)
+	rest := strings.TrimSpace(css)
+	for rest != "" {
+		open := strings.IndexByte(rest, '{')
+		closeAt := strings.IndexByte(rest, '}')
+		if open <= 0 || closeAt < open {
+			return nil, false
+		}
+		selector := strings.TrimSpace(rest[:open])
+		declarations := strings.TrimSpace(rest[open+1 : closeAt])
+		if selector == "" || declarations == "" {
+			return nil, false
+		}
+		rules = append(rules, ArtRule{Selector: selector, Declarations: declarations})
+		rest = strings.TrimSpace(rest[closeAt+1:])
+	}
+	return rules, len(rules) > 0
+}
+
+// artScalingTransform reports whether a transform could resize the drawing, and
+// with it the effective type size the measured gate reasons about.
+func artScalingTransform(transform string) bool {
+	lower := strings.ToLower(transform)
+	return strings.Contains(lower, "scale(") || strings.Contains(lower, "matrix(")
+}
+
+// artNamespaceID prefixes one authored id with the figure id.
+func artNamespaceID(figureID, id string) string {
+	return figureID + "-" + sanitizeArtID(id)
+}
+
+// artURLRefRE matches one same-document url(#fragment) reference.
+var artURLRefRE = regexp.MustCompile(`(?i)url\(\s*#([A-Za-z0-9_:.-]+)\s*\)`)
+
+// artNamespaceURLRefs rewrites every same-document url(#…) reference to the
+// figure-namespaced id the sanitizer emitted, so a fragment reference keeps
+// working while never resolving to a book DOM id.
+func artNamespaceURLRefs(figureID, value string) string {
+	if !strings.Contains(strings.ToLower(value), "url(") {
+		return value
+	}
+	return artURLRefRE.ReplaceAllStringFunc(value, func(match string) string {
+		parts := artURLRefRE.FindStringSubmatch(match)
+		if len(parts) != 2 {
+			return match
+		}
+		return "url(#" + artNamespaceID(figureID, parts[1]) + ")"
+	})
+}
+
+// HasFactualNumeral reports whether a text run states a number: an ASCII digit,
+// any Unicode decimal digit (４２％ or an Arabic-Indic digit), or a CJK numeral
+// phrase such as 五十, 四成, 三倍, 两亿, or 百分之一. The Art gate and the release
+// gate both use it, so a number in any script needs a live claim binding.
+func HasFactualNumeral(text string) bool {
+	for _, r := range text {
+		if unicode.IsDigit(r) {
+			return true
+		}
+	}
+	runes := []rune(text)
+	for index := 0; index < len(runes); index++ {
+		if !artCJNumeralRune(runes[index]) {
+			continue
+		}
+		start := index
+		for index < len(runes) && artCJNumeralRune(runes[index]) {
+			index++
+		}
+		if artCJNumeralPhrase(runes, start, runes[start:index]) {
+			return true
+		}
+		index--
+	}
+	return false
+}
+
+// artCJNumeralRune reports whether r is a CJK numeral (including 两/兩/几/幾).
+func artCJNumeralRune(r rune) bool {
+	return strings.ContainsRune("零〇一二三四五六七八九十百千万亿兩两幾几俩", r)
+}
+
+// artCJNumeralPhrase decides whether one numeral run states a quantity. A run of
+// two or more numerals is a number (五十, 两亿, 一百); a single numeral only counts
+// when a quantifier follows it (四成, 三倍, 百分之), so an ordinal such as 第一层 or
+// a bare 一 in ordinary wording is not treated as a fact.
+func artCJNumeralPhrase(runes []rune, start int, run []rune) bool {
+	if len(run) >= 2 {
+		return true
+	}
+	next := start + len(run)
+	if next < len(runes) {
+		return strings.ContainsRune("成倍分个次年月日人元条项位名户家期届岁种套批％%", runes[next])
+	}
+	return false
 }
 
 // sanitizeArtID reduces an authored id to a CSS-safe token.

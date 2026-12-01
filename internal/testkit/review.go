@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"deepread/internal/bundle"
 	"deepread/internal/review"
@@ -467,4 +468,67 @@ func indicatorTable(id, subject, unit, comparison string, rows []viz.TableRow) v
 		},
 		Rows: rows,
 	}
+}
+
+// AttachBriefedReviewRecord writes and compiles one approved, minimal Reviewed
+// Reading Record for one chapter of a book fixture: one claim over its first
+// paragraph, the parallel wording for lang, and a reading path that presents it.
+//
+// A design brief's signature may only declare claim ids its reviewed record
+// carries, so a briefed fixture chapter must be a reviewed chapter. This helper
+// keeps such a fixture two lines long instead of a hand-written record per test.
+func AttachBriefedReviewRecord(chapter Chapter, claimID, lang, surface string) error {
+	docBytes, err := os.ReadFile(chapter.DocPath)
+	if err != nil {
+		return err
+	}
+	manifest, _, err := bundle.LoadManifest(chapter.DocPath, docBytes)
+	if err != nil {
+		return err
+	}
+	blocks := bundle.ExtractBlocks(docBytes, manifest)
+	target := bundle.Block{}
+	for _, block := range blocks {
+		if block.Kind == bundle.BlockKindParagraph {
+			target = block
+			break
+		}
+	}
+	if target.ID == "" {
+		return fmt.Errorf("chapter %s has no paragraph to bind a reviewed claim to", chapter.DocPath)
+	}
+	record := review.Record{
+		SchemaVersion: review.SchemaVersion,
+		ChapterID:     chapter.Slug,
+		Langs:         []string{"en", lang},
+		Evidence: []review.Evidence{{
+			ID: "e-brief", BlockID: target.ID, SourceHash: target.SourceHash,
+			Excerpt: target.Text, ExcerptHash: bundle.BlockSourceHash(bundle.NormalizeBlockText(target.Text)),
+		}},
+		Claims: []review.Claim{{
+			ID: claimID, Kind: review.KindReported, Evidence: []string{"e-brief"},
+			Meaning: review.Meaning{Subject: "经审阅的合成主张", Unit: "份", Precision: "0",
+				Value: &review.Number{Amount: "1", Unit: "份"}},
+		}},
+		Path: []review.PathItem{{
+			ID: "path-" + claimID, Kind: review.PathClaim, Heading: target.Text, ClaimIDs: []string{claimID},
+		}},
+		Expressions: []review.Expression{{
+			ID: "claim:" + claimID,
+			Langs: map[string]review.ExpressionText{
+				"en": {Text: "The reviewed synthetic claim.", BlockRef: target.ID},
+				lang: {Text: "经审阅的合成主张。", BlockRef: target.ID},
+			},
+		}},
+	}
+	record = review.SignWithSurface(record, "synthetic-brief-reviewer", review.VerdictApproved,
+		"approved with chapter design", "2026-12-06T00:00:00Z", surface)
+	if err := review.Save(chapter.DocPath, record); err != nil {
+		return err
+	}
+	_, err = review.Commit(chapter.DocPath, review.CommitOptions{
+		Lang: lang, WriteCitations: true, RequireApproved: true,
+		PresentationSurface: surface, Now: time.Date(2026, 12, 6, 0, 0, 0, 0, time.UTC),
+	})
+	return err
 }

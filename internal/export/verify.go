@@ -7,6 +7,7 @@ package export
 // id that produced it (ADR 0008 §11–§12).
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -51,6 +52,9 @@ const (
 	// CodeChapterUnresolved reports a --doc verification that cannot bind its
 	// document to any chapter of the delivery.
 	CodeChapterUnresolved = "CHAPTER_UNRESOLVED"
+	// CodeExternalResource reports a delivered element that would load a remote
+	// origin, which breaks the offline single-file contract.
+	CodeExternalResource = "EXTERNAL_RESOURCE_FORBIDDEN"
 )
 
 // FinalOutputChecks is the ordered list of checks the release gate runs. It is
@@ -71,6 +75,7 @@ var FinalOutputChecks = []string{
 	"provenance-integrity",
 	"figure-geometry",
 	"declarative-signal-integrity",
+	"offline-resource-integrity",
 }
 
 // VerifyIssue is one structured final-output diagnostic.
@@ -696,6 +701,7 @@ func evaluateRendered(scan *htmlScan, rendered []byte, scope verifyScope) (Verif
 	issues := append([]VerifyIssue(nil), scan.issues...)
 	issues = append(issues, figureGeometryIssues(rendered)...)
 	issues = append(issues, signalIntegrityIssues(rendered)...)
+	issues = append(issues, externalResourceIssues(rendered)...)
 	if scope.provenance != nil {
 		actual := bundle.SHA256Hex(rendered)
 		if recorded := strings.TrimSpace(scope.provenance.HTMLSHA256); recorded != "" && recorded != actual {
@@ -1706,4 +1712,85 @@ func firstNonEmptyID(text string) string {
 
 func normalizeVisibleText(text string) string {
 	return strings.Join(strings.Fields(text), " ")
+}
+
+// ---------------------------------------------------------------------------
+// Offline resource integrity
+// ---------------------------------------------------------------------------
+
+// remoteResourceElements are the delivered elements that can load a resource.
+// A prose <a href="https://…"> hyperlink is never in this set: it is a link the
+// reader chooses to follow, not a subresource the document fetches on open.
+var remoteResourceElements = map[string]bool{
+	"img": true, "image": true, "script": true, "iframe": true, "frame": true,
+	"object": true, "embed": true, "link": true, "source": true, "video": true,
+	"audio": true, "track": true, "use": true,
+}
+
+// remoteResourceAttributes are the attributes that name a subresource.
+var remoteResourceAttributes = map[string]bool{
+	"src": true, "href": true, "xlink:href": true, "srcset": true,
+	"poster": true, "data": true, "formaction": true,
+}
+
+// externalResourceIssues proves the delivery is self-contained: no image, frame,
+// frame document, stylesheet, or guessed SVG <use> may reach a remote origin, so
+// opening the single offline file never triggers a network request (and never
+// reports the reader's reading habits to a third party).
+func externalResourceIssues(rendered []byte) []VerifyIssue {
+	if !bytes.Contains(rendered, []byte("http")) && !bytes.Contains(rendered, []byte("//")) {
+		return nil
+	}
+	doc, err := xhtml.Parse(bytes.NewReader(rendered))
+	if err != nil {
+		return nil
+	}
+	issues := make([]VerifyIssue, 0)
+	var walk func(node *xhtml.Node)
+	walk = func(node *xhtml.Node) {
+		if node.Type == xhtml.ElementNode {
+			name := strings.ToLower(node.Data)
+			if remoteResourceElements[name] {
+				for _, attr := range node.Attr {
+					key := strings.ToLower(attr.Key)
+					if !remoteResourceAttributes[key] || !isRemoteResourceURL(attr.Val) {
+						continue
+					}
+					issues = append(issues, VerifyIssue{Code: CodeExternalResource, ID: name, Mark: key,
+						Message: fmt.Sprintf("the delivery loads the remote resource %q from <%s %s>", truncateForMessage(attr.Val, 120), name, key),
+						Hint:    "A delivery is one offline file: inline the asset, or remove the remote reference."})
+				}
+			}
+		}
+		for child := node.FirstChild; child != nil; child = child.NextSibling {
+			walk(child)
+		}
+	}
+	walk(doc)
+	return issues
+}
+
+// isRemoteResourceURL reports whether a subresource URL leaves the delivery.
+// Same-document fragments (#id), inline data: payloads, and relative paths stay
+// inside the file; http(s):, protocol-relative //host, and every other scheme
+// (ftp:, ws:, …) do not.
+func isRemoteResourceURL(value string) bool {
+	trimmed := strings.TrimLeftFunc(value, func(r rune) bool { return r <= ' ' })
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, "data:") || strings.HasPrefix(lower, "#") {
+		return false
+	}
+	if strings.HasPrefix(lower, "//") {
+		return true
+	}
+	if at := strings.Index(lower, ":"); at > 0 {
+		scheme := lower[:at]
+		for _, r := range scheme {
+			if !(r == '+' || r == '-' || r == '.' || (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9')) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
