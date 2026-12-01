@@ -27,6 +27,7 @@ var (
 	markdownImageRE  = regexp.MustCompile(`!\[[^\]\n]*\]\([^\n)]*\)`)
 	markdownLinkRE   = regexp.MustCompile(`\[([^\]\n]+)\]\([^\n)]*\)`)
 	markdownRefDefRE = regexp.MustCompile(`^\s*\[[^]]+\]:\s*\S+.*$`)
+	coverTitleRE     = regexp.MustCompile(`(^|[^a-z0-9])cover([^a-z0-9]|$)`)
 )
 
 // postCleanWordCount counts visible words in the exact cleaned Markdown that
@@ -76,15 +77,27 @@ func chapterBodyWithoutTitle(markdown string) string {
 // promo: without a promotional title, a page must be short and contain both
 // multiple product markers and an explicit call to action.
 func classifyChapter(title, markdown string, wordCount, imageOccurrences, tableCount, spineIndex int, tocHasChildren bool) chapterRole {
+	return classifyChapterWithCover(title, markdown, wordCount, imageOccurrences, tableCount, spineIndex, tocHasChildren, false)
+}
+
+func classifyChapterWithCover(title, markdown string, wordCount, imageOccurrences, tableCount, spineIndex int, tocHasChildren, explicitCover bool) chapterRole {
 	body := chapterBodyWithoutTitle(markdown)
 	bodyWords := postCleanWordCount(body)
 	normalizedTitle := strings.ToLower(strings.Join(strings.Fields(title), " "))
 	normalizedAll := strings.ToLower(strings.Join(strings.Fields(markdown), " "))
+	coverTitle := coverTitleRE.MatchString(normalizedTitle) || strings.Contains(normalizedTitle, "封面")
+	// Data-bearing pages are editorial content even when they occur first or
+	// carry a misleading title. Explicit cover metadata wins only for pages
+	// that are not multi-image/table indicator layouts.
+	dataBearing := tableCount > 0 || imageOccurrences >= 2
+	if explicitCover && !dataBearing {
+		return chapterRole{RoleCover, "explicit EPUB cover metadata, guide, or landmark"}
+	}
 
-	if spineIndex == 0 && bodyWords <= 20 && (strings.Contains(normalizedTitle, "cover") || strings.Contains(normalizedTitle, "封面") || (imageOccurrences > 0 && bodyWords <= 4)) {
+	if !dataBearing && spineIndex == 0 && bodyWords <= 20 && (coverTitle || (imageOccurrences > 0 && bodyWords <= 4)) {
 		return chapterRole{RoleCover, "first spine item is a titled cover or image-only cover"}
 	}
-	if (strings.Contains(normalizedTitle, "cover") || strings.Contains(normalizedTitle, "封面")) && bodyWords <= 20 {
+	if !dataBearing && coverTitle && bodyWords <= 20 {
 		return chapterRole{RoleCover, "short page has an explicit cover title"}
 	}
 	if isPromotionalPage(normalizedTitle, normalizedAll, bodyWords) {
@@ -106,7 +119,10 @@ func classifyChapter(title, markdown string, wordCount, imageOccurrences, tableC
 func isPromotionalPage(title, all string, bodyWords int) bool {
 	promoTitles := []string{"优质app推荐", "优质 app 推荐", "app推荐", "app 推荐", "recommended apps", "app recommendations", "sponsored content", "advertisement", "推广专区"}
 	for _, marker := range promoTitles {
-		if strings.Contains(title, marker) {
+		// An exact promo label is a strong structural signal. Substring title
+		// matching turns reporting such as "How political advertisements
+		// change elections" into false-positive advertising.
+		if strings.TrimSpace(title) == marker {
 			return true
 		}
 	}

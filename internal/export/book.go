@@ -120,7 +120,7 @@ func ExportBook(bookDir string, chapterSelectors []string, outPath string, opts 
 		return ExportResult{}, fmt.Errorf("open book directory: %w", err)
 	}
 	defer root.Close()
-	raw, err := readBookRegularFile(root, "book.json", 1<<20)
+	raw, err := readBookRegularFile(root, "book.json", bundle.MaxBookMetadataBytes)
 	if err != nil {
 		return ExportResult{}, err
 	}
@@ -154,6 +154,15 @@ func ExportBook(bookDir string, chapterSelectors []string, outPath string, opts 
 	if err != nil {
 		return ExportResult{}, err
 	}
+	if hasPlan && plan.ConfirmedByUser {
+		identities := make([]bundle.ReadingPlanBookChapter, len(metadata.Chapters))
+		for i, chapter := range metadata.Chapters {
+			identities[i] = bundle.ReadingPlanBookChapter{Index: chapter.Index, StableID: chapter.StableID, Slug: chapter.Slug, Title: chapter.Title, Role: chapter.Role}
+		}
+		if err := bundle.ValidateReadingPlanForBook(plan, identities); err != nil {
+			return ExportResult{}, err
+		}
+	}
 	explicitScope := len(chapterSelectors) > 0 || opts.AllChapters || strings.TrimSpace(opts.Scope) != ""
 	if contentChapters > MultiChapterPlanThreshold && !explicitScope && (!hasPlan || !plan.ConfirmedByUser) {
 		return ExportResult{}, fmt.Errorf("%w: %d content chapters exceed the %d-chapter threshold", ErrReadingPlanRequired, contentChapters, MultiChapterPlanThreshold)
@@ -184,14 +193,26 @@ func ExportBook(bookDir string, chapterSelectors []string, outPath string, opts 
 			return ExportResult{}, err
 		}
 	}
-	selectedIdx, err := selectBookChapterIndices(metadata, chapterSelectors)
+	if opts.AllChapters && len(chapterSelectors) == 0 {
+		chapterSelectors = []string{"all"}
+	}
+	selectedIdx, err := selectBookChapterIndices(metadata, chapterSelectors, opts.Scope)
 	if err != nil {
 		return ExportResult{}, err
 	}
-	// A divider contributes its title as a TOC group for following chapters,
-	// but is never emitted as a blank reading chapter.
+	// A divider contributes its title as a TOC group for following chapters
+	// only in a sequential fallback book. In a structured TOC, an empty
+	// sectionPath denotes a root-level chapter and must terminate the group.
+	hasStructuredSections := false
+	for _, chapter := range metadata.Chapters {
+		if chapter.Section != "" || len(chapter.SectionPath) > 0 {
+			hasStructuredSections = true
+			break
+		}
+	}
 	routing := make([]bookChapterRouting, len(metadata.Chapters))
 	currentDivider := ""
+	applyPlan := hasPlan && (plan.ConfirmedByUser || !explicitScope)
 	for i, chapter := range metadata.Chapters {
 		section := chapter.Section
 		if section == "" && len(chapter.SectionPath) > 0 {
@@ -202,12 +223,12 @@ func ExportBook(bookDir string, chapterSelectors []string, outPath string, opts 
 			if section == "" {
 				section = currentDivider
 			}
-		} else if section == "" {
+		} else if section == "" && !hasStructuredSections {
 			section = currentDivider
 		}
 		role := chapter.Role
 		tier := bundle.DefaultTierForRole(role)
-		if hasPlan {
+		if applyPlan {
 			if planned, ok := plan.TierFor(i, chapter.Index, chapter.StableID, chapter.Slug, chapter.Title); ok {
 				tier = planned.Tier
 				if role == "" {
@@ -228,6 +249,9 @@ func ExportBook(bookDir string, chapterSelectors []string, outPath string, opts 
 		selected = append(selected, allPaths[idx])
 		selectedRels = append(selectedRels, allRels[idx])
 		selectedRouting = append(selectedRouting, route)
+	}
+	if len(selected) == 0 {
+		return ExportResult{}, fmt.Errorf("%w: the selected chapters are empty after applying roles and tiers", ErrChapterSelection)
 	}
 	if strings.TrimSpace(opts.Title) == "" {
 		opts.Title = metadata.Title
@@ -279,13 +303,28 @@ func resolveBookChapter(root *os.Root, bookDir, docPath string) (string, string,
 	return clean, resolved, nil
 }
 
-func selectBookChapterIndices(metadata bookManifest, selectors []string) ([]int, error) {
-	if len(selectors) == 0 || len(selectors) == 1 && strings.EqualFold(strings.TrimSpace(selectors[0]), "all") {
+func selectBookChapterIndices(metadata bookManifest, selectors []string, scope string) ([]int, error) {
+	selectAll := func() []int {
 		out := make([]int, len(metadata.Chapters))
 		for i := range metadata.Chapters {
 			out[i] = i
 		}
-		return out, nil
+		return out
+	}
+	if len(selectors) == 0 || len(selectors) == 1 && strings.EqualFold(strings.TrimSpace(selectors[0]), "all") {
+		if scope = normalizeScope(scope); scope == "" || scope == "all" || len(selectors) > 0 {
+			return selectAll(), nil
+		}
+		selected := make([]int, 0, len(metadata.Chapters))
+		for i, chapter := range metadata.Chapters {
+			if bookChapterMatchesScope(chapter, scope) {
+				selected = append(selected, i)
+			}
+		}
+		if len(selected) == 0 {
+			return nil, fmt.Errorf("%w: scope %q matched no chapter section, title, slug, or role", ErrChapterSelection, strings.TrimSpace(scope))
+		}
+		return selected, nil
 	}
 	wanted := map[int]bool{}
 	for _, selector := range selectors {
@@ -321,6 +360,35 @@ func selectBookChapterIndices(metadata bookManifest, selectors []string) ([]int,
 		}
 	}
 	return selected, nil
+}
+
+func normalizeScope(scope string) string {
+	return strings.ToLower(strings.Join(strings.Fields(strings.TrimSpace(scope)), " "))
+}
+
+func bookChapterMatchesScope(chapter struct {
+	Index       int      `json:"index"`
+	StableID    string   `json:"stableId"`
+	Slug        string   `json:"slug"`
+	Title       string   `json:"title"`
+	Section     string   `json:"section"`
+	SectionPath []string `json:"sectionPath"`
+	Role        string   `json:"role"`
+	DocPath     string   `json:"docPath"`
+}, scope string) bool {
+	scope = normalizeScope(scope)
+	if scope == "" {
+		return false
+	}
+	candidates := []string{chapter.StableID, chapter.Slug, chapter.Title, chapter.Section, chapter.Role}
+	candidates = append(candidates, chapter.SectionPath...)
+	for _, candidate := range candidates {
+		normalized := normalizeScope(candidate)
+		if normalized != "" && (normalized == scope || strings.Contains(normalized, scope)) {
+			return true
+		}
+	}
+	return false
 }
 
 func parseChapterRange(raw string) (int, int, bool) {
@@ -667,11 +735,13 @@ func renderReaderChrome(chapters []*exportChapter, face string, totalModules int
 		out.WriteString(`<details class="dr-toc" id="dr-toc"><summary>目录</summary><div class="dr-toc-drawer">`)
 		currentSection := ""
 		for _, chapter := range chapters {
-			if chapter.section != "" && chapter.section != currentSection {
+			if chapter.section != currentSection {
 				if currentSection != "" {
 					out.WriteString(`</div>`)
 				}
-				out.WriteString(`<div class="dr-toc-section" data-section="` + html.EscapeString(chapter.section) + `"><h2>` + html.EscapeString(chapter.section) + `</h2>`)
+				if chapter.section != "" {
+					out.WriteString(`<div class="dr-toc-section" data-section="` + html.EscapeString(chapter.section) + `"><h2>` + html.EscapeString(chapter.section) + `</h2>`)
+				}
 				currentSection = chapter.section
 			}
 			out.WriteString(`<a href="#` + chapter.prefix + `" data-chapter-link="` + chapter.prefix + `" data-tier="` + html.EscapeString(chapter.tier) + `">` + html.EscapeString(chapter.title) + `</a>`)

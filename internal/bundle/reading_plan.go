@@ -1,12 +1,15 @@
 package bundle
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -48,14 +51,18 @@ type ReadingPlanOptions struct {
 	Assignments   map[string][]string
 }
 
+// ReadingPlanBookChapter is the stable book identity used to validate plan
+// coverage. A confirmed plan must explicitly account for every chapter.
+type ReadingPlanBookChapter struct {
+	Index    int    `json:"index"`
+	StableID string `json:"stableId"`
+	Slug     string `json:"slug"`
+	Title    string `json:"title"`
+	Role     string `json:"role"`
+}
+
 type planBookManifest struct {
-	Chapters []struct {
-		Index    int    `json:"index"`
-		StableID string `json:"stableId"`
-		Slug     string `json:"slug"`
-		Title    string `json:"title"`
-		Role     string `json:"role"`
-	} `json:"chapters"`
+	Chapters []ReadingPlanBookChapter `json:"chapters"`
 }
 
 func ReadingPlanPath(bookDir string) string {
@@ -83,15 +90,52 @@ func ValidReadingTier(tier string) bool {
 }
 
 // ConfigureReadingPlan initializes, updates, confirms, or reads a book plan.
-// Book and plan reads are constrained to the opened book root; no network or
-// external runtime is involved.
+// A book-root advisory lock covers the entire read-modify-write transaction,
+// and the final rename is rooted in the opened .deepread directory.
 func ConfigureReadingPlan(bookDir string, opts ReadingPlanOptions) (ReadingPlan, error) {
 	root, err := os.OpenRoot(bookDir)
 	if err != nil {
 		return ReadingPlan{}, fmt.Errorf("open book directory: %w", err)
 	}
 	defer root.Close()
-	rawBook, err := ReadRegularFileInRoot(root, "book.json", 1<<20)
+	metaRoot, err := openReadingPlanMetaRoot(root)
+	if err != nil {
+		return ReadingPlan{}, err
+	}
+	defer metaRoot.Close()
+	lock, err := openRegularLockInRoot(metaRoot, ".lock")
+	if err != nil {
+		return ReadingPlan{}, fmt.Errorf("open book reading-plan lock: %w", err)
+	}
+	defer lock.Close()
+	unlock, err := lockFileExclusive(lock)
+	if err != nil {
+		return ReadingPlan{}, fmt.Errorf("acquire book reading-plan lock: %w", err)
+	}
+	defer unlock()
+	return configureReadingPlanLocked(root, metaRoot, opts)
+}
+
+func openReadingPlanMetaRoot(root *os.Root) (*os.Root, error) {
+	if err := root.Mkdir(".deepread", 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
+		return nil, fmt.Errorf("create book metadata directory: %w", err)
+	}
+	info, err := root.Lstat(".deepread")
+	if err != nil {
+		return nil, fmt.Errorf("inspect book metadata directory: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return nil, fmt.Errorf("%w: book .deepread must be a real directory, not a symlink", ErrInvalidReadingPlan)
+	}
+	metaRoot, err := root.OpenRoot(".deepread")
+	if err != nil {
+		return nil, fmt.Errorf("open book metadata directory: %w", err)
+	}
+	return metaRoot, nil
+}
+
+func configureReadingPlanLocked(root, metaRoot *os.Root, opts ReadingPlanOptions) (ReadingPlan, error) {
+	rawBook, err := ReadRegularFileInRoot(root, "book.json", MaxBookMetadataBytes)
 	if err != nil {
 		return ReadingPlan{}, fmt.Errorf("open book.json: %w", err)
 	}
@@ -105,7 +149,7 @@ func ConfigureReadingPlan(bookDir string, opts ReadingPlanOptions) (ReadingPlan,
 
 	plan := ReadingPlan{}
 	planExists := true
-	rawPlan, err := ReadRegularFileInRoot(root, ".deepread/reading-plan.json", 1<<20)
+	rawPlan, err := ReadRegularFileInRoot(metaRoot, "reading-plan.json", 1<<20)
 	if errors.Is(err, fs.ErrNotExist) {
 		planExists = false
 	} else if err != nil {
@@ -125,10 +169,21 @@ func ConfigureReadingPlan(bookDir string, opts ReadingPlanOptions) (ReadingPlan,
 	if plan.SchemaVersion == 0 {
 		plan.SchemaVersion = ReadingPlanSchemaVersion
 	}
-	if scope := strings.TrimSpace(opts.Scope); scope != "" {
-		plan.Scope = scope
+	hasAssignments := false
+	for _, selectors := range opts.Assignments {
+		if len(selectors) > 0 {
+			hasAssignments = true
+			break
+		}
 	}
-	if strings.TrimSpace(plan.Scope) == "" {
+	scopeProvided := strings.TrimSpace(opts.Scope) != ""
+	if opts.Show && (opts.Init || opts.Confirm || hasAssignments || scopeProvided) {
+		return ReadingPlan{}, fmt.Errorf("%w: --show is read-only and cannot be combined with plan mutations", ErrInvalidReadingPlan)
+	}
+	if scopeProvided {
+		plan.Scope = strings.TrimSpace(opts.Scope)
+	}
+	if strings.TrimSpace(plan.Scope) == "" && !plan.ConfirmedByUser {
 		plan.Scope = "selected chapters"
 	}
 	if opts.Init {
@@ -140,46 +195,74 @@ func ConfigureReadingPlan(bookDir string, opts ReadingPlanOptions) (ReadingPlan,
 			}
 		}
 	}
-	hasAssignments := false
-	for _, selectors := range opts.Assignments {
-		if len(selectors) > 0 {
-			hasAssignments = true
-			break
-		}
-	}
-	if opts.Show && (opts.Confirm || hasAssignments || strings.TrimSpace(opts.Scope) != "") {
-		return ReadingPlan{}, fmt.Errorf("%w: --show is read-only and cannot be combined with plan mutations", ErrInvalidReadingPlan)
-	}
 	if err := applyPlanAssignments(&plan, book, opts.Assignments); err != nil {
 		return ReadingPlan{}, err
+	}
+	// Scope and tier changes describe a new editorial selection. They cannot
+	// inherit approval of the previous selection; an explicit same-command
+	// confirmation is the only exception.
+	if (opts.Init || hasAssignments || scopeProvided) && !opts.Confirm {
+		plan.ConfirmedByUser = false
+		plan.ConfirmedNote = ""
 	}
 	if opts.Confirm {
 		plan.ConfirmedByUser = true
 		plan.ConfirmedNote = strings.TrimSpace(opts.ConfirmedNote)
 	}
-	if err := ValidateReadingPlan(plan); err != nil {
+	if err := ValidateReadingPlanForBook(plan, book.Chapters); err != nil {
 		return ReadingPlan{}, err
 	}
-	if opts.Show && planExists {
+	if opts.Show {
 		return plan, nil
 	}
-	if !opts.Init && !opts.Confirm && !hasAssignments && strings.TrimSpace(opts.Scope) == "" {
+	if !opts.Init && !opts.Confirm && !hasAssignments && !scopeProvided {
 		return plan, nil
 	}
 	data, err := json.MarshalIndent(plan, "", "  ")
 	if err != nil {
 		return ReadingPlan{}, err
 	}
-	metaPath := filepath.Join(bookDir, ".deepread")
-	if info, err := os.Lstat(metaPath); err == nil && info.Mode()&os.ModeSymlink != 0 {
-		return ReadingPlan{}, fmt.Errorf("%w: book .deepread must not be a symlink", ErrInvalidReadingPlan)
-	} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return ReadingPlan{}, err
-	}
-	if err := WriteFileAtomic(ReadingPlanPath(bookDir), append(data, '\n'), 0o644); err != nil {
+	if err := writeReadingPlanAtomic(metaRoot, append(data, '\n')); err != nil {
 		return ReadingPlan{}, fmt.Errorf("write reading plan: %w", err)
 	}
 	return plan, nil
+}
+
+func writeReadingPlanAtomic(metaRoot *os.Root, data []byte) error {
+	var tmp *os.File
+	var tmpName string
+	for attempts := 0; attempts < 100; attempts++ {
+		var nonce [12]byte
+		if _, err := rand.Read(nonce[:]); err != nil {
+			return err
+		}
+		tmpName = ".reading-plan-" + hex.EncodeToString(nonce[:]) + ".tmp"
+		var err error
+		tmp, err = metaRoot.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o644)
+		if errors.Is(err, fs.ErrExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		break
+	}
+	if tmp == nil {
+		return fmt.Errorf("allocate rooted reading-plan temporary file")
+	}
+	defer metaRoot.Remove(tmpName)
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return metaRoot.Rename(tmpName, "reading-plan.json")
 }
 
 func proposedReadingPlan(book planBookManifest) ReadingPlan {
@@ -264,6 +347,58 @@ func ValidateReadingPlan(plan ReadingPlan) error {
 	for key, chapter := range plan.Chapters {
 		if strings.TrimSpace(key) == "" || !ValidReadingTier(chapter.Tier) {
 			return fmt.Errorf("%w: chapter %q has unsupported tier %q", ErrInvalidReadingPlan, key, chapter.Tier)
+		}
+	}
+	return nil
+}
+
+// ValidateReadingPlanForBook additionally enforces complete, unambiguous
+// coverage for confirmed plans. Unmentioned chapters must never silently
+// inherit the default included tier, and keys from another book are rejected.
+func ValidateReadingPlanForBook(plan ReadingPlan, chapters []ReadingPlanBookChapter) error {
+	if err := ValidateReadingPlan(plan); err != nil {
+		return err
+	}
+	if !plan.ConfirmedByUser {
+		return nil
+	}
+	if len(chapters) == 0 {
+		return fmt.Errorf("%w: confirmed plan cannot cover a book with no chapters", ErrInvalidReadingPlan)
+	}
+	if len(plan.Chapters) == 0 {
+		return fmt.Errorf("%w: confirmed plan has no chapter assignments", ErrInvalidReadingPlan)
+	}
+	keys := make([]string, 0, len(plan.Chapters))
+	for key := range plan.Chapters {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		matched := false
+		for i, chapter := range chapters {
+			index := chapter.Index
+			if index == 0 {
+				index = i + 1
+			}
+			if key == chapter.StableID || key == chapter.Slug || key == chapter.Title || key == strconv.Itoa(index) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return fmt.Errorf("%w: confirmed plan contains unknown chapter %q", ErrInvalidReadingPlan, key)
+		}
+	}
+	for i, chapter := range chapters {
+		if _, ok := plan.TierFor(i, chapter.Index, chapter.StableID, chapter.Slug, chapter.Title); !ok {
+			identity := chapter.StableID
+			if identity == "" {
+				identity = chapter.Slug
+			}
+			if identity == "" {
+				identity = strconv.Itoa(i + 1)
+			}
+			return fmt.Errorf("%w: confirmed plan has no assignment for current book chapter %q", ErrInvalidReadingPlan, identity)
 		}
 	}
 	return nil

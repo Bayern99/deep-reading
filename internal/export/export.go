@@ -31,6 +31,7 @@ var ErrAssetBudgetExceeded = errors.New("asset budget exceeded")
 var ErrUnsafeAssetPath = errors.New("unsafe asset path")
 var ErrReadingPlanRequired = errors.New("confirmed reading plan required")
 var ErrStaleCleanRules = errors.New("stale clean rules")
+var ErrChapterSelection = errors.New("chapter selection matched no exportable chapters")
 
 // ExportOptions configures an HTML export. Empty Face, Lang and Mode preserve
 // the bundle's reading contract while selecting the v0.3 dual-face reader.

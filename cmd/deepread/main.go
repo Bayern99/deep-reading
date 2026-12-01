@@ -369,9 +369,17 @@ func runPlan(args []string, stdout io.Writer) error {
 		bundle.TierReadOnly: fl.list("read-only"),
 		bundle.TierExclude:  fl.list("exclude"),
 	}
+	hasAssignments := false
+	for _, selectors := range assignments {
+		if len(selectors) > 0 {
+			hasAssignments = true
+			break
+		}
+	}
+	showByDefault := actions == 0 && !hasAssignments && strings.TrimSpace(fl.str("scope")) == ""
 	plan, err := bundle.ConfigureReadingPlan(bookDir, bundle.ReadingPlanOptions{
 		Init:          fl.bool("init"),
-		Show:          fl.bool("show") || actions == 0,
+		Show:          fl.bool("show") || showByDefault,
 		Confirm:       fl.bool("confirm"),
 		Scope:         fl.str("scope"),
 		ConfirmedNote: fl.str("note"),
@@ -1284,6 +1292,13 @@ func writeError(w io.Writer, err error) int {
 			Code:    "STALE_CLEAN_RULES",
 			Message: err.Error(),
 			Hint:    "Re-ingest the EPUB with the current deepread binary so cleaning, post-clean word counts, roles, and media inventory are refreshed; use --allow-stale-clean only for an explicit legacy preview.",
+		}
+	case errors.Is(err, export.ErrChapterSelection):
+		code = 3
+		body = errorBody{
+			Code:    "CHAPTER_SELECTION_EMPTY",
+			Message: err.Error(),
+			Hint:    "Choose an existing chapter, section, title, slug, or role; use --scope all or --all-chapters for the full book.",
 		}
 	case errors.Is(err, bundle.ErrInvalidReadingPlan):
 		code = 3

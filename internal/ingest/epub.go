@@ -2,6 +2,8 @@ package ingest
 
 import (
 	"archive/zip"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
 	"errors"
@@ -29,6 +31,10 @@ type opfDocument struct {
 	Metadata struct {
 		Titles   []string `xml:"title"`
 		Creators []string `xml:"creator"`
+		Metas    []struct {
+			Name    string `xml:"name,attr"`
+			Content string `xml:"content,attr"`
+		} `xml:"meta"`
 	} `xml:"metadata"`
 	Manifest []struct {
 		ID         string `xml:"id,attr"`
@@ -43,6 +49,11 @@ type opfDocument struct {
 			Linear string `xml:"linear,attr"`
 		} `xml:"itemref"`
 	} `xml:"spine"`
+	Guide []struct {
+		Type  string `xml:"type,attr"`
+		Href  string `xml:"href,attr"`
+		Title string `xml:"title,attr"`
+	} `xml:"guide>reference"`
 }
 
 type manifestItem struct {
@@ -67,15 +78,27 @@ type epubTOCEntry struct {
 }
 
 func ingestEPUB(srcPath, outDir string, opts Options) (Result, error) {
-	inputDigest, err := inputFileSHA256(srcPath)
-	if err != nil {
-		return Result{}, fmt.Errorf("fingerprint EPUB input: %w", err)
-	}
-	reader, err := zip.OpenReader(srcPath)
+	// Hash and parse the exact same opened inode. zip.NewReader consumes the
+	// file as a ReaderAt, so a path swap between fingerprinting and ZIP parsing
+	// cannot produce divergent input identity and contents.
+	source, err := openRegularFile(srcPath)
 	if err != nil {
 		return Result{}, fmt.Errorf("open EPUB: %w", err)
 	}
-	defer reader.Close()
+	defer source.Close()
+	hash := sha256.New()
+	if _, err := io.Copy(hash, source); err != nil {
+		return Result{}, fmt.Errorf("fingerprint EPUB input: %w", err)
+	}
+	inputDigest := hex.EncodeToString(hash.Sum(nil))
+	sourceInfo, err := source.Stat()
+	if err != nil {
+		return Result{}, fmt.Errorf("stat EPUB input: %w", err)
+	}
+	reader, err := zip.NewReader(source, sourceInfo.Size())
+	if err != nil {
+		return Result{}, fmt.Errorf("open EPUB: %w", err)
+	}
 	if len(reader.File) > opts.MaxEntries {
 		return Result{}, fmt.Errorf("%w: %d entries exceeds %d", ErrArchiveLimit, len(reader.File), opts.MaxEntries)
 	}
@@ -133,6 +156,10 @@ func ingestEPUB(srcPath, outDir string, opts Options) (Result, error) {
 		manifest[item.ID] = manifestItem{ID: item.ID, ZipPath: resolved, MediaType: item.MediaType, Properties: item.Properties}
 	}
 	tocEntries, err := epubTOCEntries(archive, manifest, opf.Spine.TOC)
+	if err != nil {
+		return Result{}, err
+	}
+	coverChapters, coverImages, err := epubExplicitCovers(archive, manifest, opf, opfDir)
 	if err != nil {
 		return Result{}, err
 	}
@@ -221,7 +248,14 @@ func ingestEPUB(srcPath, outDir string, opts Options) (Result, error) {
 			TableCount:   converted.TableCount,
 			SourceImages: sourceImages,
 		}
-		role := classifyChapter(title, markdown, wordCount, len(sourceImages), converted.TableCount, len(drafts), tocEntry.HasChildren)
+		explicitCover := coverChapters[item.ZipPath]
+		for _, sourceImage := range sourceImages {
+			if coverImages[sourceImage.Path] {
+				explicitCover = true
+				break
+			}
+		}
+		role := classifyChapterWithCover(title, markdown, wordCount, len(sourceImages), converted.TableCount, len(drafts), tocEntry.HasChildren, explicitCover)
 		info.Role, info.RoleReason = role.role, role.reason
 		drafts = append(drafts, chapterDraft{
 			info:     info,
@@ -355,7 +389,11 @@ func ingestEPUB(srcPath, outDir string, opts Options) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	if err := bundle.WriteFileAtomic(filepath.Join(stageDir, "book.json"), append(bookJSON, '\n'), 0o644); err != nil {
+	bookJSON = append(bookJSON, '\n')
+	if int64(len(bookJSON)) > bundle.MaxBookMetadataBytes {
+		return Result{}, fmt.Errorf("%w: book.json exceeds %d bytes", ErrArchiveLimit, bundle.MaxBookMetadataBytes)
+	}
+	if err := bundle.WriteFileAtomic(filepath.Join(stageDir, "book.json"), bookJSON, 0o644); err != nil {
 		return Result{}, fmt.Errorf("write book manifest: %w", err)
 	}
 
@@ -625,7 +663,18 @@ func ensureChapterTitle(markdown, title string) string {
 func plainWordCount(text string) int {
 	count := 0
 	for _, field := range strings.Fields(text) {
-		if strings.IndexFunc(field, unicode.IsLetter) >= 0 || strings.IndexFunc(field, unicode.IsDigit) >= 0 {
+		hasLatinOrNumber := false
+		for _, r := range field {
+			switch {
+			case unicode.Is(unicode.Han, r), unicode.Is(unicode.Hiragana, r), unicode.Is(unicode.Katakana, r), unicode.Is(unicode.Hangul, r):
+				// Spaceless CJK prose has one semantic unit per written
+				// character rather than one giant whitespace-delimited word.
+				count++
+			case unicode.IsLetter(r) || unicode.IsDigit(r):
+				hasLatinOrNumber = true
+			}
+		}
+		if hasLatinOrNumber {
 			count++
 		}
 	}

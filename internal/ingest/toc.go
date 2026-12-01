@@ -119,7 +119,11 @@ func parseNavEntries(data []byte, baseDir string) (map[string]epubTOCEntry, erro
 				if err != nil {
 					return err
 				}
-				if existing, ok := entries[resolved]; !ok || existing.Title == "" {
+				existing, ok := entries[resolved]
+				// Some periodicals point a section and its first article at the
+				// same XHTML file. Prefer the deeper article entry so the parent
+				// label becomes sectionPath instead of replacing the article H1.
+				if !ok || existing.Title == "" || len(ancestors) > len(existing.SectionPath) {
 					entries[resolved] = epubTOCEntry{Title: label, SectionPath: append([]string(nil), ancestors...), HasChildren: nested != nil}
 				}
 			}
@@ -171,7 +175,8 @@ func parseNCXEntries(data []byte, baseDir string) (map[string]epubTOCEntry, erro
 				if err != nil {
 					return err
 				}
-				if existing, ok := entries[resolved]; !ok || existing.Title == "" {
+				existing, ok := entries[resolved]
+				if !ok || existing.Title == "" || len(ancestors) > len(existing.SectionPath) {
 					entries[resolved] = epubTOCEntry{Title: title, SectionPath: append([]string(nil), ancestors...), HasChildren: len(point.Children) > 0}
 				}
 			}

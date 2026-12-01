@@ -13,6 +13,11 @@ import (
 // MaxViewBytes matches Mark Go Go's 1 MiB sidecar limit.
 const MaxViewBytes = 1 << 20
 
+// MaxBookMetadataBytes is the shared ingest/export/plan contract for book.json.
+// EPUB media inventories can legitimately exceed 1 MiB even though individual
+// chapter and view budgets are smaller.
+const MaxBookMetadataBytes = 16 << 20
+
 var (
 	// ErrNotFound marks missing sections, nodes, or bundle targets (CLI exit 4).
 	ErrNotFound = errors.New("not found")
