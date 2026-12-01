@@ -36,10 +36,45 @@ re-derive them later from memory.
 **Language already stated → adopt it immediately, never ask again.** If the user wrote
 "用中文", "中文版", "translate to Chinese", "中文总结/深读", set `targetLang=zh-CN` and
 `mode=translated` right now and continue. Same for Japanese, Korean, French, Spanish, etc.
+Do not bundle an unnecessary language question into the scope-confirmation step below.
 
 **用户已经说了语言（例如"用中文""Chinese""中文版"）就立即采用 `targetLang=zh-CN`、`mode=translated`，
-绝对不要重复询问。** 只有"语言"或"处理哪几章"确实无法判断时，才允许问 **一个** 简短问题；
-一个问题里同时问清这两项即可，不要连问。
+绝对不要重复询问。** 语言明确不等于整本期刊的编辑范围也已明确。
+
+### Multi-chapter periodical triage gate / 多章期刊分诊门禁
+
+Explicit chapter numbers, named sections/topics, or an explicit **"all chapters"** request are
+valid scope decisions; honor them without asking again. Otherwise, whenever `ingest` reports
+**more than 5 content chapters**, the host MUST complete this triage **before** launching any
+`prepare` / `write` / `translate` editing workers:
+
+1. Run `deepread ingest` and read `book.json`. Inspect the extracted `section` / `sectionPath`,
+   `stableId`, `role`, post-clean `wordCount`, `imageCount`, and `tableCount` for every chapter.
+2. Present a compact section/topic summary and a proposed reading list with tiers:
+   `flagship` (a small set of high-priority features), `standard`, `read_only` (complete direct
+   reading without forced GenUI), and `exclude` (promotions and unwanted material). Explain
+   notable `promo`, `section_divider`, and `indicator_table` classifications. Do **not** interpret
+   target language alone as consent to deep-read an entire periodical.
+3. **Stop and wait for the user's confirmation of topics/chapters and tiers.** Do not spawn
+   editing workers and do not save a confirmed plan before that reply.
+4. After confirmation, persist the exact decision, then confirm it:
+
+   ```bash
+   deepread plan books/example --init --scope "User-approved topics and chapters" \
+     --flagship 7,12 --standard 18-20 --read-only 4,9 --exclude 2,3
+   deepread plan books/example --confirm --scope "User-approved topics and chapters" \
+     --note "User confirmed the section summary and tier list"
+   ```
+
+If the user explicitly named the scope or "all" up front, no additional question is needed; record
+that explicit decision in the plan (or use the corresponding explicit export override). Small books
+with at most 5 content chapters do not require this scope-confirmation pause.
+
+明确指定章节、栏目/topic 或“全部章节”都属于有效范围决定，不得重复询问。否则，只要 `ingest`
+显示**超过 5 个内容章节**，宿主必须先展示栏目/主题分组、角色和 `flagship / standard /
+read_only / exclude` 建议清单，**停下等待用户确认**，然后才能启动编辑 worker 或保存已确认计划。
+不得把“用中文”自动解释为“全期无差别深读”。确认后用 `deepread plan … --init …` 保存选择，
+再用 `--confirm` 固化确认状态。
 
 Delivery is never negotiable: multi-chapter work still ends in **one** HTML file (see
 [Single unified HTML](#single-unified-html-never-five-chapter-files)).
@@ -159,11 +194,12 @@ Never hand the user five separate `chapter.html` files, never ask which format t
 
 ---
 
-## The 10 commands / 十条命令
+## The 11 commands / 十一条命令
 
 ```bash
 deepread ingest    <src.md|book.epub> -o <dir> [--lang <bcp47>] [--source-lang <bcp47>] [--mode original|translated|bilingual]
 deepread inspect   <doc.md> [--heading <text> [--occurrence <n>]] [--lines <start>:<end>]
+deepread plan      <book-dir> [--init|--show|--confirm] [--scope <scope>] [--flagship <spec>] [--standard <spec>] [--read-only <spec>] [--exclude <spec>]
 deepread prepare   <doc.md> --breaks <file|->
 deepread catalog   [--profile canvas|margin]
 deepread blocks    <doc.md>
@@ -173,7 +209,7 @@ deepread note add  <doc.md> (--node <stmt> [--source <srcId>] | --heading <h> [-
 deepread patch     <doc.md> --replace <stmt> [--replace <stmt2>] --expect-hash <sha256> [--expect-source-hash <srcId>=<hash>]... --statements <file|-> [--source <id>="<Heading>"[#<occ>]]... [--cite <stmt>:<srcId>=<blockId>...]... [--resolve-note <id>]... [--profile canvas|margin] [--model <m>] [--request <r>]
 deepread export    <doc.md> -o <out.html> [flags]
 deepread export    <doc1.md> <doc2.md> ... -o <out.html> [--title <t>] [flags]
-deepread export    --book <book-dir> [--chapters <spec>] -o <out.html> [--title <t>] [flags]
+deepread export    --book <book-dir> [--chapters <spec>|--all-chapters] [--scope <scope>] [--allow-stale-clean] -o <out.html> [--title <t>] [flags]
 ```
 
 ### 1. `ingest` — create the bundle
@@ -191,7 +227,23 @@ deepread ingest book.epub -o books/example --lang zh-CN
 - Unsupported extension → exit `2`. Unsafe archive/image → exit `3` (`UNSAFE_ARCHIVE`,
   `ARCHIVE_LIMIT_EXCEEDED`). Never re-ingest into a non-empty or existing bundle (exit `5`).
 
-### 2. `inspect` — read the state before acting
+### 2. `plan` — persist and confirm multi-chapter editorial scope
+
+```bash
+deepread plan books/example --init
+# Review book.json section groups and the proposed tiers, then apply the user's choices.
+deepread plan books/example --init --flagship 7,12 --standard 18-20 --read-only 4,9 --exclude 2,3
+deepread plan books/example --show
+deepread plan books/example --confirm --scope "Business and technology" --note "Confirmed by user"
+```
+
+The plan lives at `<book-dir>/.deepread/reading-plan.json`. Chapter selectors accept stable IDs,
+numbers/ranges, slugs, or exact titles. `--init` creates or updates an **unconfirmed** proposal;
+`--confirm` is the explicit user-confirmation step. `read_only` means full direct reading, not an
+empty canvas. `export --book` requires a confirmed plan above 5 content chapters unless an explicit
+`--chapters`, `--all-chapters`, or `--scope` override is supplied.
+
+### 3. `inspect` — read the state before acting
 
 Returns `bundleId`, `revision`, `viewExists`, `viewHash`, `reader` (`sourceLang`/`targetLang`/`mode`),
 `translation` (`coveragePct`, `translatedBlocks`, `totalBlocks`, `staleBlocks`, `missingIds`,
@@ -207,7 +259,7 @@ deepread inspect article.md --lines 120:180                      # numbered line
 
 Read the excerpt before citing it. Re-run `inspect` after every exit `5`.
 
-### 3. `prepare` — add H2 anchors only when the article has none
+### 4. `prepare` — add H2 anchors only when the article has none
 
 ```bash
 echo '[{"beforeLine": 41, "title": "Interconnection queues"}]' | deepread prepare article.md --breaks -
@@ -216,12 +268,12 @@ echo '[{"beforeLine": 41, "title": "Interconnection queues"}]' | deepread prepar
 Inserts synthetic `## §1 · Title` lines (never touching prose), flagged `synthetic` in `inspect`.
 Breaks must ascend, hit non-blank lines, and stay outside fenced code.
 
-### 4. `catalog` — read the contract before writing
+### 5. `catalog` — read the contract before writing
 
 `deepread catalog` = canvas (50 components, default). `deepread catalog --profile margin` = the
 legacy 10 primitives. Read it every time you start a new document.
 
-### 5. `blocks` — list the translatable units
+### 6. `blocks` — list the translatable units
 
 ```json
 {"docPath":"…","bundleId":"K7","totalBlocks":12,
@@ -231,7 +283,7 @@ legacy 10 primitives. Read it every time you start a new document.
 Kinds: `heading`, `paragraph`, `blockquote`, `list_item`, `table_cell`, `image_alt`. Synthetic
 `prepare` headings are not units. Copy `id` **and** `sourceHash` exactly; never invent either.
 
-### 6. `translate` — store translations in the parallel layer
+### 7. `translate` — store translations in the parallel layer
 
 `--input` accepts stdin (`-`), a JSON file, or JSONL:
 
@@ -252,7 +304,7 @@ markdown; keep every number/year/unit exactly (`$18B`, `2,600 GW`). Stale `sourc
 Translate **everything**: H1/H2/H3 headings, paragraphs, captions, list items, table cells,
 localized terms. 全部译出，包括标题、图注、表格单元格与专有名词；数字、年份、单位原样保留。
 
-### 7. `write` — commit the GenUI canvas
+### 8. `write` — commit the GenUI canvas
 
 Write **bare openui-lang**, one statement per line, exactly as `catalog` shows it — no JSON, no
 escaping. `--statements -` reads stdin.
@@ -279,7 +331,7 @@ OPENUI
   (`<bundleId>·<statement>@r<rev>`) per module. Quote short codes when discussing a module; never
   re-derive them.
 
-### 8. `note add` — record a reader note verbatim
+### 9. `note add` — record a reader note verbatim
 
 ```bash
 deepread note add article.md --node capex_grid --rev 2 --msg-id "tg:44118" \
@@ -292,7 +344,7 @@ lands on the right prose. `--rev` records the revision the reader saw (stale →
 `--msg-id` makes a chat-platform replay idempotent. Only record notes a human actually wrote, in
 their own words.
 
-### 9. `patch` — compare-and-swap revision
+### 10. `patch` — compare-and-swap revision
 
 ```bash
 deepread inspect article.md      # read viewHash + openNotes
@@ -311,7 +363,7 @@ OPENUI
   `--cite` refreshes the cited block ids for that statement + source and leaves every other
   module's `查看原文 ↗` anchor intact.
 
-### 10. `export` — render the delivery
+### 11. `export` — render the delivery
 
 ```bash
 deepread export article.md -o article.html                       # one document
@@ -321,8 +373,14 @@ deepread export --book books/example --chapters 1,2 -o example.html
 
 Flags: `--out`/`-o` (required), `--title`, `--face dual|inline|hybrid|genui|read|margin`,
 `--lang auto|original|<bcp47>`, `--mode auto|original|translated|bilingual`, `--no-js`,
-`--allow-partial-translation`, `--external-assets`, `--max-bytes <n>`, `--max-image-bytes <n>`.
-`--chapters` accepts `1,3,5-7`, a slug, a title, or `all`, and may be repeated.
+`--allow-partial-translation`, `--external-assets`, `--max-bytes <n>`, `--max-image-bytes <n>`,
+`--all-chapters`, `--scope <scope>`, and `--allow-stale-clean`.
+`--chapters` accepts `1,3,5-7`, a stable ID, a slug, a title, or `all`, and may be repeated.
+For more than 5 content chapters, export requires a confirmed reading plan unless one of those
+explicit scope overrides is present. A missing/stale `cleanRulesVersion` on a large book exits `3`
+with `STALE_CLEAN_RULES`; re-ingest rather than silently reusing old cleaning. `promo` and `exclude`
+chapters leave the main reading flow, `section_divider` becomes TOC grouping, and `read_only`
+renders the complete prose face without an empty GenUI panel.
 `--face` picks the reading surface:
 - `dual` (**default** when modules exist): full-information structured reading canvas (`深读`,
   zero walls of text, ~95%+ fidelity) paired with 100% verbatim translated / original / bilingual
@@ -341,7 +399,7 @@ a SHA-256 CSP hash (`--no-js` renders the same page with controls disabled). Ass
 `data:` URIs (1.5 MiB single-doc / 6 MiB book / 512 KiB image budgets) unless `--external-assets`
 copies them beside the HTML.
 
-Exit `3` `TRANSLATION_INCOMPLETE` means missing or stale block ids: translate them (see §6), then
+Exit `3` `TRANSLATION_INCOMPLETE` means missing or stale block ids: translate them (see §7), then
 export again. Never bypass it with `--allow-partial-translation` unless the human explicitly asked
 for a preview of an unfinished translation.
 
@@ -364,7 +422,8 @@ Stable exit-`3` codes: `DISALLOWED_COMPONENT`, `DISALLOWED_CHART_TYPE`, `PROSE_O
 `DUPLICATE_SECTION_MODULE`, `OPENUI_ERROR`, `UNRESOLVED_IDENTIFIER`, `INVALID_ROOT_TOPOLOGY`,
 `GENERIC_KV_TABLE`, `MONOTONE_VIEW`, `UNTRANSLATED_GENUI`, `UNSAFE_SVG`, `UNSAFE_URL`,
 `VALIDATION_FAILED`, `TRANSLATION_INCOMPLETE`, `ASSET_BUDGET_EXCEEDED`, `UNSAFE_ASSET_PATH`,
-`UNSAFE_ARCHIVE`, `ARCHIVE_LIMIT_EXCEEDED`.
+`UNSAFE_ARCHIVE`, `ARCHIVE_LIMIT_EXCEEDED`, `READING_PLAN_REQUIRED`, `STALE_CLEAN_RULES`,
+`INVALID_READING_PLAN`.
 
 `TRANSLATION_INCOMPLETE` / `CONFLICT` / `INVALID_ARGS` 三类错误各有明确修复路径，逐条照做即可，
 不要放宽限制、不要手改 `.genui.json` 或翻译文件。
@@ -397,6 +456,7 @@ Stable exit-`3` codes: `DISALLOWED_COMPONENT`, `DISALLOWED_CHART_TYPE`, `PROSE_O
 | `<doc>.md` | original prose (immutable) + synthetic anchors + inline notes | `ingest`, `prepare`, `note add` |
 | `.<doc>.genui.json` / `.<doc>.genui.prev.json` | Mark Go Go v3 sidecar + undo backup | `write`, `patch` |
 | `.deepread/manifest.json` | `bundleId`, `revision`, reader contract, synthetic sections | `ingest`, `write`, `patch`, `translate` |
+| book root `.deepread/reading-plan.json` | confirmed scope and per-chapter `flagship` / `standard` / `read_only` / `exclude` tiers | `plan` |
 | `.deepread/translations/<lang>.json` | `{id, sourceHash, text}` per language | `translate` |
 | `.deepread/citations.json` | `statement → sourceId → [blockId]` | `write`, `patch` |
 | `.deepread/ledger.json` | notes, `msgId` dedupe, revision seen | `note add`, `patch` |

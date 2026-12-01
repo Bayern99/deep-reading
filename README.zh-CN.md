@@ -148,17 +148,18 @@ rm -rf "$TMP_SMOKE"
 
 在承接第一篇真实深读任务前，请完整阅读 [SKILL.md](SKILL.md)。核心红线：
 
-- **第 0 步阅读契约先行**：动手前先定下 `targetLang`、`mode`、`scope` 与交付形态（**一份**统一离线 HTML）。用户已经说明语言就立即采用，不得重复询问。
+- **第 0 步阅读契约先行**：动手前先定下 `targetLang`、`mode`、`scope` 与交付形态（**一份**统一离线 HTML）。用户已经说明语言就立即采用，不得重复询问；但超过 5 个内容章节且未明确章节/topic/全部时，必须先展示导入后的栏目分组与建议档位，等待用户确认后再开始编辑。
 - **一目录一文档**：每篇文章或 EPUB 章节独占一个工作目录（`<doc>.md`、`assets/`、`.deepread/`），严禁混放两篇主文章。
 - **Prose-by-Reference（正文永不改写/永不就地翻译）**：原文段落一字不改；认知支架保存在 `.<doc>.genui.json`（默认 50 组件 canvas，`--profile margin` 回落旧 10 原语），译文保存在 `.deepread/translations/<lang>.json`。
 - **并行翻译层**：`deepread blocks` 列出实时可译单元，`deepread translate` 接收 JSON、`{"entries":[…]}` 或 JSONL 的 `{id, sourceHash, text}` 批次，`inspect` 回报 `coveragePct`/`staleBlocks`；覆盖率未达 100% 或有过期块时，`export` 拒绝输出 translated/bilingual 页面。
-- **EPUB 两阶段 + 单一 HTML**：`deepread ingest book.epub -o <dir>` 纯 Go 安全拆出 `index.md`、`book.json` 与每章独立的 `chapters/<NN>-<slug>/chapter.md`；交付用 `deepread export --book <dir> --chapters <spec> -o <one>.html`，**绝不**给用户一堆 `chapter.html`。
+- **EPUB 两阶段 + 单一 HTML**：`deepread ingest book.epub -o <dir>` 纯 Go 安全拆出 `index.md`、`book.json`（栏目层级、稳定 ID、清洗后字数、内容角色与原图出现清单）及每章独立的 `chapters/<NN>-<slug>/chapter.md`；用 `deepread plan` 确认 `.deepread/reading-plan.json`，再用 `deepread export --book <dir> --chapters <spec> -o <one>.html` 交付，**绝不**给用户一堆 `chapter.html`。
 - **离线双面阅读器**：`深读 ↔ 原文` 同页切换、`--cite` 生成的 `查看原文 ↗` 段落锚点、Go 预渲染的响应式孤岛，以及由 SHA-256 CSP 哈希锁定的唯一常量运行时脚本（`--no-js` 可产出静态页）。图片按硬预算内联（单图 512 KiB / 整页 1.5 MiB），或用 `--external-assets` 拷贝到 HTML 旁。
 - **短码批注闭环**：每个模块展示始终可见的可选中短码（`<bundleId>·<statement>@r<rev>`），群聊回复即可驱动幂等 `note add` + 压实 CAS `patch` 局部重生成。
 
 ```bash
 deepread ingest    <article.md|book.epub> -o <bundle-dir> [--lang <bcp47>] [--source-lang <bcp47>] [--mode original|translated|bilingual]
 deepread inspect   <doc.md> [--heading <h> [--occurrence <n>] | --lines <a:b>]
+deepread plan      <book-dir> [--init|--show|--confirm] [--scope <scope>] [--flagship <spec>] [--standard <spec>] [--read-only <spec>] [--exclude <spec>]
 deepread prepare   <doc.md> --breaks <file|->
 deepread catalog   [--profile canvas|margin]
 deepread blocks    <doc.md>
@@ -167,6 +168,7 @@ deepread translate <doc.md> --lang <bcp47> --input <file|-> [--mode translated|b
 deepread note add  <doc.md> (--node <stmt> [--source <srcId>] | --heading <h>) --text "<note>" [--rev <r>] [--msg-id <id>]
 deepread patch     <doc.md> --replace <stmt> --expect-hash <sha256> --statements <file|-> [--resolve-note <id>]
 deepread export    <doc.md> -o <out.html>                     # 或：<doc1.md> <doc2.md> … / --book <dir> --chapters <spec>
+# 多章大书默认需要已确认计划；显式 --chapters、--all-chapters 或 --scope 可覆盖范围门禁。
 ```
 
 ## 开发与验证

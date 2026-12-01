@@ -7,17 +7,17 @@
 ## Navigate / 导航
 
 - Quickstart and CLI overview: [README.md](README.md) · [README.zh-CN.md](README.zh-CN.md)
-- Host-agent operating manual (Step-0 reading contract, 10-command workflow, exit codes): [SKILL.md](SKILL.md)
+- Host-agent operating manual (Step-0 reading contract, 11-command workflow, exit codes): [SKILL.md](SKILL.md)
 - Upstream `Mark Go Go` (`f203c83`) sync attribution: [UPSTREAM.md](UPSTREAM.md)
 - Architecture decision records: [ADR 0006](docs/adr/0006-headless-go-deepread-engine.md) · [ADR 0006 (中文)](docs/adr/0006-headless-go-deepread-engine.zh-CN.md) · [ADR 0007](docs/adr/0007-dual-face-genui-and-translation-layer.md) · [ADR 0007 (中文)](docs/adr/0007-dual-face-genui-and-translation-layer.zh-CN.md)
 
 ## Repository Layout / 代码布局
 
-- `cmd/deepread/` — Thin 10-command CLI (`ingest`, `inspect`, `prepare`, `catalog`, `blocks`, `write`, `translate`, `note add`, `patch`, `export`), structured stderr JSON errors, stable exit codes `0..5`.
-- `internal/ingest/` — Pure-Go Markdown and EPUB 2/3 secure two-phase ingestion (`os.OpenRoot`, non-blocking regular-file opens, zip-slip/zip-bomb caps, atomic sibling staging, one chapter per isolated directory) plus the persisted reading contract.
-- `internal/bundle/` — Single-doc-per-dir manifest, note ledger, advisory locks (`flock_unix.go`/`flock_other.go`), synthetic H2 `prepare`, attributed `note add`, `inspect`, deterministic translatable `blocks`, the parallel translation layer (`translate.go`), and the citation map (`contracts.go`).
+- `cmd/deepread/` — Thin 11-command CLI (`ingest`, `inspect`, `plan`, `prepare`, `catalog`, `blocks`, `write`, `translate`, `note add`, `patch`, `export`), structured stderr JSON errors, stable exit codes `0..5`.
+- `internal/ingest/` — Pure-Go Markdown and EPUB 2/3 secure two-phase ingestion (`os.OpenRoot`, non-blocking regular-file opens, zip-slip/zip-bomb caps, atomic sibling staging, one chapter per isolated directory) plus the persisted reading contract, TOC section hierarchy, content-role triage, and versioned cleaning metadata.
+- `internal/bundle/` — Single-doc-per-dir manifest, note ledger, advisory locks (`flock_unix.go`/`flock_other.go`), synthetic H2 `prepare`, attributed `note add`, `inspect`, deterministic translatable `blocks`, the parallel translation layer (`translate.go`), the citation map (`contracts.go`), and the persistent book reading plan (`reading_plan.go`).
 - `internal/view/` — Canvas (50-component) and legacy margin (10-primitive) catalogs, zero-fault strict validation, anti-cliché guardrails (`GENERIC_KV_TABLE`, `MONOTONE_VIEW`, `UNTRANSLATED_GENUI`), and compacted CAS `patch` (`.genui.json`, `.genui.prev.json`, `.deepread/history/`).
-- `internal/export/` — Dual-face reader renderer (GenUI ↔ 原文), Go-precomputed reactive islands, one constant SHA-256-CSP-pinned runtime, pure SVG charts and diagrams, `budgetWriter`, dual inline/external raster image modes, multi-chapter aggregation (`book.go`), and protected-path collision guards.
+- `internal/export/` — Dual-face reader renderer (GenUI ↔ 原文), Go-precomputed reactive islands, one constant SHA-256-CSP-pinned runtime, pure SVG charts and diagrams, `budgetWriter`, dual inline/external raster image modes, multi-chapter aggregation (`book.go`), confirmed-plan/clean-version gates, tier routing, and protected-path collision guards.
 - `internal/openuilang/`, `internal/genuikit/`, `internal/markdown/` — Synced pure-Go headless packages from `Mark Go Go` (`f203c83`). Keep upstream files clean; place DeepRead extensions in `deepread_ext.go`.
 
 ## Engineering Invariants / 工程红线

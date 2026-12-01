@@ -71,6 +71,7 @@ table, figure, .dr-module, .dr-chart, .dr-table-wrap { max-width: 100%; }
 .dr-face { display: block; }
 .dr-js[data-face="genui"] [data-face-panel="read"], .dr-js[data-face="read"] [data-face-panel="genui"] { display: none; }
 .dr-js[data-face="genui"] [data-face-panel="genui"], .dr-js[data-face="read"] [data-face-panel="read"] { display: block; }
+.dr-js[data-face="genui"] .dr-chapter[data-tier="read_only"] [data-face-panel="read"] { display: block; }
 .dr-inline-empty { display: none; margin: 2rem 0; color: var(--muted); font-family: var(--sans); font-size: .9375rem; }
 .dr-js[data-face="inline"][data-inline-view="prose"] .dr-inline-module,
 .dr-js[data-face="hybrid"][data-inline-view="prose"] .dr-inline-module,

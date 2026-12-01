@@ -3,8 +3,11 @@ package ingest
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"path/filepath"
 	"strings"
 
@@ -15,6 +18,11 @@ const (
 	DefaultMaxTotalBytes int64 = 64 << 20
 	DefaultMaxFileBytes  int64 = 16 << 20
 	DefaultMaxEntries    int   = 2000
+
+	// CurrentCleanRulesVersion and CurrentIngestVersion are persisted in
+	// book.json so exports never silently reuse an older cleaning pipeline.
+	CurrentCleanRulesVersion = 1
+	CurrentIngestVersion     = 1
 )
 
 var (
@@ -36,30 +44,49 @@ type Options struct {
 	Mode       string // original | translated | bilingual
 }
 
+// SourceImage records every source image occurrence before asset deduplication.
+// Path is the canonical path inside the EPUB, not a machine-specific filename.
+type SourceImage struct {
+	Occurrence int    `json:"occurrence"`
+	Path       string `json:"path"`
+	SHA256     string `json:"sha256"`
+	Caption    string `json:"caption,omitempty"`
+}
+
 // ChapterInfo describes one independently bundled EPUB chapter.
 type ChapterInfo struct {
-	Index      int    `json:"index"`
-	Slug       string `json:"slug"`
-	Title      string `json:"title"`
-	WordCount  int    `json:"wordCount"`
-	ImageCount int    `json:"imageCount"`
-	BundleID   string `json:"bundleId"`
-	DocPath    string `json:"docPath"`
+	Index        int           `json:"index"`
+	StableID     string        `json:"stableId,omitempty"`
+	Slug         string        `json:"slug"`
+	Title        string        `json:"title"`
+	Section      string        `json:"section,omitempty"`
+	SectionPath  []string      `json:"sectionPath,omitempty"`
+	Role         string        `json:"role,omitempty"`
+	RoleReason   string        `json:"roleReason,omitempty"`
+	WordCount    int           `json:"wordCount"`
+	ImageCount   int           `json:"imageCount"`
+	TableCount   int           `json:"tableCount"`
+	SourceImages []SourceImage `json:"sourceImages,omitempty"`
+	BundleID     string        `json:"bundleId"`
+	DocPath      string        `json:"docPath"`
 }
 
 // Result describes the document or book produced by Ingest.
 type Result struct {
-	Kind       string               `json:"kind"`
-	Title      string               `json:"title"`
-	Author     string               `json:"author,omitempty"`
-	OutDir     string               `json:"outDir"`
-	DocPath    string               `json:"docPath,omitempty"`
-	IndexPath  string               `json:"indexPath,omitempty"`
-	BookJSON   string               `json:"bookJson,omitempty"`
-	BundleID   string               `json:"bundleId,omitempty"`
-	ImageCount int                  `json:"imageCount"`
-	Reader     *bundle.ReaderConfig `json:"reader,omitempty"`
-	Chapters   []ChapterInfo        `json:"chapters,omitempty"`
+	Kind              string               `json:"kind"`
+	Title             string               `json:"title"`
+	Author            string               `json:"author,omitempty"`
+	OutDir            string               `json:"outDir"`
+	DocPath           string               `json:"docPath,omitempty"`
+	IndexPath         string               `json:"indexPath,omitempty"`
+	BookJSON          string               `json:"bookJson,omitempty"`
+	BundleID          string               `json:"bundleId,omitempty"`
+	ImageCount        int                  `json:"imageCount"`
+	IngestVersion     int                  `json:"ingestVersion"`
+	CleanRulesVersion int                  `json:"cleanRulesVersion"`
+	InputDigest       string               `json:"inputDigest"`
+	Reader            *bundle.ReaderConfig `json:"reader,omitempty"`
+	Chapters          []ChapterInfo        `json:"chapters,omitempty"`
 }
 
 // BookMetadata is the persisted shape of book.json for EPUB bundles. It is an
@@ -117,6 +144,19 @@ func Ingest(srcPath, outDir string, opts Options) (Result, error) {
 	default:
 		return Result{}, fmt.Errorf("%w: %q", ErrUnsupportedFormat, filepath.Ext(srcPath))
 	}
+}
+
+func inputFileSHA256(path string) (string, error) {
+	file, err := openRegularFile(path)
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+	hash := sha256.New()
+	if _, err := io.Copy(hash, file); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(hash.Sum(nil)), nil
 }
 
 func (o Options) withDefaults() Options {

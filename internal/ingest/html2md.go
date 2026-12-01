@@ -17,6 +17,7 @@ type htmlConversion struct {
 	FirstHeading  string
 	DocumentTitle string
 	WordCount     int
+	TableCount    int
 }
 
 type htmlRenderer struct {
@@ -39,6 +40,7 @@ func convertHTMLToMarkdown(data []byte, resolve chapterImageResolver) (htmlConve
 		FirstHeading:  r.firstHeading,
 		DocumentTitle: cleanInline(findElementText(doc, "title")),
 		WordCount:     plainWordCount(visibleProseText(doc)),
+		TableCount:    countElements(doc, "table"),
 	}, nil
 }
 
@@ -383,6 +385,17 @@ func nodeText(n *html.Node) string {
 		out.WriteString(nodeText(child))
 	}
 	return out.String()
+}
+
+func countElements(n *html.Node, name string) int {
+	count := 0
+	if n.Type == html.ElementNode && strings.EqualFold(n.Data, name) {
+		count++
+	}
+	for child := n.FirstChild; child != nil; child = child.NextSibling {
+		count += countElements(child, name)
+	}
+	return count
 }
 
 func findElementText(n *html.Node, name string) string {

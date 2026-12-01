@@ -368,6 +368,8 @@ func TestCLIExitCodes(t *testing.T) {
 		{"ingest", doc},
 		{"ingest", doc, "-o", filepath.Join(dir, "bad-mode"), "--mode", "summary"},
 		{"ingest", doc, "-o", filepath.Join(dir, "bad-lang"), "--lang", "!!"},
+		{"plan"},
+		{"plan", dir, "--init", "--show"},
 		{"blocks"},
 		{"translate", doc, "--lang", "zh-CN"},
 		{"translate", doc, "--input", "-"},
@@ -528,7 +530,7 @@ func TestCLIFlagOrderAndHelp(t *testing.T) {
 	if !strings.Contains(help, "deepread") || !strings.Contains(help, "inspect") {
 		t.Fatalf("unexpected help text: %q", help)
 	}
-	for _, command := range []string{"ingest", "inspect", "prepare", "catalog", "blocks", "write", "translate", "note add", "patch", "export"} {
+	for _, command := range []string{"ingest", "inspect", "plan", "prepare", "catalog", "blocks", "write", "translate", "note add", "patch", "export"} {
 		if !strings.Contains(help, command) {
 			t.Fatalf("help text does not document %q", command)
 		}

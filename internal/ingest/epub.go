@@ -60,7 +60,17 @@ type chapterDraft struct {
 	docPath  string
 }
 
+type epubTOCEntry struct {
+	Title       string
+	SectionPath []string
+	HasChildren bool
+}
+
 func ingestEPUB(srcPath, outDir string, opts Options) (Result, error) {
+	inputDigest, err := inputFileSHA256(srcPath)
+	if err != nil {
+		return Result{}, fmt.Errorf("fingerprint EPUB input: %w", err)
+	}
 	reader, err := zip.OpenReader(srcPath)
 	if err != nil {
 		return Result{}, fmt.Errorf("open EPUB: %w", err)
@@ -122,7 +132,7 @@ func ingestEPUB(srcPath, outDir string, opts Options) (Result, error) {
 		}
 		manifest[item.ID] = manifestItem{ID: item.ID, ZipPath: resolved, MediaType: item.MediaType, Properties: item.Properties}
 	}
-	tocTitles, err := epubTOCTitles(archive, manifest, opf.Spine.TOC)
+	tocEntries, err := epubTOCEntries(archive, manifest, opf.Spine.TOC)
 	if err != nil {
 		return Result{}, err
 	}
@@ -151,6 +161,7 @@ func ingestEPUB(srcPath, outDir string, opts Options) (Result, error) {
 		usedNames := make(map[string]bool)
 		imagesByPath := make(map[string]markdownImage)
 		var images []markdownImage
+		var sourceImages []SourceImage
 		resolveImage := func(src, alt string) (string, error) {
 			lower := strings.ToLower(strings.TrimSpace(src))
 			if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "data:") {
@@ -161,6 +172,7 @@ func ingestEPUB(srcPath, outDir string, opts Options) (Result, error) {
 				return "", err
 			}
 			if image, ok := imagesByPath[imagePath]; ok {
+				sourceImages = append(sourceImages, SourceImage{Occurrence: len(sourceImages) + 1, Path: imagePath, SHA256: bundle.SHA256Hex(image.data), Caption: cleanInline(alt)})
 				return "assets/" + image.name, nil
 			}
 			data, err := archive.read(imagePath)
@@ -175,13 +187,15 @@ func ingestEPUB(srcPath, outDir string, opts Options) (Result, error) {
 			image := markdownImage{canonical: imagePath, data: data, name: name}
 			imagesByPath[imagePath] = image
 			images = append(images, image)
+			sourceImages = append(sourceImages, SourceImage{Occurrence: len(sourceImages) + 1, Path: imagePath, SHA256: bundle.SHA256Hex(data), Caption: cleanInline(alt)})
 			return "assets/" + name, nil
 		}
 		converted, err := convertHTMLToMarkdown(chapterHTML, resolveImage)
 		if err != nil {
 			return Result{}, fmt.Errorf("convert spine item %q: %w", item.ID, err)
 		}
-		title := cleanInline(tocTitles[item.ZipPath])
+		tocEntry := tocEntries[item.ZipPath]
+		title := cleanInline(tocEntry.Title)
 		if title == "" {
 			title = converted.FirstHeading
 		}
@@ -192,12 +206,25 @@ func ingestEPUB(srcPath, outDir string, opts Options) (Result, error) {
 			title = fmt.Sprintf("Chapter %d", len(drafts)+1)
 		}
 		markdown := ensureChapterTitle(StripDownloaderBoilerplate(converted.Markdown), title)
+		wordCount := postCleanWordCount(markdown)
+		section := ""
+		if len(tocEntry.SectionPath) > 0 {
+			section = tocEntry.SectionPath[len(tocEntry.SectionPath)-1]
+		}
+		info := ChapterInfo{
+			StableID:     item.ID,
+			Title:        title,
+			Section:      section,
+			SectionPath:  append([]string(nil), tocEntry.SectionPath...),
+			WordCount:    wordCount,
+			ImageCount:   len(images),
+			TableCount:   converted.TableCount,
+			SourceImages: sourceImages,
+		}
+		role := classifyChapter(title, markdown, wordCount, len(sourceImages), converted.TableCount, len(drafts), tocEntry.HasChildren)
+		info.Role, info.RoleReason = role.role, role.reason
 		drafts = append(drafts, chapterDraft{
-			info: ChapterInfo{
-				Title:      title,
-				WordCount:  converted.WordCount,
-				ImageCount: len(images),
-			},
+			info:     info,
 			markdown: []byte(markdown),
 			images:   images,
 		})
@@ -208,7 +235,7 @@ func ingestEPUB(srcPath, outDir string, opts Options) (Result, error) {
 	if len(drafts) > 1 {
 		kept := drafts[:0]
 		for _, draft := range drafts {
-			if draft.info.WordCount >= 8 {
+			if retainChapter(draft.info, len(drafts)) {
 				kept = append(kept, draft)
 			}
 		}
@@ -286,14 +313,17 @@ func ingestEPUB(srcPath, outDir string, opts Options) (Result, error) {
 	}()
 
 	result := Result{
-		Kind:      "epub",
-		Title:     firstNonEmpty(opf.Metadata.Titles),
-		Author:    firstNonEmpty(opf.Metadata.Creators),
-		OutDir:    outDir,
-		IndexPath: "index.md",
-		BookJSON:  "book.json",
-		Chapters:  make([]ChapterInfo, 0, len(drafts)),
-		Reader:    opts.readerConfig(),
+		Kind:              "epub",
+		Title:             firstNonEmpty(opf.Metadata.Titles),
+		Author:            firstNonEmpty(opf.Metadata.Creators),
+		OutDir:            outDir,
+		IndexPath:         "index.md",
+		BookJSON:          "book.json",
+		IngestVersion:     CurrentIngestVersion,
+		CleanRulesVersion: CurrentCleanRulesVersion,
+		InputDigest:       inputDigest,
+		Chapters:          make([]ChapterInfo, 0, len(drafts)),
+		Reader:            opts.readerConfig(),
 	}
 	if result.Title == "" {
 		result.Title = strings.TrimSuffix(filepath.Base(srcPath), filepath.Ext(srcPath))
