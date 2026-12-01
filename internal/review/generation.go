@@ -769,6 +769,7 @@ type publishIntentEntry struct {
 // removes the staging debris it left. It is idempotent and must be called while
 // holding the bundle write lock, before the mirror CAS compares any hash.
 func RecoverPublishIntents(docPath string) error {
+	chapterDir := filepath.Dir(docPath)
 	meta := bundle.MetaDir(docPath)
 	journalPath := filepath.Join(meta, publishIntentFileName)
 	raw, err := os.ReadFile(journalPath)
@@ -780,7 +781,7 @@ func RecoverPublishIntents(docPath string) error {
 				fmt.Sprintf("the crash-recovery journal is unreadable: %v", unmarshalErr),
 				"Inspect .deepread/publish-intent.json, restore the generation from .deepread/history/, then remove the journal.")
 		}
-		if rollbackErr := rollbackPublishIntent(intent); rollbackErr != nil {
+		if rollbackErr := rollbackPublishIntent(chapterDir, journalPath, intent); rollbackErr != nil {
 			return rollbackErr
 		}
 		if removeErr := os.Remove(journalPath); removeErr != nil && !errors.Is(removeErr, fs.ErrNotExist) {
@@ -797,46 +798,182 @@ func RecoverPublishIntents(docPath string) error {
 	return nil
 }
 
-// rollbackPublishIntent restores every recorded target to the state the journal
-// captured. A missing snapshot means that target was never renamed yet, so the
-// live file is still the prior generation and needs no write.
-func rollbackPublishIntent(intent publishIntent) error {
-	for _, entry := range intent.Entries {
-		if strings.TrimSpace(entry.Temp) != "" {
-			_ = os.Remove(entry.Temp)
+// relIntentPath encodes an artifact path relative to the chapter directory so a
+// copied or relocated bundle recovers only its own files and never stores
+// machine-specific absolute paths in .deepread/publish-intent.json.
+func relIntentPath(chapterDir, target string) (string, error) {
+	rel, err := filepath.Rel(filepath.Clean(chapterDir), filepath.Clean(target))
+	if err != nil || !filepath.IsLocal(rel) || rel == "." {
+		return "", fmt.Errorf("intent path %q escapes chapter directory %q", target, chapterDir)
+	}
+	return filepath.ToSlash(rel), nil
+}
+
+// resolveIntentPath validates that a journal-stored path is strictly chapter-
+// relative and contained inside chapterDir (no absolute paths, no "..", and no
+// symlink traversal outside the chapter directory).
+func resolveIntentPath(chapterDir, journalPath, raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", newError("PUBLISH_INTENT_INVALID", journalPath,
+			"the crash-recovery journal contains an empty path",
+			"Inspect .deepread/publish-intent.json and remove any corrupted recovery journal before retrying.")
+	}
+	if strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, `\`) || filepath.IsAbs(trimmed) {
+		return "", newError("PUBLISH_INTENT_INVALID", journalPath,
+			fmt.Sprintf("the crash-recovery journal path %q must be relative to the chapter directory", raw),
+			"Inspect .deepread/publish-intent.json; recovery refuses absolute or escaping paths.")
+	}
+	local := filepath.FromSlash(trimmed)
+	if !filepath.IsLocal(local) || filepath.Clean(local) == "." {
+		return "", newError("PUBLISH_INTENT_INVALID", journalPath,
+			fmt.Sprintf("the crash-recovery journal path %q escapes the chapter directory", raw),
+			"Inspect .deepread/publish-intent.json; recovery refuses paths outside the chapter directory.")
+	}
+	cleanRoot := filepath.Clean(chapterDir)
+	resolved := filepath.Join(cleanRoot, filepath.Clean(local))
+	rel, err := filepath.Rel(cleanRoot, resolved)
+	if err != nil || !filepath.IsLocal(rel) || rel == "." {
+		return "", newError("PUBLISH_INTENT_INVALID", journalPath,
+			fmt.Sprintf("the crash-recovery journal path %q escapes the chapter directory", raw),
+			"Inspect .deepread/publish-intent.json; recovery refuses paths outside the chapter directory.")
+	}
+	if err := ensureContainedInChapter(cleanRoot, resolved, journalPath, raw); err != nil {
+		return "", err
+	}
+	return resolved, nil
+}
+
+// ensureContainedInChapter verifies that neither resolved nor any existing
+// ancestor resolves through a symlink outside chapterDir.
+func ensureContainedInChapter(chapterDir, resolved, journalPath, raw string) error {
+	evalRoot, err := filepath.EvalSymlinks(chapterDir)
+	if err != nil {
+		evalRoot = filepath.Clean(chapterDir)
+	}
+	current := filepath.Clean(resolved)
+	for {
+		info, lerr := os.Lstat(current)
+		if lerr == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return newError("PUBLISH_INTENT_INVALID", journalPath,
+					fmt.Sprintf("the crash-recovery journal path %q traverses a symlink", raw),
+					"Inspect .deepread/publish-intent.json; recovery refuses symlinks.")
+			}
+			evalCurrent, eerr := filepath.EvalSymlinks(current)
+			if eerr != nil {
+				return eerr
+			}
+			rel, rerr := filepath.Rel(evalRoot, evalCurrent)
+			if rerr != nil || (rel != "." && !filepath.IsLocal(rel)) {
+				return newError("PUBLISH_INTENT_INVALID", journalPath,
+					fmt.Sprintf("the crash-recovery journal path %q resolves outside the chapter directory", raw),
+					"Inspect .deepread/publish-intent.json; recovery refuses paths outside the chapter directory.")
+			}
+			return nil
 		}
-		if !entry.Existed {
-			if err := os.Remove(entry.Path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if !errors.Is(lerr, fs.ErrNotExist) {
+			return lerr
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			return nil
+		}
+		current = parent
+	}
+}
+
+// rollbackPublishIntent validates every path in the journal against chapterDir
+// before touching disk, then restores every recorded target to the state the
+// journal captured. Because discardPublishIntent deletes the journal BEFORE
+// removing snapshots, a present journal always pairs with intact snapshots for
+// every file that existed before the publish.
+func rollbackPublishIntent(chapterDir, journalPath string, intent publishIntent) error {
+	type resolvedEntry struct {
+		path     string
+		snapshot string
+		temp     string
+		existed  bool
+		perm     uint32
+	}
+	entries := make([]resolvedEntry, 0, len(intent.Entries))
+	for _, entry := range intent.Entries {
+		targetPath, err := resolveIntentPath(chapterDir, journalPath, entry.Path)
+		if err != nil {
+			return err
+		}
+		var snapshotPath string
+		if strings.TrimSpace(entry.Snapshot) != "" {
+			snapshotPath, err = resolveIntentPath(chapterDir, journalPath, entry.Snapshot)
+			if err != nil {
+				return err
+			}
+		}
+		var tempPath string
+		if strings.TrimSpace(entry.Temp) != "" {
+			tempPath, err = resolveIntentPath(chapterDir, journalPath, entry.Temp)
+			if err != nil {
+				return err
+			}
+		}
+		entries = append(entries, resolvedEntry{
+			path:     targetPath,
+			snapshot: snapshotPath,
+			temp:     tempPath,
+			existed:  entry.Existed,
+			perm:     entry.Perm,
+		})
+	}
+	var pendingDir string
+	if strings.TrimSpace(intent.PendingDir) != "" {
+		var err error
+		pendingDir, err = resolveIntentPath(chapterDir, journalPath, intent.PendingDir)
+		if err != nil {
+			return err
+		}
+	}
+	created := map[string]bool{}
+	for _, dir := range intent.CreatedDirs {
+		resolvedDir, err := resolveIntentPath(chapterDir, journalPath, dir)
+		if err != nil {
+			return err
+		}
+		created[resolvedDir] = true
+	}
+
+	for _, entry := range entries {
+		if entry.temp != "" {
+			_ = os.Remove(entry.temp)
+		}
+		if !entry.existed {
+			if err := os.Remove(entry.path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 				return err
 			}
 			continue
 		}
-		if strings.TrimSpace(entry.Snapshot) == "" {
+		if entry.snapshot == "" {
 			continue
 		}
-		previous, err := os.ReadFile(entry.Snapshot)
+		previous, err := os.ReadFile(entry.snapshot)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
 		if err != nil {
 			return err
 		}
-		mode := os.FileMode(entry.Perm)
+		mode := os.FileMode(entry.perm)
 		if mode == 0 {
 			mode = 0o644
 		}
-		if err := bundle.WriteFileAtomic(entry.Path, previous, mode); err != nil {
+		if err := bundle.WriteFileAtomic(entry.path, previous, mode); err != nil {
 			return err
 		}
 	}
-	if strings.TrimSpace(intent.PendingDir) != "" {
-		_ = os.RemoveAll(intent.PendingDir)
+	if pendingDir != "" {
+		_ = os.RemoveAll(pendingDir)
+		_ = os.Remove(filepath.Dir(pendingDir))
 	}
-	created := map[string]bool{}
-	for _, dir := range intent.CreatedDirs {
-		created[dir] = true
-	}
-	removeCreatedDirs(intent.Root, created)
+	removeCreatedDirs(chapterDir, created)
 	return nil
 }
 
@@ -852,16 +989,21 @@ func writePublishIntent(meta string, intent publishIntent) error {
 	return bundle.WriteFileAtomic(filepath.Join(meta, publishIntentFileName), raw, 0o644)
 }
 
-// discardPublishIntent removes the journal and its pending snapshot once every
-// live file is committed (or rolled back) cleanly.
-func discardPublishIntent(meta string, intent publishIntent) {
+// discardPublishIntent commits the publish by deleting the journal FIRST, then
+// removes the pending snapshot directory. Deleting the journal first ensures a
+// crash during cleanup leaves a committed generation (whose leftover snapshot
+// dir is swept on the next lock) rather than a journal with missing snapshots.
+func discardPublishIntent(chapterDir, meta string, intent publishIntent) {
+	journalPath := filepath.Join(meta, publishIntentFileName)
+	_ = os.Remove(journalPath)
 	if strings.TrimSpace(intent.PendingDir) != "" {
-		_ = os.RemoveAll(intent.PendingDir)
-		// Drop the now-empty snapshots container too, so a clean bundle carries no
-		// recovery scaffolding.
-		_ = os.Remove(filepath.Dir(intent.PendingDir))
+		if pendingDir, err := resolveIntentPath(chapterDir, journalPath, intent.PendingDir); err == nil {
+			_ = os.RemoveAll(pendingDir)
+			// Drop the now-empty snapshots container too, so a clean bundle carries no
+			// recovery scaffolding.
+			_ = os.Remove(filepath.Dir(pendingDir))
+		}
 	}
-	_ = os.Remove(filepath.Join(meta, publishIntentFileName))
 }
 
 // removeStagingDebris deletes leftover .deepread-gen-* / .deepread-tmp-* files.
@@ -1058,52 +1200,94 @@ func publishArtifacts(docPath string, intent publishIntent, artifacts []stagedAr
 
 	// The journal is written before any live file moves, and the backups are
 	// written before the journal so a crash can never leave a journal entry whose
-	// backup was never captured for a file that was already renamed.
+	// backup was never captured for a file that was already renamed. All paths in
+	// the journal are stored relative to chapterDir so recovery is strictly
+	// contained inside the bundle even if the directory is copied or moved.
 	intent.SchemaVersion = GenerationSchemaVersion
-	intent.Root = chapterDir
-	intent.PendingDir = filepath.Join(meta, pendingSnapshotDir, fmt.Sprintf(".pending-r%d", intent.Revision))
+	intent.Root = ""
+	pendingAbsDir := filepath.Join(meta, pendingSnapshotDir, fmt.Sprintf(".pending-r%d", intent.Revision))
+	pendingRelDir, err := relIntentPath(chapterDir, pendingAbsDir)
+	if err != nil {
+		cleanup()
+		removeCreatedDirs(chapterDir, createdDirs)
+		return err
+	}
+	intent.PendingDir = pendingRelDir
 	if strings.TrimSpace(intent.StartedAt) == "" {
 		intent.StartedAt = time.Now().UTC().Format(time.RFC3339)
 	}
-	intent.CreatedDirs = sortedKeys(createdDirs)
+	intent.CreatedDirs = make([]string, 0, len(createdDirs))
+	for _, dir := range sortedKeys(createdDirs) {
+		relDir, relErr := relIntentPath(chapterDir, dir)
+		if relErr != nil {
+			cleanup()
+			removeCreatedDirs(chapterDir, createdDirs)
+			return relErr
+		}
+		intent.CreatedDirs = append(intent.CreatedDirs, relDir)
+	}
 	intent.Entries = make([]publishIntentEntry, 0, len(prepared))
+	snapshotAbsPaths := make([]string, len(prepared))
 	for index := range prepared {
 		item := &prepared[index]
+		relTarget, relErr := relIntentPath(chapterDir, item.path)
+		if relErr != nil {
+			cleanup()
+			removeCreatedDirs(chapterDir, createdDirs)
+			return relErr
+		}
+		var relTemp string
+		if strings.TrimSpace(item.temp) != "" {
+			relTemp, relErr = relIntentPath(chapterDir, item.temp)
+			if relErr != nil {
+				cleanup()
+				removeCreatedDirs(chapterDir, createdDirs)
+				return relErr
+			}
+		}
 		entry := publishIntentEntry{
 			Step:    item.step,
-			Path:    item.path,
+			Path:    relTarget,
 			Existed: item.existed,
 			Remove:  item.remove,
 			Perm:    uint32(item.mode.Perm()),
-			Temp:    item.temp,
+			Temp:    relTemp,
 		}
 		if item.existed {
 			// A removed artifact is snapshotted too: recovery must be able to put
 			// back a file the publish deleted.
-			entry.Snapshot = filepath.Join(intent.PendingDir, fmt.Sprintf("%03d.snapshot", index))
+			snapAbs := filepath.Join(pendingAbsDir, fmt.Sprintf("%03d.snapshot", index))
+			relSnap, snapErr := relIntentPath(chapterDir, snapAbs)
+			if snapErr != nil {
+				cleanup()
+				removeCreatedDirs(chapterDir, createdDirs)
+				return snapErr
+			}
+			entry.Snapshot = relSnap
+			snapshotAbsPaths[index] = snapAbs
 		}
 		intent.Entries = append(intent.Entries, entry)
 	}
 	for index := range prepared {
 		item := &prepared[index]
-		if intent.Entries[index].Snapshot == "" {
+		if snapshotAbsPaths[index] == "" {
 			continue
 		}
-		if err := os.MkdirAll(intent.PendingDir, 0o755); err != nil {
+		if err := os.MkdirAll(pendingAbsDir, 0o755); err != nil {
 			cleanup()
 			removeCreatedDirs(chapterDir, createdDirs)
 			return err
 		}
-		if err := bundle.WriteFileAtomic(intent.Entries[index].Snapshot, item.previous, 0o600); err != nil {
+		if err := bundle.WriteFileAtomic(snapshotAbsPaths[index], item.previous, 0o600); err != nil {
 			cleanup()
-			discardPublishIntent(meta, intent)
+			discardPublishIntent(chapterDir, meta, intent)
 			removeCreatedDirs(chapterDir, createdDirs)
 			return err
 		}
 	}
 	if err := writePublishIntent(meta, intent); err != nil {
 		cleanup()
-		discardPublishIntent(meta, intent)
+		discardPublishIntent(chapterDir, meta, intent)
 		removeCreatedDirs(chapterDir, createdDirs)
 		return err
 	}
@@ -1120,14 +1304,14 @@ func publishArtifacts(docPath string, intent publishIntent, artifacts []stagedAr
 					return fmt.Errorf("%w: publish abandoned at %s", err, item.step)
 				}
 				rollback()
-				discardPublishIntent(meta, intent)
+				discardPublishIntent(chapterDir, meta, intent)
 				return fmt.Errorf("%w: generation publish aborted at %s", err, item.step)
 			}
 		}
 		if item.remove {
 			if err := os.Remove(item.path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 				rollback()
-				discardPublishIntent(meta, intent)
+				discardPublishIntent(chapterDir, meta, intent)
 				return fmt.Errorf("publish %s %s: %w", item.step, item.path, err)
 			}
 			item.published = true
@@ -1135,13 +1319,13 @@ func publishArtifacts(docPath string, intent publishIntent, artifacts []stagedAr
 		}
 		if err := os.Rename(item.temp, item.path); err != nil {
 			rollback()
-			discardPublishIntent(meta, intent)
+			discardPublishIntent(chapterDir, meta, intent)
 			return fmt.Errorf("publish %s %s: %w", item.step, item.path, err)
 		}
 		item.temp = ""
 		item.published = true
 	}
-	discardPublishIntent(meta, intent)
+	discardPublishIntent(chapterDir, meta, intent)
 	return nil
 }
 

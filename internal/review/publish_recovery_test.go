@@ -315,3 +315,228 @@ func statementsOf(t *testing.T, path string) []string {
 	}
 	return parsed.Statements
 }
+
+// TestPublishRecoveryRelocatedBundleAndContainment proves that recovery resolves
+// journal paths strictly inside the current chapter directory: a copied crashed
+// bundle never deletes files in the original bundle, and a tampered journal
+// pointing outside the bundle is rejected without touching external files.
+func TestPublishRecoveryRelocatedBundleAndContainment(t *testing.T) {
+	context := buildRevisionFixture(t)
+	fixture := context.fixture
+	if _, err := fixture.CompileReviewed("zh-CN"); err != nil {
+		t.Fatalf("baseline compile: %v", err)
+	}
+
+	_, err := review.Revise(fixture.DocPath, review.ReviseOptions{
+		Patch: mustParseRevisionPatch(t), MsgID: "msg-reloc-1", Now: zeroTime(),
+		Approve: true, Reviewer: "synthetic-reviewer",
+		Hook: func(step string) error {
+			if step == review.StepPublishCitations {
+				return review.ErrAbandonPublish
+			}
+			return nil
+		},
+	})
+	if !errors.Is(err, review.ErrAbandonPublish) {
+		t.Fatalf("abandoned publish = %v, want ErrAbandonPublish", err)
+	}
+
+	journalBytes := readFileBytes(t, filepath.Join(bundle.MetaDir(fixture.DocPath), "publish-intent.json"))
+	if strings.Contains(string(journalBytes), fixture.Dir) {
+		t.Fatalf("publish-intent.json stored an absolute machine path %q:\n%s", fixture.Dir, string(journalBytes))
+	}
+
+	// Copy the crashed bundle to a sibling directory before recovering the original.
+	copiedDir := filepath.Join(t.TempDir(), "copied-bundle")
+	copyDirTree(t, fixture.Dir, copiedDir)
+	copiedDoc := filepath.Join(copiedDir, filepath.Base(fixture.DocPath))
+
+	// Recover and commit the original bundle first.
+	origRetry, err := review.Revise(fixture.DocPath, review.ReviseOptions{
+		Patch: mustParseRevisionPatch(t), MsgID: "msg-reloc-1", Now: zeroTime(),
+		Approve: true, Reviewer: "synthetic-reviewer",
+	})
+	if err != nil {
+		t.Fatalf("original recovery = %v", err)
+	}
+	if origRetry.Revision != 2 {
+		t.Fatalf("original revision = %d, want 2", origRetry.Revision)
+	}
+	origSnapshot := snapshotTree(t, fixture.Dir)
+
+	// Recover and commit the relocated copy: it must succeed on its own directory
+	// and leave the original bundle byte-for-byte untouched.
+	copyRetry, err := review.Revise(copiedDoc, review.ReviseOptions{
+		Patch: mustParseRevisionPatch(t), MsgID: "msg-reloc-1", Now: zeroTime(),
+		Approve: true, Reviewer: "synthetic-reviewer",
+	})
+	if err != nil {
+		t.Fatalf("relocated recovery = %v", err)
+	}
+	if copyRetry.Revision != 2 {
+		t.Fatalf("relocated revision = %d, want 2", copyRetry.Revision)
+	}
+	assertTreesEqual(t, origSnapshot, snapshotTree(t, fixture.Dir))
+
+	// A tampered journal targeting a file outside the bundle (absolute path or
+	// "..") must be rejected with PUBLISH_INTENT_INVALID without touching the
+	// external victim file.
+	victimPath := filepath.Join(t.TempDir(), "victim.txt")
+	if err := os.WriteFile(victimPath, []byte("untouched"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, badPath := range []string{victimPath, "../victim.txt"} {
+		malicious := `{"schemaVersion":1,"entries":[{"path":` + `"` + filepath.ToSlash(badPath) + `"` + `,"existed":false}]}`
+		journalPath := filepath.Join(bundle.MetaDir(copiedDoc), "publish-intent.json")
+		if err := os.WriteFile(journalPath, []byte(malicious), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		err := review.RecoverPublishIntents(copiedDoc)
+		if err == nil || !hasReviewCode(err, "PUBLISH_INTENT_INVALID") {
+			t.Fatalf("tampered journal (%q) = %v, want PUBLISH_INTENT_INVALID", badPath, err)
+		}
+		if got := string(readFileBytes(t, victimPath)); got != "untouched" {
+			t.Fatalf("tampered journal modified external file: %q", got)
+		}
+		_ = os.Remove(journalPath)
+	}
+}
+
+// TestReviseDryRunReportsPendingRecoveryJournal proves --dry-run on a crashed
+// bundle reports PUBLISH_RECOVERY_PENDING (not a false UPSTREAM_SIDECAR_CONFLICT)
+// and makes zero disk writes.
+func TestReviseDryRunReportsPendingRecoveryJournal(t *testing.T) {
+	context := buildRevisionFixture(t)
+	fixture := context.fixture
+	if _, err := fixture.CompileReviewed("zh-CN"); err != nil {
+		t.Fatalf("baseline compile: %v", err)
+	}
+	_, err := review.Revise(fixture.DocPath, review.ReviseOptions{
+		Patch: mustParseRevisionPatch(t), MsgID: "msg-dryrun-crash", Now: zeroTime(),
+		Approve: true, Reviewer: "synthetic-reviewer",
+		Hook: func(step string) error {
+			if step == review.StepPublishCitations {
+				return review.ErrAbandonPublish
+			}
+			return nil
+		},
+	})
+	if !errors.Is(err, review.ErrAbandonPublish) {
+		t.Fatalf("abandoned publish = %v, want ErrAbandonPublish", err)
+	}
+	before := snapshotTree(t, fixture.Dir)
+	_, err = review.Revise(fixture.DocPath, review.ReviseOptions{
+		Patch: mustParseRevisionPatch(t), MsgID: "msg-dryrun-crash", DryRun: true, Now: zeroTime(),
+	})
+	if err == nil || !hasReviewCode(err, "PUBLISH_RECOVERY_PENDING") {
+		t.Fatalf("dry-run on crashed bundle = %v, want PUBLISH_RECOVERY_PENDING", err)
+	}
+	assertTreesEqual(t, before, snapshotTree(t, fixture.Dir))
+}
+
+// TestReviseWithoutApproveDoesNotRecordReviewer proves passing Reviewer without
+// Approve leaves generation.reviewer empty on an unsigned revision.
+func TestReviseWithoutApproveDoesNotRecordReviewer(t *testing.T) {
+	context := buildRevisionFixture(t)
+	fixture := context.fixture
+	if _, err := fixture.CompileReviewed("zh-CN"); err != nil {
+		t.Fatalf("baseline compile: %v", err)
+	}
+	_, err := review.Revise(fixture.DocPath, review.ReviseOptions{
+		Patch: mustParseRevisionPatch(t), MsgID: "msg-unsigned-rev", Now: zeroTime(),
+		Approve: false, Reviewer: "unapproved-editor",
+	})
+	if err != nil {
+		t.Fatalf("unsigned revise = %v", err)
+	}
+	record, _, err := review.Load(fixture.DocPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if record.Generation == nil {
+		t.Fatalf("missing generation metadata")
+	}
+	if record.Generation.Reviewer != "" {
+		t.Fatalf("unsigned generation recorded reviewer %q, want empty", record.Generation.Reviewer)
+	}
+}
+
+// TestSweepingLeftoverSnapshotsAfterJournalCommitKeepsHistory proves that if a
+// crash occurs after the journal is deleted (commit point) but before the
+// pending snapshot directory is removed, the next recovery sweeps the leftover
+// snapshot dir without deleting the committed history/r2 files.
+func TestSweepingLeftoverSnapshotsAfterJournalCommitKeepsHistory(t *testing.T) {
+	context := buildRevisionFixture(t)
+	fixture := context.fixture
+	if _, err := fixture.CompileReviewed("zh-CN"); err != nil {
+		t.Fatalf("baseline compile: %v", err)
+	}
+	if _, err := review.Revise(fixture.DocPath, review.ReviseOptions{
+		Patch: mustParseRevisionPatch(t), MsgID: "msg-sweep-1", Now: zeroTime(),
+		Approve: true, Reviewer: "synthetic-reviewer",
+	}); err != nil {
+		t.Fatalf("commit r2: %v", err)
+	}
+	meta := bundle.MetaDir(fixture.DocPath)
+	leftover := filepath.Join(meta, "snapshots", ".pending-r2")
+	if err := os.MkdirAll(leftover, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(leftover, "000.snapshot"), []byte("stale"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := review.RecoverPublishIntents(fixture.DocPath); err != nil {
+		t.Fatalf("sweep leftover snapshots: %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(meta, "snapshots")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("leftover snapshots dir was not swept: %v", statErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(meta, "history", "r2", "generation.json")); statErr != nil {
+		t.Fatalf("committed history/r2 was damaged during snapshot sweep: %v", statErr)
+	}
+}
+
+func hasReviewCode(err error, code string) bool {
+	var single *review.Error
+	if errors.As(err, &single) && single.Code == code {
+		return true
+	}
+	var list *review.Errors
+	if errors.As(err, &list) {
+		for _, item := range list.Errors {
+			if item.Code == code {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func copyDirTree(t *testing.T, src, dst string) {
+	t.Helper()
+	err := filepath.WalkDir(src, func(path string, entry os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(src, path)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dst, rel)
+		if entry.IsDir() {
+			return os.MkdirAll(target, 0o755)
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(target, data, info.Mode().Perm())
+	})
+	if err != nil {
+		t.Fatalf("copy dir tree %s -> %s: %v", src, dst, err)
+	}
+}

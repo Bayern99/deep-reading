@@ -301,10 +301,10 @@ record, sidecar, citations, and preserved unaffected fingerprints but leaves the
 `stale_semantic` (or `stale_presentation`) — `review validate --require-approved` keeps exiting `3`
 until a named reviewer signs it.
 
-`--msg-id <id>` makes an exact repeat an idempotent no-op (`"idempotentReplay": true`, no new history
-revision, no double note resolution). The canonical payload includes the patch, the language, the
-sorted `--note` ids, and whether approval was requested, so reusing the same id with a different
-payload exits `5` with `MSG_ID_CONFLICT`. The revision refuses to overwrite a sidecar that no longer
+`--msg-id <id>` makes an exact repeat within the rolling 64-message idempotency window an idempotent
+no-op (`"idempotentReplay": true`, no new history revision, no double note resolution). The canonical
+payload includes the patch, the language, the sorted `--note` ids, and whether approval was requested,
+so reusing the same id with a different payload exits `5` with `MSG_ID_CONFLICT`. The revision refuses to overwrite a sidecar that no longer
 matches the generation recorded in the record: the recorded SHA-256 mirror hash (plus
 `--expected-sha256`) is a CAS gate, the command exits `5` with `UPSTREAM_SIDECAR_CONFLICT` and a
 statement-level diff centred on the first divergence, and `--force` is the explicit reconcile opt-out.

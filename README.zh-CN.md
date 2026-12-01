@@ -248,7 +248,7 @@ JSON
 
 修订**从不自动批准**。未显式提供 `--approve --reviewer <名称>` 时，它仍会提交记录、侧车、引用图与保留的未受影响指纹，但被改动的会停留在 `stale_semantic`（或 `stale_presentation`），`review validate --require-approved` 继续以 `3` 退出，直到具名审读人签署。
 
-`--msg-id <id>` 让完全相同的重放成为幂等空操作（`"idempotentReplay": true`，不新增历史版本、不重复解决批注）。规范载荷包含补丁、语言、排序去重后的 `--note` id 以及是否请求批准，因此同一 id 搭配不同载荷会以 `5` 退出并报 `MSG_ID_CONFLICT`。修订不会覆盖与记录中代次不再匹配的侧车：记录中的 SHA-256 镜像哈希（以及 `--expected-sha256`）是 CAS 门禁，命令以 `5` 退出并给出 `UPSTREAM_SIDECAR_CONFLICT` 与以首个差异点为中心的语句级差异；需要显式 `--force` 才能覆盖。
+`--msg-id <id>` 让最近 64 条消息滚动幂等窗口内完全相同的重放成为幂等空操作（`"idempotentReplay": true`，不新增历史版本、不重复解决批注）。规范载荷包含补丁、语言、排序去重后的 `--note` id 以及是否请求批准，因此同一 id 搭配不同载荷会以 `5` 退出并报 `MSG_ID_CONFLICT`。修订不会覆盖与记录中代次不再匹配的侧车：记录中的 SHA-256 镜像哈希（以及 `--expected-sha256`）是 CAS 门禁，命令以 `5` 退出并给出 `UPSTREAM_SIDECAR_CONFLICT` 与以首个差异点为中心的语句级差异；需要显式 `--force` 才能覆盖。
 
 编译或修订记录时会保留本二进制未建模的扩展键——`review-record.json` 顶层与每个条目对象内部——宿主 Agent 自己的元数据不会被悄悄丢弃。
 

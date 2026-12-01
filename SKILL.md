@@ -549,10 +549,10 @@ record, and the compiler re-renders every affected face from it.
   and commits instead of reporting a false `UPSTREAM_SIDECAR_CONFLICT`.
 - Compiling or revising keeps extension keys this binary does not model, at the top level of
   `review-record.json` and inside each entry object.
-- `--msg-id` makes an exact repeat an idempotent no-op (`"idempotentReplay": true`, no extra history
-  revision, no double note resolution). The canonical payload covers the patch, the language, the
-  sorted deduplicated `--note` ids, and the approval request, so the same id with a different patch,
-  note list, or approval flag exits `5` with `MSG_ID_CONFLICT`.
+- `--msg-id` makes an exact repeat within the rolling 64-message idempotency window an idempotent no-op
+  (`"idempotentReplay": true`, no extra history revision, no double note resolution). The canonical
+  payload covers the patch, the language, the sorted deduplicated `--note` ids, and the approval request,
+  so the same id with a different patch, note list, or approval flag exits `5` with `MSG_ID_CONFLICT`.
 - The recorded sidecar mirror SHA-256 (and `--expected-sha256`) is a compare-and-swap gate: when
   `<doc>.genui.json` no longer matches the generation recorded in the record — whether `Mark Go Go`,
   `deepread patch`, `deepread write`, or another tool wrote it — `review revise` and `review compile`

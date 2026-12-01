@@ -151,6 +151,10 @@ func Revise(docPath string, opts ReviseOptions) (ReviseResult, error) {
 			PayloadSHA256: payloadDigest,
 			ResolvedNotes: append([]string(nil), opts.NoteIDs...),
 		}
+		publishReviewer := ""
+		if opts.Approve {
+			publishReviewer = reviewer
+		}
 		published, err := Publish(docPath, committed, PublishOptions{
 			Compile:          CompileOptions{Lang: opts.Lang, RequireApproved: opts.Approve},
 			Model:            opts.Model,
@@ -159,7 +163,7 @@ func Revise(docPath string, opts ReviseOptions) (ReviseResult, error) {
 			WriteCitations:   true,
 			Force:            true, // the mirror CAS was checked above
 			ResolveNotes:     opts.NoteIDs,
-			Reviewer:         reviewer,
+			Reviewer:         publishReviewer,
 			Message:          note,
 			PreservedReviews: impact.PreservedReviews,
 			ReReviewedClaims: impact.ReReviewedClaims,
@@ -177,6 +181,12 @@ func Revise(docPath string, opts ReviseOptions) (ReviseResult, error) {
 }
 
 func reviseDryRun(docPath string, opts ReviseOptions, payloadDigest string) (ReviseResult, error) {
+	journalPath := filepath.Join(bundle.MetaDir(docPath), publishIntentFileName)
+	if _, statErr := os.Stat(journalPath); statErr == nil {
+		return ReviseResult{}, newError("PUBLISH_RECOVERY_PENDING", journalPath,
+			"an interrupted publish left a crash-recovery journal (.deepread/publish-intent.json); --dry-run will not modify disk to recover it",
+			"Run deepread review revise (without --dry-run) or deepread review compile to recover the interrupted generation first.")
+	}
 	record, found, err := Load(docPath)
 	if err != nil {
 		return ReviseResult{}, err
