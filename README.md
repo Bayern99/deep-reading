@@ -1,6 +1,6 @@
 # DeepRead (`deepread`)
 
-[中文说明](README.zh-CN.md) · [Host Agent Manual (`SKILL.md`)](SKILL.md) · [ADR 0006](docs/adr/0006-headless-go-deepread-engine.md) · [ADR 0007](docs/adr/0007-dual-face-genui-and-translation-layer.md)
+[中文说明](README.zh-CN.md) · [Host Agent Manual (`SKILL.md`)](SKILL.md) · [ADR 0006](docs/adr/0006-headless-go-deepread-engine.md) · [ADR 0007](docs/adr/0007-dual-face-genui-and-translation-layer.md) · [ADR 0008](docs/adr/0008-reviewed-reading-and-editorial-studio.md)
 
 A headless, single-binary Go deep-reading engine and agent skill for Markdown and EPUB long-form texts. Designed to be installed and operated directly by AI agents (cloud computers, Muse, group bots, Claude Code, Codex, Pi, Antigravity) to deliver **one** offline HTML reader: a **full-information structured reading canvas** (`dual` default — zero dense walls of prose while preserving ~95%+ of facts, actors, quotes, original charts, causal SVGs, interactive sliders/toggles, tables, and timelines) paired with the immutable verbatim prose + parallel translation layer (`中文 / EN / 双语`), plus optional `--face inline` (paragraph-interleaved prose) and `--face hybrid` (masthead hero + paragraph-interleaved prose), with one-way `Mark Go Go` v3 compatibility.
 
@@ -178,4 +178,17 @@ make check        # CGO_ENABLED=0 vet, test, -race, and staged distribution chec
 make cross-build  # Static binaries for darwin/arm64, linux/amd64, linux/arm64, windows/amd64
 ```
 
-See [AGENTS.md](AGENTS.md) for contributor invariants, [SKILL.md](SKILL.md) for the complete host-agent manual and exit codes (`0`–`5`), [ADR 0007](docs/adr/0007-dual-face-genui-and-translation-layer.md) for the dual-face/translation decisions, and [UPSTREAM.md](UPSTREAM.md) for `Mark Go Go` (`f203c83`) attribution.
+The #21–#27 counterexample registry runs inside `go test ./...` and prints a `confirmed / reproduced / passing` report against original synthetic fixtures (`internal/testkit/`, `internal/export/counterexamples_test.go`). Real browsers are an optional developer/CI tool, never a runtime dependency:
+
+```bash
+go test -run TestCounterexampleRegistry -v ./internal/export/       # confirmed / reproduced / passing
+go run ./internal/testkit/synthbook -o /tmp/deepread-synth           # offline synthetic exports
+python3 scripts/verify_browser.py --html /tmp/deepread-synth/export/translated.html
+python3 scripts/verify_browser.py --self-check                      # no browser required
+```
+
+`make browser` runs the whole width × language × scripting matrix against the synthetic book; it is optional and never part of `make check`.
+
+The harness drives an installed Headless Chrome over the Chrome DevTools Protocol (Python standard library only) at 360/390/768/1440px × translated/original/bilingual × `--no-js`, checking overflow, clipping/overlap, font size, contrast, touch targets, duplicate DOM ids, chapter navigation, and focus visibility. Without Chrome it prints an explicit skip and exits `0`.
+
+See [AGENTS.md](AGENTS.md) for contributor invariants, [SKILL.md](SKILL.md) for the complete host-agent manual and exit codes (`0`–`5`), [ADR 0007](docs/adr/0007-dual-face-genui-and-translation-layer.md) for the dual-face/translation decisions, [ADR 0008](docs/adr/0008-reviewed-reading-and-editorial-studio.md) for the reviewed-reading, editorial-design, and deterministic-compiler architecture, and [UPSTREAM.md](UPSTREAM.md) for `Mark Go Go` (`f203c83`) attribution.

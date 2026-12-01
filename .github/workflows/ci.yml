@@ -36,5 +36,19 @@ jobs:
       - name: Distribution check
         run: python3 scripts/check_distribution.py
 
+      - name: Browser harness self-check (no browser required)
+        run: python3 scripts/verify_browser.py --self-check
+
+      - name: Browser acceptance report (non-blocking until #30-#34 land)
+        continue-on-error: true
+        run: |
+          go run ./internal/testkit/synthbook -o "$RUNNER_TEMP/deepread-synth"
+          python3 scripts/verify_browser.py \
+            --html "$RUNNER_TEMP/deepread-synth/export/translated.html" \
+            --html "$RUNNER_TEMP/deepread-synth/export/original.html" \
+            --html "$RUNNER_TEMP/deepread-synth/export/bilingual.html" \
+            --html "$RUNNER_TEMP/deepread-synth/export/nojs.html" \
+            --no-js --json "$RUNNER_TEMP/browser-report.json"
+
       - name: Cross-build static binaries
         run: make cross-build

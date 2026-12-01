@@ -1,6 +1,6 @@
 # DeepRead（`deepread`）
 
-[English README](README.md) · [宿主 Agent 手册（`SKILL.md`）](SKILL.md) · [ADR 0006](docs/adr/0006-headless-go-deepread-engine.zh-CN.md) · [ADR 0007](docs/adr/0007-dual-face-genui-and-translation-layer.zh-CN.md)
+[English README](README.md) · [宿主 Agent 手册（`SKILL.md`）](SKILL.md) · [ADR 0006](docs/adr/0006-headless-go-deepread-engine.zh-CN.md) · [ADR 0007](docs/adr/0007-dual-face-genui-and-translation-layer.zh-CN.md) · [ADR 0008](docs/adr/0008-reviewed-reading-and-editorial-studio.zh-CN.md)
 
 一套无头、纯 Go 单二进制的长文深读能力层与 Agent 技能，面向 Markdown 与 EPUB 长文。专为由 AI Agent（云电脑、Muse、群机器人、Claude Code、Codex、Pi、Antigravity 等）自主安装与调用而设计：交付**一份**离线 HTML 阅读器——正面默认是**去文字墙、全信息量结构化精读画布**（`dual` 默认，保留约 95%+ 原文事实、人物案例、原声金句与原刊图表，结合胶囊标签要点、因果 SVG、可交互滑块/切换、对比表与时间线），背面是逐字节不可变的完整原文与并行翻译层（`中文 / EN / 双语` 一键切换，每幕支持 `查看原文 ↗` / `预览`）；同时提供 `--face inline`（段落级交错互动长文）与 `--face hybrid`（篇首导览画布 + 段落级伴读），保持与 `Mark Go Go` v3 磁盘格式的单向兼容。
 
@@ -176,4 +176,17 @@ make check        # CGO_ENABLED=0 vet、单元测试、竞态检测与暂存分�
 make cross-build  # 构建 darwin/arm64、linux/amd64、linux/arm64、windows/amd64 静态二进制
 ```
 
-维护者工程红线见 [AGENTS.md](AGENTS.md)，完整宿主 Agent 协议与退出码（`0`–`5`）见 [SKILL.md](SKILL.md)，双面 GenUI 与翻译层决策见 [ADR 0007](docs/adr/0007-dual-face-genui-and-translation-layer.zh-CN.md)，上游 `Mark Go Go`（`f203c83`）归属说明见 [UPSTREAM.md](UPSTREAM.md)。
+反例登记册（#21–#27）随 `go test ./...` 执行，基于纯原创合成夹具（`internal/testkit/`、`internal/export/counterexamples_test.go`）输出 `已确认 / 已复现 / 已通过` 报告。真实浏览器只是可选的开发/CI 工具，永不成为运行时依赖：
+
+```bash
+go test -run TestCounterexampleRegistry -v ./internal/export/       # 已确认 / 已复现 / 已通过
+go run ./internal/testkit/synthbook -o /tmp/deepread-synth           # 生成离线合成导出
+python3 scripts/verify_browser.py --html /tmp/deepread-synth/export/translated.html
+python3 scripts/verify_browser.py --self-check                      # 无需浏览器
+```
+
+`make browser` 会对合成书跑完整的宽度 × 语言 × 脚本矩阵；它是可选任务，从不属于 `make check`。
+
+该脚本仅用 Python 标准库，通过 Chrome DevTools Protocol 驱动本机 Headless Chrome，在 360/390/768/1440px × 中文/EN/双语 × `--no-js` 下检查：溢出、裁切/重叠、字号、对比度、触控目标、重复 DOM ID、章节导航与焦点可见性。未安装 Chrome 时明确提示跳过并以 `0` 退出。
+
+维护者工程红线见 [AGENTS.md](AGENTS.md)，完整宿主 Agent 协议与退出码（`0`–`5`）见 [SKILL.md](SKILL.md)，双面 GenUI 与翻译层决策见 [ADR 0007](docs/adr/0007-dual-face-genui-and-translation-layer.zh-CN.md)，审读记录、编辑设计层与确定性编译器架构见 [ADR 0008](docs/adr/0008-reviewed-reading-and-editorial-studio.zh-CN.md)，上游 `Mark Go Go`（`f203c83`）归属说明见 [UPSTREAM.md](UPSTREAM.md)。
