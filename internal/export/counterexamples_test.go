@@ -1785,6 +1785,9 @@ var expectedPassingIDs = []string{
 	"CX-22-02",
 	"CX-22-03",
 	"CX-22-04",
+	// The Go-measured Svg label wrap fixed the overflowing-label class: the
+	// fixture's authored 63-character label now wraps inside its 220×80 viewBox.
+	"CX-23-05",
 	"CX-24-01",
 	"CX-25-01",
 	"CX-25-02",

@@ -234,6 +234,7 @@ rich reader, so a corrected figure or a reworded caveat updates every face from 
 | `calculations[]` | whitelisted exact `math/big.Rat` operators (`add` · `sub` · `mul` · `div` · `pct_point_add` · `pct_point_sub` · `relative_remaining_reduction` · `ratio` · `pct_change`) with inputs, unit, assumption, precision, and rounding |
 | `media[]` | every original chapter image: role, disposition, target, reason |
 | `expressions[]` | per-id multilingual wording with `{{claim:id}}`, `{{calc:id}}`, and `{{value:claim-id}}` slots resolved from Go-computed values; a declared target language must exist on every expression, and `meaning.value.unitLabels` localizes the unit per language |
+| `graphics[]` | the editorial figures of the chapter: `plot` (declarative marks, scales, facets/small multiples, reference rules, callouts, and explicit `unreported` dashed regions), `diagram` (nodes, edges, and groups only — zero host coordinates), `annotated_image` (numbered claim-bound hotspots on the original raster figure), and `metric_tables` (faithful multi-column tables with a localized comparison layer) |
 | `reviews[]` | reviewer, verdict, and the semantic / presentation digests the verdict depends on |
 
 ```bash
@@ -252,6 +253,39 @@ from that single record. Rejections keep stable codes and exit `3`: `EVIDENCE_SO
 `STALE_PRESENTATION_REVIEW`. Wording-only drift stays a distinct `stale_presentation` status in
 `review status`, but it blocks a formal delivery exactly like `stale_semantic` until the record is
 re-approved: a hand-edited figure must never ship as if the reviewer had seen it.
+
+### Declarative graphics: Plot, Diagram, AnnotatedImage, metric tables
+
+`graphics[]` is the editorial design layer. The host declares data and composition; Go decides every
+coordinate, label position, and type size with a conservative full-width CJK plus proportional Latin
+glyph table, so nothing is measured in a browser at delivery time and no coordinate is ever
+hand-typed for a routine diagram.
+
+- **Meaning first.** Units, periods, geographies, definitions, denominators, and baselines come from
+  the bound claim's `meaning`. Series with different meanings never share an axis
+  (`INCOMPARABLE_AXIS`, the `c13`/`c80` rule): use faceted small multiples, which must each state
+  their own geography/period/definition header (`FACET_HEADER_INCOMPLETE`), separated figures, or a
+  table. Money natures (pledge, valuation, five-year spend) are typed as well.
+- **No invented facts.** A series, rule, annotation, or hotspot with no `claimId` is rejected
+  (`UNBOUND_PLOT_FACT`). Uniform-value bars and two-bar filler charts are rejected
+  (`MEANINGLESS_PLOT`), and a source gap stays a gap: an `unreported` region renders as a dashed
+  `原文未报告` / `Unreported in source` band and a line series is never interpolated across it
+  (`PLOT_UNREPORTED_INTERPOLATED`).
+- **Measured geometry.** Every compiled figure is re-checked at 360px and 390px before export:
+  `SVG_TEXT_OVERFLOW`, `SVG_TEXT_OVERLAP`, `SVG_FONT_TOO_SMALL` (below 12px effective type),
+  `SVG_LOW_CONTRAST` (WCAG AA), and `SVG_TOUCH_TARGET_TOO_SMALL` (below 44px). A figure declares its
+  narrow-screen strategy (`reflow`, `vertical`, `scroll_with_overview`, `summary_expand`), so a
+  600px-wide responsive figure cannot ship 7px type.
+- **Diagrams are laid out here.** Deterministic layered layout (cycle detection, topological layers,
+  barycenter crossing reduction, measured node and edge labels, a dedicated feedback lane that keeps
+  every cycle edge) — the EPL-2.0 `elk-go` port is deliberately not vendored. A `flow` graph with
+  declared quantities must conserve them (`FLOW_NOT_CONSERVED`).
+- **Two outputs, one record.** The rich HTML renders the measured figure plus its faithful metric
+  table, the localized callout legend, and the mandatory qualifications beside it; the v3 sidecar
+  compiles to a 100% catalog-compatible fallback (a multi-column table or the original image), so
+  `Mark Go Go` compatibility is unchanged and a `--compat-upstream` export keeps the pure v3 face.
+- **`deepread verify` re-measures every delivered `<svg>` figure** from the HTML itself
+  (`figure-geometry`), so a tampered or hand-edited page fails publication with the same codes.
 
 `EXPRESSION_LANG_MISSING` is what stops a silent language fallback: when `zh-CN` is declared (or is
 the requested formal target), every expression — claim, caveat, calculation, assumption, relation,

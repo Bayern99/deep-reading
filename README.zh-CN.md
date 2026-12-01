@@ -214,6 +214,7 @@ deepread verify out.html --json                # 机器可读报告
 | `calculations[]` | 白名单精确 `math/big.Rat` 算子（`add` · `sub` · `mul` · `div` · `pct_point_add` · `pct_point_sub` · `relative_remaining_reduction` · `ratio` · `pct_change`），含输入、单位、假设、精度与取整 |
 | `media[]` | 章内每张原图：角色、处置、目标、理由 |
 | `expressions[]` | 按 id 的多语言表述，支持 `{{claim:id}}`、`{{calc:id}}`、`{{value:claim-id}}` 槽位，由 Go 计算值填充；记录声明的目标语言必须在每条表述里存在，`meaning.value.unitLabels` 按语言本地化单位 |
+| `graphics[]` | 本章的编辑图形：`plot`（声明式 mark、刻度、分面小多图、参考线、标注，以及显式的 `unreported` 虚线区间）、`diagram`（只声明节点、关系与分组——宿主零坐标）、`annotated_image`（在原图上叠加编号且绑定主张的热点）、`metric_tables`（保留单位与对照层的多列指标表） |
 | `reviews[]` | 审阅人、结论，以及结论所依赖的语义摘要与呈现摘要 |
 
 ```bash
@@ -223,6 +224,17 @@ deepread review compile  <doc.md> --lang <bcp47> [--no-citations] [--require-app
 ```
 
 `review compile` 会先按当前章节校验记录、用精确有理数重算每个派生值，再从这份唯一记录写出 v3 侧车（保留 `.genui.prev.json` 与 `.deepread/history/`）和 `.deepread/citations.json`。拒绝项带稳定代码并以 `3` 退出：`EVIDENCE_SOURCE_MISMATCH`、`TEMPORAL_EVIDENCE_CONFLICT`、`COMPUTED_MARKED_REPORTED`、`CALC_MISSING_BASELINE`、`CALC_ASSUMPTION_UNIT_CONFLICT`、`CALC_CYCLE`、`CALC_DIVIDE_BY_ZERO`、`CALC_OUTPUT_MISMATCH`、`INCOMPARABLE_AXIS`、`UNACCOUNTED_MEDIA`、`MEDIA_PRIMARY_NOT_ON_PATH`、`REQUIRES_NOT_ON_PATH`、`EXPRESSION_MISSING`、`EXPRESSION_LANG_MISSING`、`EXPRESSION_VALUE_MISMATCH`、`STALE_REVIEW_RECORD`、`STALE_PRESENTATION_REVIEW`。仅措辞变化在 `review status` 里保持独立状态 `stale_presentation`，但它与 `stale_semantic` 一样阻断正式交付，直到记录被重新批准——手工改过的数字绝不能在“审阅者看过”的名义下发布。
+
+### 声明式图形：Plot、Diagram、AnnotatedImage 与指标表
+
+`graphics[]` 是编辑设计层。宿主只声明数据与构图，坐标、标签位置与字号全部由 Go 用保守的全宽 CJK 加比例拉丁字形表决定：交付时不在浏览器里测量，常规图形也不再手写坐标。
+
+- **意义优先。** 单位、观测期、地理范围、定义、分母与基准都来自所绑定主张的 `meaning`；含义不同的序列绝不共用一条轴（`INCOMPARABLE_AXIS`，即 `c13`/`c80` 规则），应改用分面小多图（每个分面必须写明自己的地理/观测期/定义表头，`FACET_HEADER_INCOMPLETE`）、各自成图或表格。金额性质（认捐、估值、五年支出）同样带类型。
+- **不发明事实。** 序列、参考线、标注或热点没有 `claimId` 会被拒绝（`UNBOUND_PLOT_FACT`）；全部同值的柱状图与两根柱子的凑数图会被拒绝（`MEANINGLESS_PLOT`）；原文缺口保持缺口：`unreported` 区间渲染为虚线「原文未报告」带，折线绝不跨缺口插值（`PLOT_UNREPORTED_INTERPOLATED`）。
+- **几何被测量。** 每张编译后的图形在导出前按 360px 与 390px 复检：`SVG_TEXT_OVERFLOW`、`SVG_TEXT_OVERLAP`、`SVG_FONT_TOO_SMALL`（等效字号低于 12px）、`SVG_LOW_CONTRAST`（WCAG AA）、`SVG_TOUCH_TARGET_TOO_SMALL`（低于 44px）。图形必须声明窄屏策略（`reflow`、`vertical`、`scroll_with_overview`、`summary_expand`），600px 宽的响应式图形无法把 7px 字号塞进交付。
+- **图由本仓库布局。** 确定性分层布局（环检测、拓扑分层、重心法减少交叉、按测量放置节点与关系标签、独立反馈车道保留每条环边）——EPL-2.0 的 `elk-go` 移植被明确拒绝。声明了流量的 `flow` 图必须守恒（`FLOW_NOT_CONSERVED`）。
+- **一份记录，两种输出。** 富 HTML 渲染测量后的图形、忠实指标表、本地化标注图例与其旁的强制限定；v3 侧车编译成 100% 目录兼容的回退（多列表格或原图），`Mark Go Go` 兼容性不变，`--compat-upstream` 导出仍保持纯 v3 面。
+- **`deepread verify` 会从 HTML 本身重新测量每张 `<svg>` 图形**（`figure-geometry`），被篡改或手改过的页面会以同样的代码被拒绝发布。
 
 `EXPRESSION_LANG_MISSING` 拦住静默语言回退：当 `zh-CN` 已被声明（或就是请求的正式目标语言）时，每条表述——主张、限定、计算、假设、关系、标题与图注——都必须带该语言。`EXPRESSION_VALUE_MISMATCH` 拦住数字漂移：量化主张的表述若手写数字（没有 `{{value:}}`/`{{calc:}}` 槽位），必须与审阅值一致。
 

@@ -83,6 +83,10 @@ func ComputeDigestsWithSurface(record Record, surface string) Digests {
 			calculation.Rounding, calculation.Assumption.Unit)
 	}
 
+	for _, graphic := range graphicsDigestKey(record.Graphics) {
+		fmt.Fprintf(h, "graphic=%s\n", graphic)
+	}
+
 	media := append([]Media(nil), record.Media...)
 	sort.Slice(media, func(i, j int) bool { return media[i].ID < media[j].ID })
 	for _, item := range media {

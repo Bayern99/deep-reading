@@ -9,6 +9,7 @@ import (
 	"unicode"
 
 	"deepread/internal/openuilang"
+	"deepread/internal/viz"
 )
 
 var (
@@ -140,6 +141,11 @@ func (r *genuiRenderer) renderSVG(el *openuilang.Element) (string, error) {
 	if !validExportViewBox(viewBox) {
 		return `<span class="dr-svg-invalid" role="img" aria-label="Invalid diagram"></span>`, nil
 	}
+	// Every child label is measured against this viewBox, so an authored Svg can
+	// never ship a label wider than its own frame (ADR 0008 §5).
+	previous := r.svgBox
+	r.svgBox = exportSVGBox(viewBox)
+	defer func() { r.svgBox = previous }()
 	var out strings.Builder
 	out.WriteString(`<div class="dr-svg-frame"><svg class="dr-svg" xmlns="http://www.w3.org/2000/svg" viewBox="` + html.EscapeString(viewBox) + `" role="img" aria-label="` + html.EscapeString(stringProperty(el.Props, "label", "Diagram")) + `"`)
 	style := "--dr-svg-min-width:" + formatFloat(exportSVGViewBoxWidth(viewBox)) + "px" + safeCSSLength("width", property(el.Props, "width")) + safeCSSLength("height", property(el.Props, "height"))
@@ -171,16 +177,32 @@ func (r *genuiRenderer) renderSVGShape(el *openuilang.Element) (string, error) {
 		return out.String(), nil
 	}
 	if kind == "SvgText" {
+		x := exportSVGNumberValue(p, "x", 0)
+		y := exportSVGNumberValue(p, "y", 0)
+		size := exportSVGNumberValue(p, "size", 14)
+		anchor := stringProperty(p, "anchor", "")
+		text := stringProperty(p, "text", "")
+		lines := r.fitSVGText(text, x, y, size, anchor)
+		if len(lines) == 0 {
+			return "", nil
+		}
+		startY := y
+		if r.svgBox != nil && len(lines) > 1 {
+			startY = svgTextStartY(y, size, len(lines), r.svgBox[3])
+		}
 		var out strings.Builder
-		out.WriteString(`<text x="` + exportSVGNumber(p, "x", 0) + `" y="` + exportSVGNumber(p, "y", 0) + `" font-size="` + exportSVGNumber(p, "size", 14) + `"`)
-		if anchor := stringProperty(p, "anchor", ""); anchor == "start" || anchor == "middle" || anchor == "end" {
-			out.WriteString(` text-anchor="` + anchor + `"`)
+		lineHeight := size * 1.35
+		for index, line := range lines {
+			out.WriteString(`<text x="` + formatFloat(x) + `" y="` + formatFloat(startY+float64(index)*lineHeight) + `" font-size="` + formatFloat(size) + `" data-mark="svg-label"`)
+			if anchor == "start" || anchor == "middle" || anchor == "end" {
+				out.WriteString(` text-anchor="` + anchor + `"`)
+			}
+			if weight := map[string]int{"normal": 400, "medium": 500, "semibold": 600}[stringProperty(p, "weight", "")]; weight != 0 {
+				out.WriteString(` font-weight="` + strconv.Itoa(weight) + `"`)
+			}
+			writeExportSVGPaint(&out, p, false, false, true)
+			out.WriteString(`>` + html.EscapeString(line) + `</text>`)
 		}
-		if weight := map[string]int{"normal": 400, "medium": 500, "semibold": 600}[stringProperty(p, "weight", "")]; weight != 0 {
-			out.WriteString(` font-weight="` + strconv.Itoa(weight) + `"`)
-		}
-		writeExportSVGPaint(&out, p, false, false, true)
-		out.WriteString(`>` + html.EscapeString(stringProperty(p, "text", "")) + `</text>`)
 		return out.String(), nil
 	}
 	if kind == "Path" && !safeSVGPathRE.MatchString(stringProperty(p, "d", "")) {
@@ -240,6 +262,82 @@ func writeExportSVGPaint(out *strings.Builder, p *openuilang.Object, defaultFill
 	if opacity, ok := finiteNumber(property(p, "opacity")); ok && opacity >= 0 && opacity <= 1 {
 		out.WriteString(` opacity="` + formatFloat(opacity) + `"`)
 	}
+}
+
+// fitSVGText wraps one authored label so it fits inside the current Svg viewBox.
+// When no viewBox is active the label is emitted exactly as authored.
+func (r *genuiRenderer) fitSVGText(text string, x, y, size float64, anchor string) []string {
+	if strings.TrimSpace(text) == "" {
+		return nil
+	}
+	if r.svgBox == nil || size <= 0 {
+		return []string{text}
+	}
+	width := r.svgBox[2]
+	var available float64
+	switch anchor {
+	case "middle":
+		available = 2*math.Min(x, width-x) - 2
+	case "end":
+		available = x - 2
+	default:
+		available = width - math.Max(x, 0) - 2
+	}
+	if available <= 12 || viz.WidthPX(text, size) <= available {
+		if available <= 12 {
+			return []string{viz.Ellipsize(text, math.Max(12, width-4), size)}
+		}
+		return []string{text}
+	}
+	lines := viz.WrapBlocks(text, available, size, 8)
+	if len(lines) == 0 {
+		return []string{text}
+	}
+	return lines
+}
+
+// svgTextStartY keeps a wrapped label block inside the viewBox height: the block
+// grows upward when the authored baseline would push it past the bottom edge.
+func svgTextStartY(y, size float64, lines int, viewBoxHeight float64) float64 {
+	lineHeight := size * 1.35
+	bottom := viewBoxHeight - size*0.22 - float64(lines-1)*lineHeight
+	top := size * 0.78
+	start := y
+	if start > bottom {
+		start = bottom
+	}
+	if start < top {
+		start = top
+	}
+	return start
+}
+
+func exportSVGNumberValue(p *openuilang.Object, name string, fallback float64) float64 {
+	n, ok := finiteNumber(property(p, name))
+	if !ok || n < -1_000_000 || n > 1_000_000 {
+		return fallback
+	}
+	return n
+}
+
+// exportSVGBox parses a viewBox into x, y, width, height.
+func exportSVGBox(raw string) *[4]float64 {
+	parts := strings.FieldsFunc(raw, func(r rune) bool { return unicode.IsSpace(r) || r == ',' })
+	if len(parts) != 4 {
+		return nil
+	}
+	var box [4]float64
+	for index, part := range parts {
+		value, err := strconv.ParseFloat(part, 64)
+		if err != nil || math.IsNaN(value) || math.IsInf(value, 0) {
+			return nil
+		}
+		box[index] = value
+	}
+	if box[2] <= 0 || box[3] <= 0 {
+		return nil
+	}
+	return &box
 }
 
 func exportSVGNumber(p *openuilang.Object, name string, fallback float64) string {

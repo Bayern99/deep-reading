@@ -36,6 +36,9 @@ type genuiRenderer struct {
 	popoverPrefix   string
 	sourceHandler   func(*openuilang.Element) (string, error)
 	seen            map[*openuilang.Element]bool
+	// svgBox is the viewBox of the Svg figure currently being rendered, so every
+	// authored label is measured against its own frame.
+	svgBox *[4]float64
 }
 
 func property(props *openuilang.Object, name string) any {

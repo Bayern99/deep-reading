@@ -58,6 +58,7 @@ type Report struct {
 	Requires     int `json:"requires"`
 	Path         int `json:"path"`
 	Relations    int `json:"relations"`
+	Graphics     int `json:"graphics"`
 	Calculations int `json:"calculations"`
 	Media        int `json:"media"`
 	Expressions  int `json:"expressions"`
@@ -93,6 +94,7 @@ func Validate(record Record, opts ValidateOptions) (*Report, error) {
 		Relations:     len(record.Relations),
 		Calculations:  len(record.Calculations),
 		Media:         len(record.Media),
+		Graphics:      len(record.Graphics),
 		Expressions:   len(record.Expressions),
 		VisualReviews: len(record.VisualReviews),
 	}
@@ -139,6 +141,7 @@ func Validate(record Record, opts ValidateOptions) (*Report, error) {
 	}
 	report.Assets = assets
 	checkMedia(record, assets, findings, report)
+	checkGraphics(record, strings.TrimSpace(opts.Lang), findings)
 
 	digests := ComputeDigestsWithSurface(record, opts.PresentationSurface)
 	report.SemanticDigest = digests.Semantic
@@ -309,6 +312,9 @@ func checkUniqueIDs(record Record, findings *collector) {
 	}
 	for _, media := range record.Media {
 		register("media", media.ID)
+	}
+	for _, graphic := range record.Graphics {
+		register("graphics", graphic.ID)
 	}
 }
 

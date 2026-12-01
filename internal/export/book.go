@@ -1441,6 +1441,10 @@ func renderChapterGenUI(chapter *exportChapter, opts ExportOptions) (string, int
 		return rendered, islands, warnings, err
 	}
 	rendered, err := renderer.renderNode(chapter.root, false)
+	if err != nil {
+		return rendered, islands, warnings, err
+	}
+	rendered, err = applyReviewedFigures(chapter, rendered, opts)
 	return rendered, islands, warnings, err
 }
 
@@ -1724,7 +1728,11 @@ func renderChapterInline(chapter *exportChapter, opts ExportOptions, hybrid bool
 		out.WriteString(`<p class="dr-inline-empty">本章正文流畅清晰，未附加图解模块。</p>`)
 	}
 	out.WriteString(`</div>`)
-	return out.String(), islands, warnings, nil
+	rendered, err := applyReviewedFigures(chapter, out.String(), opts)
+	if err != nil {
+		return "", 0, nil, err
+	}
+	return rendered, islands, warnings, nil
 }
 
 func reactiveSource(source *openuilang.Element) bool {

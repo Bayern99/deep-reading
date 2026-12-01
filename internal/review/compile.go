@@ -169,15 +169,28 @@ func Compile(record Record, input Input, opts CompileOptions) (*Compiled, error)
 
 	title := b.context.TextOr("title:chapter", firstNonEmpty(record.ChapterID, "Reviewed reading"))
 	headName := "review_head"
-	rootRefs := make([]string, 0, len(filled)+1)
+	// The declared graphics compile to their own v3 fallback modules after the
+	// layout/claim modules, so the sidecar stays a 100% compatible representation.
+	graphicStatements, err := b.graphicStatements()
+	if err != nil {
+		return nil, err
+	}
+	rootRefs := make([]string, 0, len(filled)+1+len(graphicStatements))
 	rootRefs = append(rootRefs, headName)
-	modules := make([]string, 0, len(filled))
+	modules := make([]string, 0, len(filled)+len(graphicStatements))
 	for _, group := range filled {
 		rootRefs = append(rootRefs, group.name)
 		modules = append(modules, group.name)
 	}
+	for _, graphic := range record.Graphics {
+		name := GraphicModuleName(graphic.ID)
+		if graphicStatementNamed(graphicStatements, name) {
+			rootRefs = append(rootRefs, name)
+			modules = append(modules, name)
+		}
+	}
 
-	statements := make([]string, 0, len(filled)+2)
+	statements := make([]string, 0, len(filled)+2+len(graphicStatements))
 	statements = append(statements, fmt.Sprintf("root = Col([%s])", strings.Join(rootRefs, ", ")))
 	statements = append(statements, fmt.Sprintf("%s = Col([Text(%s, \"lg\")])", headName, jsonString(title)))
 	for _, group := range filled {
@@ -191,6 +204,7 @@ func Compile(record Record, input Input, opts CompileOptions) (*Compiled, error)
 		}
 		statements = append(statements, fmt.Sprintf("%s = Source([%s], [%s])", group.name, strings.Join(ids, ", "), strings.Join(group.children, ", ")))
 	}
+	statements = append(statements, graphicStatements...)
 
 	out := &Compiled{
 		Lang:           lang,

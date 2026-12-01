@@ -1047,8 +1047,20 @@ func validateMonotoneView(sources []sourceModule) error {
 		return nil
 	}
 	counts := map[string]int{}
+	measured := 0
 	for _, source := range sources {
+		// A compiled graphic fallback (ADR 0008 §4) is a faithful table by
+		// contract: the reviewed reader renders the measured Plot, Diagram, or
+		// AnnotatedImage itself, so the fallback must not be counted as editorial
+		// repetition when the richness check reads the v3 sidecar alone.
+		if strings.HasPrefix(source.module.Statement, "graphic_") {
+			continue
+		}
+		measured++
 		counts[sourceCategory(source.element)]++
+	}
+	if measured < 3 {
+		return nil
 	}
 	dominant, maxCount := "", 0
 	for _, category := range []string{"Svg", "Chart", "Table", "Timeline", "Grid/Card", "Interactive", "Quote", "Text"} {
@@ -1056,8 +1068,8 @@ func validateMonotoneView(sources []sourceModule) error {
 			dominant, maxCount = category, counts[category]
 		}
 	}
-	if (dominant == "Table" || dominant == "Text") && maxCount*3 > 2*len(sources) {
-		return &ValidationError{Code: "MONOTONE_VIEW", Statement: "root", Message: fmt.Sprintf("%d of %d Source blocks are dominated by %s", maxCount, len(sources), dominant), Hint: "Diversify with a grounded mechanism, chart, timeline, comparison, or interactive scenario; do not repeat the same figures."}
+	if (dominant == "Table" || dominant == "Text") && maxCount*3 > 2*measured {
+		return &ValidationError{Code: "MONOTONE_VIEW", Statement: "root", Message: fmt.Sprintf("%d of %d Source blocks are dominated by %s", maxCount, measured, dominant), Hint: "Diversify with a grounded mechanism, chart, timeline, comparison, or interactive scenario; do not repeat the same figures."}
 	}
 	// A repeated recipe (for example three identical List+Quote modules) is
 	// monotony even when no single medium dominates the category ranking.

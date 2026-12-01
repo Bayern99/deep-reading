@@ -113,7 +113,11 @@ type Record struct {
 	Calculations  []Calculation `json:"calculations"`
 	Media         []Media       `json:"media"`
 	Expressions   []Expression  `json:"expressions"`
-	Reviews       []Review      `json:"reviews"`
+	// Graphics declares the editorial graphics of the chapter: Plot, Diagram,
+	// AnnotatedImage, and faithful metric tables. They reference claims only; the
+	// compiler decides every coordinate and label position (ADR 0008 §1).
+	Graphics []Graphic `json:"graphics,omitempty"`
+	Reviews  []Review  `json:"reviews"`
 	// VisualReviews records the presentation-only review loop. A visual verdict
 	// approves a chapter look, not a fact: it carries the presentation digest it
 	// observed and never touches the semantic digest.
@@ -520,6 +524,238 @@ func Label(lang, kind string) string {
 			return "図注"
 		}
 		return "Caption"
+	case "unreported":
+		if zh {
+			return "原文未报告"
+		}
+		if ja {
+			return "原文未報告"
+		}
+		return "Unreported in source"
+	case "unit":
+		if zh {
+			return "单位"
+		}
+		if ja {
+			return "単位"
+		}
+		return "Unit"
+	case "period":
+		if zh {
+			return "观测期"
+		}
+		if ja {
+			return "観測期間"
+		}
+		return "Observation period"
+	case "geography":
+		if zh {
+			return "地理范围"
+		}
+		if ja {
+			return "地理範囲"
+		}
+		return "Geography"
+	case "definition":
+		if zh {
+			return "定义"
+		}
+		if ja {
+			return "定義"
+		}
+		return "Definition"
+	case "reported":
+		if zh {
+			return "报告值"
+		}
+		if ja {
+			return "報告値"
+		}
+		return "Reported"
+	case "computed":
+		if zh {
+			return "派生值"
+		}
+		if ja {
+			return "派生値"
+		}
+		return "Computed"
+	case "source":
+		if zh {
+			return "来源"
+		}
+		if ja {
+			return "出典"
+		}
+		return "Source"
+	case "legend":
+		if zh {
+			return "图例"
+		}
+		if ja {
+			return "凡例"
+		}
+		return "Legend"
+	case "table":
+		if zh {
+			return "数据表"
+		}
+		if ja {
+			return "データ表"
+		}
+		return "Data table"
+	case "series":
+		if zh {
+			return "序列"
+		}
+		if ja {
+			return "系列"
+		}
+		return "Series"
+	case "value":
+		if zh {
+			return "数值"
+		}
+		if ja {
+			return "値"
+		}
+		return "Value"
+	case "category":
+		if zh {
+			return "类别"
+		}
+		if ja {
+			return "区分"
+		}
+		return "Category"
+	case "comparison":
+		if zh {
+			return "对照"
+		}
+		if ja {
+			return "対照"
+		}
+		return "Comparison"
+	case "nodes":
+		if zh {
+			return "节点"
+		}
+		if ja {
+			return "ノード"
+		}
+		return "Nodes"
+	case "edges":
+		if zh {
+			return "关系"
+		}
+		if ja {
+			return "関係"
+		}
+		return "Edges"
+	case "from":
+		if zh {
+			return "起点"
+		}
+		if ja {
+			return "起点"
+		}
+		return "From"
+	case "to":
+		if zh {
+			return "终点"
+		}
+		if ja {
+			return "終点"
+		}
+		return "To"
+	case "edge":
+		if zh {
+			return "关系"
+		}
+		if ja {
+			return "関係"
+		}
+		return "Relation"
+	case "node":
+		if zh {
+			return "节点"
+		}
+		if ja {
+			return "ノード"
+		}
+		return "Node"
+	case "feedback":
+		if zh {
+			return "反馈回路"
+		}
+		if ja {
+			return "フィードバック"
+		}
+		return "Feedback"
+	case "hotspot":
+		if zh {
+			return "标注"
+		}
+		if ja {
+			return "注記"
+		}
+		return "Callout"
+	case "evidence":
+		if zh {
+			return "证据"
+		}
+		if ja {
+			return "根拠"
+		}
+		return "Evidence"
+	case "sequence":
+		if zh {
+			return "顺序"
+		}
+		if ja {
+			return "順序"
+		}
+		return "Sequence"
+	case "causal":
+		if zh {
+			return "因果"
+		}
+		if ja {
+			return "因果"
+		}
+		return "Causal"
+	case "composition":
+		if zh {
+			return "构成"
+		}
+		if ja {
+			return "構成"
+		}
+		return "Composition"
+	case "contrast":
+		if zh {
+			return "对照"
+		}
+		if ja {
+			return "対照"
+		}
+		return "Contrast"
+	case "before_after":
+		if zh {
+			return "前后"
+		}
+		if ja {
+			return "前後"
+		}
+		return "Before and after"
+	case "flow":
+		if zh {
+			return "流量"
+		}
+		if ja {
+			return "流量"
+		}
+		return "Flow"
 	default:
 		return kind
 	}
