@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"html"
+	"io"
 	"os"
 	"path"
 	"path/filepath"
@@ -20,6 +21,8 @@ import (
 	"deepread/internal/markdown"
 	"deepread/internal/openuilang"
 	"deepread/internal/view"
+
+	xhtml "golang.org/x/net/html"
 
 	"github.com/yuin/goldmark"
 	"github.com/yuin/goldmark/ast"
@@ -48,13 +51,14 @@ type exportChapter struct {
 }
 
 type bookChapterManifest struct {
-	Index   int    `json:"index"`
-	Slug    string `json:"slug"`
-	Title   string `json:"title"`
-	DocPath string `json:"docPath"`
-	Section string `json:"section,omitempty"`
-	Topic   string `json:"topic,omitempty"`
-	Group   string `json:"group,omitempty"`
+	Index       int    `json:"index"`
+	Slug        string `json:"slug"`
+	Title       string `json:"title"`
+	DocPath     string `json:"docPath"`
+	Section     string `json:"section,omitempty"`
+	SectionPath string `json:"sectionPath,omitempty"`
+	Topic       string `json:"topic,omitempty"`
+	Group       string `json:"group,omitempty"`
 }
 
 type bookManifest struct {
@@ -306,7 +310,7 @@ func exportChapters(input docPathsWithTitle, outPath string, opts ExportOptions,
 		if i < len(input.chapterInfo) {
 			info := input.chapterInfo[i]
 			chapter.tocTitle = strings.TrimSpace(info.Title)
-			chapter.group = firstNonEmptyString(info.Section, info.Topic, info.Group)
+			chapter.group = firstNonEmptyString(info.Section, info.SectionPath, info.Topic, info.Group)
 			chapter.number = info.Index
 		}
 		if chapter.tocTitle == "" {
@@ -337,8 +341,9 @@ func exportChapters(input docPathsWithTitle, outPath string, opts ExportOptions,
 			return ExportResult{}, fmt.Errorf("margin face requires one v0.2 margin bundle")
 		}
 	}
-	store := &sharedImageStore{external: opts.ExternalAssets, assets: map[string]*imageAsset{}}
-	store.preserveExternalNames = !input.aggregate && face == "read" && len(chapters) == 1 && chapters[0].mode == bundle.ReadModeOriginal && chapters[0].parsed == nil
+	plainStaticRead := face == "read" && len(chapters) == 1 && chapters[0].mode == bundle.ReadModeOriginal && chapters[0].parsed == nil
+	store := &sharedImageStore{external: opts.ExternalAssets, dedupeInline: !opts.NoJS && face != "margin" && !plainStaticRead, assets: map[string]*imageAsset{}}
+	store.preserveExternalNames = plainStaticRead && !input.aggregate
 	for _, chapter := range chapters {
 		chapter.images = newImageTransformer(imageOptions{docPath: chapter.docPath, docDir: filepath.Dir(chapter.docPath), external: opts.ExternalAssets, maxImageBytes: opts.MaxImageBytes, shared: store, protectedDocs: protectedDocs, protectedPaths: extraProtected})
 	}
@@ -525,9 +530,9 @@ func renderExportDocument(chapters []*exportChapter, input docPathsWithTitle, ou
 	plainStaticRead := face == "read" && len(chapters) == 1 && chapters[0].mode == bundle.ReadModeOriginal && chapters[0].parsed == nil
 	runtimeEnabled := !opts.NoJS && face != "margin" && !plainStaticRead
 	if runtimeEnabled && strings.Contains(body.String(), "<img") {
-		body.WriteString(`<dialog class="dr-image-lightbox" id="dr-image-lightbox" aria-label="图片放大预览"><button type="button" class="dr-dialog-close" data-dialog-close aria-label="关闭图片预览">关闭 ×</button><figure><img data-lightbox-image alt=""><figcaption data-lightbox-caption></figcaption></figure></dialog>`)
+		body.WriteString(`<dialog class="dr-image-lightbox" id="dr-image-lightbox" data-zoom="fit" aria-label="图片放大预览"><button type="button" class="dr-dialog-zoom" data-lightbox-zoom aria-pressed="false">1:1 原尺寸</button><button type="button" class="dr-dialog-close" data-dialog-close aria-label="关闭图片预览">关闭 ×</button><figure><div class="dr-image-viewport" data-lightbox-viewport><img data-lightbox-image alt=""></div><figcaption data-lightbox-caption></figcaption></figure></dialog>`)
 	}
-	bodyString := body.String()
+	bodyString := dedupeInlineImagePayloads(body.String(), store)
 	if err := validateUniqueDOMIDs(bodyString); err != nil {
 		return ExportResult{}, err
 	}
@@ -653,6 +658,37 @@ func renderChapterNavigation(chapters []*exportChapter, current *exportChapter) 
 	return `<nav class="dr-chapter-nav" aria-label="Chapter navigation">` + renderButton(-1, previous) + renderButton(1, next) + `</nav>`
 }
 
+func readerLanguageLabel(lang string) string {
+	lang = strings.TrimSpace(strings.ReplaceAll(lang, "_", "-"))
+	base := strings.ToLower(strings.SplitN(lang, "-", 2)[0])
+	switch base {
+	case "zh":
+		return "中文"
+	case "en":
+		return "EN"
+	case "fr":
+		return "FR"
+	case "de":
+		return "DE"
+	case "es":
+		return "ES"
+	case "it":
+		return "IT"
+	case "ja":
+		return "日本語"
+	case "ko":
+		return "한국어"
+	case "pt":
+		return "PT"
+	case "ru":
+		return "RU"
+	case "":
+		return "原文"
+	default:
+		return strings.ToUpper(base)
+	}
+}
+
 func renderReaderChrome(chapters []*exportChapter, face string, totalModules int) string {
 	var out strings.Builder
 	out.WriteString(`<nav class="dr-topbar" aria-label="Reader controls">`)
@@ -696,22 +732,69 @@ func renderReaderChrome(chapters []*exportChapter, face string, totalModules int
 		out.WriteString(`</div></details>`)
 	}
 	if chapters[0].mode != bundle.ReadModeOriginal {
-		out.WriteString(`<div class="dr-language-switch"><button type="button" data-language="translated">中文</button><button type="button" data-language="original">EN</button><button type="button" data-language="bilingual">双语</button></div><span class="dr-language-status" data-language-status role="status" aria-live="polite"></span>`)
+		sourceLabel := readerLanguageLabel(chapterSourceLang(chapters[0]))
+		targetLabel := readerLanguageLabel(chapters[0].lang)
+		bilingualLabel := targetLabel + " / " + sourceLabel
+		out.WriteString(`<div class="dr-language-switch"><button type="button" data-language="translated">` + html.EscapeString(targetLabel) + `</button><button type="button" data-language="original">` + html.EscapeString(sourceLabel) + `</button><button type="button" data-language="bilingual">` + html.EscapeString(bilingualLabel) + `</button></div><span class="dr-language-status" data-language-status data-label-translated="` + html.EscapeString(targetLabel) + `" data-label-original="` + html.EscapeString(sourceLabel) + `" data-label-bilingual="` + html.EscapeString(bilingualLabel) + `" role="status" aria-live="polite">预览语言：` + html.EscapeString(displayLanguageLabel(chapters[0].mode, sourceLabel, targetLabel, bilingualLabel)) + `</span>`)
 	}
 	out.WriteString(`</nav>`)
 	return out.String()
 }
 
-var templateElementRE = regexp.MustCompile(`(?is)<template\b[^>]*>.*?</template>`)
-var domIDRE = regexp.MustCompile(`(?i)\bid="([^"]+)"`)
+func displayLanguageLabel(mode, source, target, bilingual string) string {
+	switch mode {
+	case bundle.ReadModeOriginal:
+		return source
+	case bundle.ReadModeBilingual:
+		return bilingual
+	default:
+		return target
+	}
+}
+
+func activeDOMIDs(rendered string) ([]string, error) {
+	// The HTML tokenizer sees actual start-tag attributes, not id= text inside
+	// links, scripts, or escaped prose. Template descendants remain inert until
+	// cloned, so their state-specific ids do not collide in the live document.
+	tokenizer := xhtml.NewTokenizer(strings.NewReader(rendered))
+	templateDepth := 0
+	var ids []string
+	for {
+		tokenType := tokenizer.Next()
+		switch tokenType {
+		case xhtml.ErrorToken:
+			if err := tokenizer.Err(); err != nil && err != io.EOF {
+				return nil, err
+			}
+			return ids, nil
+		case xhtml.StartTagToken, xhtml.SelfClosingTagToken:
+			token := tokenizer.Token()
+			if templateDepth == 0 {
+				for _, attr := range token.Attr {
+					if attr.Key == "id" {
+						ids = append(ids, attr.Val)
+					}
+				}
+			}
+			if tokenType == xhtml.StartTagToken && token.Data == "template" {
+				templateDepth++
+			}
+		case xhtml.EndTagToken:
+			token := tokenizer.Token()
+			if token.Data == "template" && templateDepth > 0 {
+				templateDepth--
+			}
+		}
+	}
+}
 
 func validateUniqueDOMIDs(rendered string) error {
-	// Template contents are inert and only ever replace their owning island's
-	// output, so repeated state-specific popover ids are not document IDs.
-	activeHTML := templateElementRE.ReplaceAllString(rendered, "")
+	ids, err := activeDOMIDs(rendered)
+	if err != nil {
+		return fmt.Errorf("tokenize export HTML: %w", err)
+	}
 	seen := map[string]struct{}{}
-	for _, match := range domIDRE.FindAllStringSubmatch(activeHTML, -1) {
-		id := html.UnescapeString(match[1])
+	for _, id := range ids {
 		if _, exists := seen[id]; exists {
 			return fmt.Errorf("export contains duplicate DOM id %q", id)
 		}

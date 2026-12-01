@@ -55,6 +55,7 @@ type imageAsset struct {
 
 type sharedImageStore struct {
 	external              bool
+	dedupeInline          bool
 	preserveExternalNames bool
 	assets                map[string]*imageAsset
 	order                 []string
@@ -453,6 +454,38 @@ func (s *sharedImageStore) resolve(t *imageTransformer, rel string, data []byte,
 }
 
 func (s *sharedImageStore) uniqueCount() int { return len(s.assets) }
+
+// dedupeInlineImagePayloads keeps the first serialized data: URI as the shared
+// payload. The constant runtime synchronously hydrates later real <img>
+// elements from it; --no-js stores bypass this pass and retain direct URIs.
+func dedupeInlineImagePayloads(rendered string, store *sharedImageStore) string {
+	if store == nil || store.external || !store.dedupeInline {
+		return rendered
+	}
+	for _, hash := range store.order {
+		asset := store.assets[hash]
+		if asset == nil || asset.refs < 2 || asset.inlineURI == "" {
+			continue
+		}
+		needle := `src="` + asset.inlineURI + `"`
+		parts := strings.Split(rendered, needle)
+		if len(parts) < 2 {
+			continue
+		}
+		var out strings.Builder
+		out.Grow(len(rendered) - (len(parts)-2)*len(needle) + (len(parts)-1)*(len(hash)+16))
+		out.WriteString(parts[0])
+		for i := 1; i < len(parts); i++ {
+			if i == 1 {
+				out.WriteString(needle)
+			}
+			out.WriteString(` data-img-hash="` + hash + `"`)
+			out.WriteString(parts[i])
+		}
+		rendered = out.String()
+	}
+	return rendered
+}
 
 func (s *sharedImageStore) allAssets() []imageAsset {
 	out := make([]imageAsset, 0, len(s.order))
