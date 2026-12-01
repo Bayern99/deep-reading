@@ -28,6 +28,7 @@ const (
 type Block struct {
 	Kind string
 	EN   string
+	ZH   string     // optional curated zh-CN rendering (mini fixtures)
 	Rows [][]string // table rows; Rows[0] is the header row.
 }
 
@@ -108,14 +109,30 @@ func (f *Fixture) BlockID(slug, text string) (string, error) {
 
 // BuildBook materializes the synthetic counterexample book under root.
 //
-// The book intentionally contains every confirmed #21–#27 failure shape:
-// chapters without a GenUI view, a promotional page in the reading order, a
-// section divider, a four-table indicator page, a swapped-year timeline, an
-// unspecified derived percentage, incomparable axes, an overflowing SVG label,
-// banned generic tables, a repeated popover id, a multi-paragraph citation, and
-// a stale citation with no module (dead back-link).
+// The book keeps the *reader-visible* failure shapes that characterize a
+// delivery: chapters without a GenUI view, a promotional page in the reading
+// order, a section divider, a four-table indicator page, a swapped-year
+// timeline, an unspecified derived percentage, incomparable axes, an
+// overflowing SVG label, a repeated popover id, and a multi-paragraph citation.
+//
+// Inputs that a strict gate is expected to *reject* (banned key-value tables, a
+// stale clean rule, an unconfirmed large book, an unbound claim, a stale
+// citation with no module) deliberately live in their own minimal fixtures
+// (see the CX-25/CX-26 cases) so one future rejection cannot abort the shared
+// book before the other counterexamples run.
 func BuildBook(root string) (*Fixture, error) {
-	fixture := &Fixture{Root: root, BookDir: filepath.Join(root, "book"), Title: "Synthetic Field Notes"}
+	return buildBook(root, "Synthetic Field Notes", syntheticBook())
+}
+
+// BuildMiniBook materializes an isolated synthetic book from explicit specs.
+// Cases that expect a strict gate to reject their input use this so the shared
+// book never has to contain a rejection-triggering document.
+func BuildMiniBook(root, title string, specs []ChapterSpec) (*Fixture, error) {
+	return buildBook(root, title, specs)
+}
+
+func buildBook(root, title string, specs []ChapterSpec) (*Fixture, error) {
+	fixture := &Fixture{Root: root, BookDir: filepath.Join(root, "book"), Title: title}
 	if err := os.MkdirAll(filepath.Join(fixture.BookDir, "chapters"), 0o755); err != nil {
 		return nil, err
 	}
@@ -126,8 +143,8 @@ func BuildBook(root string) (*Fixture, error) {
 		Role    string `json:"role"`
 		DocPath string `json:"docPath"`
 	}
-	entries := make([]bookEntry, 0, 8)
-	for _, spec := range syntheticBook() {
+	entries := make([]bookEntry, 0, len(specs))
+	for _, spec := range specs {
 		dirName := fmt.Sprintf("%02d-%s", spec.Index, spec.Slug)
 		dir := filepath.Join(fixture.BookDir, "chapters", dirName)
 		docPath := filepath.Join(dir, "chapter.md")
@@ -152,7 +169,7 @@ func BuildBook(root string) (*Fixture, error) {
 			return nil, err
 		}
 		blocks := bundle.ExtractBlocks([]byte(raw), manifest)
-		entriesZH, err := translateBlocks(blocks)
+		entriesZH, err := translateBlocks(blocks, blockOverrides(spec))
 		if err != nil {
 			return nil, fmt.Errorf("chapter %s: %w", spec.Slug, err)
 		}
@@ -331,10 +348,22 @@ func writeLegacyView(docPath, statements string, sources map[string]view.SourceR
 	return err
 }
 
-func translateBlocks(blocks []bundle.Block) ([]bundle.TranslationEntry, error) {
+// blockOverrides maps a fixture block's exact source text to its curated
+// zh-CN rendering, so a mini fixture carries its own translations.
+func blockOverrides(spec ChapterSpec) map[string]string {
+	overrides := map[string]string{}
+	for _, block := range spec.Blocks {
+		if block.ZH != "" {
+			overrides[bundle.NormalizeBlockText(block.EN)] = block.ZH
+		}
+	}
+	return overrides
+}
+
+func translateBlocks(blocks []bundle.Block, overrides map[string]string) ([]bundle.TranslationEntry, error) {
 	entries := make([]bundle.TranslationEntry, 0, len(blocks))
 	for _, block := range blocks {
-		text, err := syntheticTranslation(block.Text)
+		text, err := syntheticTranslation(block.Text, overrides)
 		if err != nil {
 			return nil, fmt.Errorf("block %s (%s): %w", block.ID, block.Kind, err)
 		}
@@ -347,9 +376,12 @@ func translateBlocks(blocks []bundle.Block) ([]bundle.TranslationEntry, error) {
 // without letters (numbers, units, date ranges) are language-neutral and pass
 // through unchanged; every other string must be curated, so a fixture edit can
 // never silently ship an untranslated paragraph.
-func syntheticTranslation(text string) (string, error) {
+func syntheticTranslation(text string, overrides map[string]string) (string, error) {
 	if !strings.ContainsFunc(text, unicode.IsLetter) {
 		return text, nil
+	}
+	if zh, ok := overrides[bundle.NormalizeBlockText(text)]; ok {
+		return zh, nil
 	}
 	if zh, ok := syntheticZH[text]; ok {
 		return zh, nil
@@ -425,14 +457,6 @@ func syntheticBook() []ChapterSpec {
 					Name: "m6", Heading: "What remains uncertain", Cites: []int{2, 3, 4},
 					Children: `Title("06 资金限定", "md"), Text("新增资金大多来自强制会费。")`,
 				},
-				{
-					Name: "m7", Heading: "What remains uncertain",
-					Children: `Title("07 指标表", "md"), Table(["指标", "数值"], [["年度降水", "820 毫米"], ["计划年限", "5 年"]])`,
-				},
-				{
-					Name: "m8", Heading: "What remains uncertain",
-					Children: `Title("08 项目表", "md"), Table(["项目", "数值"], [["志愿成员", "48 人"], ["站点", "6 个"]])`,
-				},
 			},
 		},
 		{
@@ -489,24 +513,7 @@ func syntheticBook() []ChapterSpec {
 					Name: "n1", Heading: "Farewell notes", Cites: []int{2},
 					Children: `Title("01 术语与声音", "md"), Popover(Badge("术语", "info"), Text("档案管理员：负责编目与保存记录的人。")), Quote("河流记得每一次改道。", "合成档案")`,
 				},
-				{
-					Name: "n2", Heading: "Farewell notes",
-					Children: `Title("02 事实表", "md"), Table(["项目", "事实"], [["退休年份", "2025"], ["编目年限", "40 年"]])`,
-				},
-				{
-					Name: "n3", Heading: "Farewell notes",
-					Children: `Title("03 案例表", "md"), Table(["案例", "事实"], [["桥梁", "12 座"], ["笔记本", "3 本"]])`,
-				},
-				{
-					Name: "n4", Heading: "Farewell notes",
-					Children: `Title("04 指标表", "md"), Table(["指标", "数值"], [["记录条数", "820"], ["站点", "6"]])`,
-				},
-				{
-					Name: "n5", Heading: "Farewell notes",
-					Children: `Title("05 项目表", "md"), Table(["项目", "数值"], [["成员", "48"], ["年份", "2025"]])`,
-				},
 			},
-			DeadLinks: map[string][]int{"gone": {3}},
 		},
 	}
 }

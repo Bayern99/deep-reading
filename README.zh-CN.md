@@ -182,11 +182,11 @@ make cross-build  # 构建 darwin/arm64、linux/amd64、linux/arm64、windows/am
 go test -run TestCounterexampleRegistry -v ./internal/export/       # 已确认 / 已复现 / 已通过
 go run ./internal/testkit/synthbook -o /tmp/deepread-synth           # 生成离线合成导出
 python3 scripts/verify_browser.py --html /tmp/deepread-synth/export/translated.html
-python3 scripts/verify_browser.py --self-check                      # 无需浏览器
+python3 scripts/verify_browser.py --self-check --require-browser    # 仅跑正/负对照
 ```
 
 `make browser` 会对合成书跑完整的宽度 × 语言 × 脚本矩阵；它是可选任务，从不属于 `make check`。
 
-该脚本仅用 Python 标准库，通过 Chrome DevTools Protocol 驱动本机 Headless Chrome，在 360/390/768/1440px × 中文/EN/双语 × `--no-js` 下检查：溢出、裁切/重叠、字号、对比度、触控目标、重复 DOM ID、章节导航与焦点可见性。未安装 Chrome 时明确提示跳过并以 `0` 退出。
+该脚本仅用 Python 标准库，通过 Chrome DevTools Protocol 驱动本机 Headless Chrome，在 360/390/768/1440px × 中文/EN/双语 × `--no-js` 下测量：溢出与裁切；把每个 SVG 标签放进同一屏幕坐标系检出裁切与真实重叠；逐一检查可见文本节点是否小于 12px；按 alpha 与祖先 `opacity` 合成后计算 WCAG AA 对比度；触控目标（含独立的列表链接）；重复 DOM ID；只通过当前可见章节自己的控件逐步切换章节；以冷启动 `#cXX` 深链 + 刷新 + 浏览器前进/后退验证定位；对每个键盘焦点停靠点比较聚焦前/后的样式；用 `print` 媒体仿真检查指标图；并把任何非 `file:`／`data:` 请求判为失败。语言只在真实可见控件上切换，文档没有提供的模式记为「未测量」而不是「通过」；`--no-js` 下直接测量未经改写的静态 DOM。`--self-check` 还会跑一个已知良好的三章对照（必须以 `--strict` 通过且 0 findings）与一个已知不良对照（所有植入缺陷都必须被报出）。未安装 Chrome 时明确提示跳过并以 `0` 退出，带 `--require-browser` 时以 `2` 退出。
 
 维护者工程红线见 [AGENTS.md](AGENTS.md)，完整宿主 Agent 协议与退出码（`0`–`5`）见 [SKILL.md](SKILL.md)，双面 GenUI 与翻译层决策见 [ADR 0007](docs/adr/0007-dual-face-genui-and-translation-layer.zh-CN.md)，审读记录、编辑设计层与确定性编译器架构见 [ADR 0008](docs/adr/0008-reviewed-reading-and-editorial-studio.zh-CN.md)，上游 `Mark Go Go`（`f203c83`）归属说明见 [UPSTREAM.md](UPSTREAM.md)。

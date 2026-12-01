@@ -7,18 +7,32 @@ the Chrome DevTools Protocol using the Python standard library (no third-party
 packages, no Node).
 
 What it checks, for every supplied offline export, at 360/390/768/1440px and in
-translated/original/bilingual reading modes (plus a scripting-disabled pass with
---no-js):
+each reading mode the document actually offers (plus a scripting-disabled pass
+with --no-js):
 
   * horizontal document overflow and horizontally clipped text,
-  * SVG text outside its viewBox, overlapping SVG labels, and effective SVG
-    type smaller than 12 CSS pixels,
-  * body text rendered below 12 CSS pixels,
-  * WCAG AA contrast (4.5:1, or 3:1 for large text),
-  * touch targets below 44x44 CSS pixels,
+  * SVG label clipping and label overlap measured in one common screen
+    coordinate space (`getBoundingClientRect()` of every `<text>` against its
+    `<svg>` and against sibling `<text>` elements),
+  * every visible text node (walked element by element, no `TreeWalker`
+    callback, so the scripting-disabled pass can measure too) below 12px,
+    and SVG type below 12 effective screen pixels,
+  * WCAG AA contrast with alpha *and* ancestor `opacity` compositing,
+  * touch targets below 44x44 CSS pixels (standalone list links are measured,
+    inline links inside running prose are not),
   * duplicate DOM ids,
-  * chapter table-of-contents targets, next/previous stepping, and deep links,
-  * focus visibility on focusable controls.
+  * chapter table-of-contents targets, next/previous stepping inside the active
+    chapter, cold-start `#cXX` deep links, reload, and browser back/forward,
+  * focus visibility on every reachable keyboard stop, compared against the
+    element's own pre-focus computed style,
+  * indicator images under emulated `print` media,
+  * remote requests: any request that is not `file:`/`data:`/`blob:` is a hard
+    failure, so an export can never silently depend on the network.
+
+Language switching uses the real visible UI controls. A document that lacks a
+language branch is reported as *not measured* for that mode, never as a checked
+pass. With --no-js the harness never mutates `data-lang-mode` or `hidden`: it
+measures the static DOM of each supplied export exactly as shipped.
 
 Known baseline defects are reported, not hidden: the default exit code is 0 so
 the harness can audit a commit that still reproduces #21-#27. Pass --strict to
@@ -28,7 +42,9 @@ Usage:
     go run ./internal/testkit/synthbook -o /tmp/deepread-synth
     python3 scripts/verify_browser.py --html /tmp/deepread-synth/export/translated.html
     python3 scripts/verify_browser.py --html out.html --no-js --strict --json report.json
-    python3 scripts/verify_browser.py --self-check      # no browser required
+    python3 scripts/verify_browser.py --self-check   # unit checks, plus real
+                                                     # Chrome positive/negative
+                                                     # controls when available
 """
 from __future__ import annotations
 
@@ -49,7 +65,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 WIDTHS = (360, 390, 768, 1440)
 MODES = ("translated", "original", "bilingual")
@@ -218,6 +234,16 @@ class WebSocket:
             pass
 
 
+def _same_url(actual: str, wanted: str) -> bool:
+    """Compare two URLs the way a page reports them (fragment exact, path loose)."""
+    acted, wanted_parts = urlparse(actual), urlparse(wanted)
+    return (
+        acted.scheme == wanted_parts.scheme
+        and unquote(acted.path) == unquote(wanted_parts.path)
+        and acted.fragment == wanted_parts.fragment
+    )
+
+
 class CDP:
     """One CDP page session with a small synchronous call/response loop."""
 
@@ -253,15 +279,64 @@ class CDP:
             raise RuntimeError(f"page evaluation failed: {result['exceptionDetails']}")
         return result.get("result", {}).get("value")
 
+    def drain(self, method: str | None = None) -> list[dict[str, Any]]:
+        """Consume buffered protocol events, optionally only one method's."""
+        if method is None:
+            drained, self.events = self.events, []
+            return drained
+        keep, out = [], []
+        for event in self.events:
+            if event.get("method") == method:
+                out.append(event.get("params", {}))
+            else:
+                keep.append(event)
+        self.events = keep
+        return out
+
+    def wait_ready(self, url: str, timeout: float = 20.0) -> None:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                state = self.evaluate("[document.readyState, location.href]")
+            except RuntimeError:
+                state = None
+            if isinstance(state, list) and len(state) == 2:
+                if state[0] == "complete" and _same_url(str(state[1]), url):
+                    return
+            time.sleep(0.03)
+        raise TimeoutError(f"navigation to {url} did not complete")
+
     def navigate(self, url: str) -> None:
         self.call("Page.navigate", {"url": url})
-        deadline = time.time() + 20.0
+        self.wait_ready(url)
+
+    def reload(self) -> None:
+        current = self.evaluate("location.href")
+        self.call("Page.reload", {"ignoreCache": False})
+        if isinstance(current, str):
+            self.wait_ready(current)
+
+    def wait_for(self, expression: str, timeout: float = 5.0) -> Any:
+        """Poll expression until it is truthy, returning its last value."""
+        deadline = time.time() + timeout
+        last: Any = None
         while time.time() < deadline:
-            state = self.evaluate("document.readyState")
-            if state == "complete":
-                return
-            time.sleep(0.05)
-        raise TimeoutError(f"navigation to {url} did not complete")
+            try:
+                last = self.evaluate(expression)
+            except RuntimeError:
+                last = None
+            if last:
+                return last
+            time.sleep(0.03)
+        return last
+
+    def click_at(self, x: float, y: float) -> None:
+        # `buttons` is the bitmask of buttons still held: 1 while pressed, 0 on
+        # release. Leaving it at 1 makes Chrome believe the next press is a drag.
+        for kind, held in (("mousePressed", 1), ("mouseReleased", 0)):
+            self.call("Input.dispatchMouseEvent", {
+                "type": kind, "x": x, "y": y, "button": "left", "buttons": held, "clickCount": 1,
+            })
 
     def close(self) -> None:
         self.ws.close()
@@ -279,6 +354,17 @@ class Chrome:
         self.cdp: CDP | None = None
 
     def __enter__(self) -> "Chrome":
+        try:
+            self._start()
+        except BaseException:
+            # A failed startup must never leave a Chrome process, a websocket,
+            # or a temporary user-data profile behind.
+            self._stop()
+            shutil.rmtree(self.profile, ignore_errors=True)
+            raise
+        return self
+
+    def _start(self) -> None:
         base = [
             self.binary,
             f"--remote-debugging-port={self.port}",
@@ -295,12 +381,17 @@ class Chrome:
             "about:blank",
         ]
         for headless in ("--headless=new", "--headless"):
-            self.process = subprocess.Popen([base[0], headless, *base[1:]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.process = subprocess.Popen(
+                [base[0], headless, *base[1:]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
             try:
                 ws_url = self._page_websocket()
                 self.cdp = CDP(ws_url)
-                return self
+                return
             except Exception:
+                if self.cdp is not None:
+                    self.cdp.close()
+                    self.cdp = None
                 self._stop()
         raise RuntimeError("could not start Headless Chrome")
 
@@ -332,13 +423,22 @@ class Chrome:
                 self.process.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 self.process.kill()
+                self.process.wait()
+        elif self.process is not None:
+            # Already exited, but still reap it so no zombie survives.
+            self.process.wait()
         self.process = None
 
     def __exit__(self, *_exc: object) -> None:
         if self.cdp is not None:
-            self.cdp.close()
-        self._stop()
-        shutil.rmtree(self.profile, ignore_errors=True)
+            try:
+                self.cdp.close()
+            finally:
+                self.cdp = None
+        try:
+            self._stop()
+        finally:
+            shutil.rmtree(self.profile, ignore_errors=True)
 
 
 # ---------------------------------------------------------------------------
@@ -352,14 +452,15 @@ MEASURE_JS = r"""
   const SAMPLE = 6;
   const findings = {overflow: [], clipped: [], svgOutside: [], svgOverlap: [], smallText: [], contrast: [], touch: [], duplicateIds: []};
   const counts = {overflow: 0, clipped: 0, svgOutside: 0, svgOverlap: 0, smallText: 0, contrast: 0, touch: 0, duplicateIds: 0, svgText: 0};
-
-  const visible = (el) => {
-    if (!el || !(el instanceof Element)) return false;
-    if (el.closest('[hidden]') || el.closest('.dr-sr-only')) return false;
-    const style = getComputedStyle(el);
-    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
-    const rect = el.getBoundingClientRect();
-    return rect.width > 0.5 && rect.height > 0.5;
+  const styleCache = new Map();
+  const cs = (el) => {
+    let style = styleCache.get(el);
+    if (!style) { style = getComputedStyle(el); styleCache.set(el, style); }
+    return style;
+  };
+  const push = (bucket, entry) => {
+    counts[bucket] += 1;
+    if (findings[bucket].length < SAMPLE) findings[bucket].push(entry);
   };
   const label = (el) => {
     const tag = el.tagName.toLowerCase();
@@ -367,9 +468,78 @@ MEASURE_JS = r"""
     const text = (el.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 48);
     return tag + (cls ? '.' + cls : '') + (text ? ' "' + text + '"' : '');
   };
-  const push = (bucket, entry) => {
-    counts[bucket] += 1;
-    if (findings[bucket].length < SAMPLE) findings[bucket].push(entry);
+  const inSvg = (el) => !!(el && el.closest && el.closest('svg'));
+  const hiddenChain = (el) => {
+    if (el.closest('[hidden]') || el.closest('.dr-sr-only')) return true;
+    for (let node = el; node && node instanceof Element; node = node.parentElement) {
+      const style = cs(node);
+      if (style.display === 'none' || style.visibility === 'hidden') return true;
+      const opacity = parseFloat(style.opacity);
+      if (isFinite(opacity) && opacity <= 0.01) return true;
+    }
+    return false;
+  };
+  const boxed = (el) => {
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0.5 && rect.height > 0.5;
+  };
+  const visible = (el) => {
+    if (!el || !(el instanceof Element)) return false;
+    if (hiddenChain(el)) return false;
+    return boxed(el);
+  };
+  const round = (value) => Math.round(value * 10) / 10;
+
+  // Colour parsing, alpha compositing, and WCAG arithmetic.
+  const parseColor = (raw) => {
+    const match = String(raw).match(/rgba?\(([^)]+)\)/);
+    if (!match) return null;
+    const parts = match[1].split(/[,/\s]+/).filter(Boolean).map(Number);
+    if (parts.length < 3 || parts.some((value, index) => index < 3 && !isFinite(value))) return null;
+    return {r: parts[0], g: parts[1], b: parts[2], a: parts.length > 3 && isFinite(parts[3]) ? parts[3] : 1};
+  };
+  const blend = (top, bottom, alpha) => ({
+    r: top.r * alpha + bottom.r * (1 - alpha),
+    g: top.g * alpha + bottom.g * (1 - alpha),
+    b: top.b * alpha + bottom.b * (1 - alpha),
+    a: 1,
+  });
+  const channel = (value) => {
+    const v = value / 255;
+    return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+  };
+  const luminance = (color) => 0.2126 * channel(color.r) + 0.7152 * channel(color.g) + 0.0722 * channel(color.b);
+  const ratio = (a, b) => {
+    const la = luminance(a), lb = luminance(b);
+    return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+  };
+  const PAGE_BASE = {r: 250, g: 248, b: 245, a: 1};
+  // Composite every background layer from the nearest opaque ancestor down to
+  // the element, so semi-transparent surfaces are not silently ignored.
+  const background = (el) => {
+    const layers = [];
+    for (let node = el; node && node instanceof Element; node = node.parentElement) {
+      const color = parseColor(cs(node).backgroundColor);
+      if (color && color.a > 0) {
+        layers.push(color);
+        if (color.a >= 0.999) break;
+      }
+    }
+    let base = PAGE_BASE;
+    for (let index = layers.length - 1; index >= 0; index -= 1) {
+      base = blend(layers[index], base, layers[index].a);
+    }
+    return base;
+  };
+  // Effective text alpha is the text colour alpha times every ancestor opacity
+  // (including the element's own), which is what a reader actually sees.
+  const effectiveAlpha = (el, color) => {
+    let alpha = color.a;
+    for (let node = el; node && node instanceof Element; node = node.parentElement) {
+      const opacity = parseFloat(cs(node).opacity);
+      if (isFinite(opacity)) alpha *= opacity;
+    }
+    return alpha;
   };
 
   // Horizontal overflow.
@@ -389,114 +559,119 @@ MEASURE_JS = r"""
   document.querySelectorAll('p, li, h1, h2, h3, h4, h5, h6, td, th, figcaption, div, span, a, button, summary').forEach((el) => {
     if (!visible(el)) return;
     if (el.closest(scrollHosts)) return;
-    const style = getComputedStyle(el);
+    const style = cs(el);
     if (!['hidden', 'clip'].includes(style.overflowX)) return;
     if (el.scrollWidth > el.clientWidth + 2 && el.clientWidth > 0) {
       push('clipped', {what: label(el), scrollWidth: el.scrollWidth, clientWidth: el.clientWidth});
     }
   });
 
-  // SVG text geometry, overlap, and effective type size.
-  const parseViewBox = (svg) => {
-    const raw = (svg.getAttribute('viewBox') || '').trim().split(/[\s,]+/).map(Number);
-    if (raw.length !== 4 || raw.some((value) => !isFinite(value)) || raw[2] <= 0 || raw[3] <= 0) return null;
-    return {x: raw[0], y: raw[1], width: raw[2], height: raw[3]};
-  };
+  // SVG geometry in one common screen space: every <text> bounding box is
+  // compared with its <svg> box (clipping / viewBox overflow) and with its
+  // sibling labels (true overlap), never with local user-unit numbers.
   document.querySelectorAll('svg').forEach((svg) => {
     if (!visible(svg)) return;
-    const box = parseViewBox(svg);
-    const rendered = svg.getBoundingClientRect();
-    const scale = box && svg.viewBox && svg.viewBox.baseVal && svg.viewBox.baseVal.width > 0 ? rendered.width / svg.viewBox.baseVal.width : 0;
+    const svgRect = svg.getBoundingClientRect();
+    const viewBoxWidth = svg.viewBox && svg.viewBox.baseVal ? svg.viewBox.baseVal.width : 0;
+    const scale = viewBoxWidth > 0 ? svgRect.width / viewBoxWidth : 1;
     const boxes = [];
     svg.querySelectorAll('text').forEach((text) => {
       counts.svgText += 1;
-      const fontSize = parseFloat(getComputedStyle(text).fontSize) || 0;
+      const fontSize = parseFloat(cs(text).fontSize) || 0;
       const effective = fontSize * (scale || 1);
       if (effective > 0 && effective < MIN_FONT) {
-        push('smallText', {what: 'svg text: ' + (text.textContent || '').trim().slice(0, 40), px: Math.round(effective * 10) / 10});
+        push('smallText', {what: 'svg text: ' + (text.textContent || '').trim().slice(0, 40), px: round(effective)});
       }
-      let bounds = null;
-      try { bounds = text.getBBox(); } catch (error) { bounds = null; }
-      if (!bounds || bounds.width <= 0) return;
-      boxes.push({text: text, bounds: bounds});
-      if (!box) return;
-      const outside = bounds.x < box.x - 0.5 || bounds.y < box.y - 0.5 ||
-        bounds.x + bounds.width > box.x + box.width + 0.5 || bounds.y + bounds.height > box.y + box.height + 0.5;
+      const rect = text.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      boxes.push({text: text, rect: rect});
+      const outside =
+        rect.left < svgRect.left - 0.5 || rect.top < svgRect.top - 0.5 ||
+        rect.right > svgRect.right + 0.5 || rect.bottom > svgRect.bottom + 0.5;
       if (outside) {
         push('svgOutside', {
           what: (text.textContent || '').trim().slice(0, 48),
-          box: [Math.round(box.width), Math.round(box.height)],
-          textRight: Math.round(bounds.x + bounds.width),
+          svg: [Math.round(svgRect.width), Math.round(svgRect.height)],
+          textLeft: round(rect.left - svgRect.left),
+          textRight: round(rect.right - svgRect.left),
+          textWidth: round(rect.width),
         });
       }
     });
     for (let i = 0; i < boxes.length; i += 1) {
       for (let j = i + 1; j < boxes.length; j += 1) {
-        const a = boxes[i].bounds, b = boxes[j].bounds;
-        const overlapW = Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x);
-        const overlapH = Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y);
+        const a = boxes[i].rect, b = boxes[j].rect;
+        const overlapW = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+        const overlapH = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
         if (overlapW > 2 && overlapH > 2) {
           push('svgOverlap', {
             a: (boxes[i].text.textContent || '').trim().slice(0, 32),
             b: (boxes[j].text.textContent || '').trim().slice(0, 32),
+            overlap: [Math.round(overlapW), Math.round(overlapH)],
           });
         }
       }
     }
   });
 
-  // Body type size, contrast, and touch targets.
-  const parseColor = (raw) => {
-    const match = String(raw).match(/rgba?\(([^)]+)\)/);
-    if (!match) return null;
-    const parts = match[1].split(/[,/\s]+/).filter(Boolean).map(Number);
-    if (parts.length < 3 || parts.some((value, index) => index < 3 && !isFinite(value))) return null;
-    return {r: parts[0], g: parts[1], b: parts[2], a: parts.length > 3 ? parts[3] : 1};
-  };
-  const channel = (value) => {
-    const v = value / 255;
-    return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
-  };
-  const luminance = (color) => 0.2126 * channel(color.r) + 0.7152 * channel(color.g) + 0.0722 * channel(color.b);
-  const ratio = (a, b) => {
-    const la = luminance(a), lb = luminance(b);
-    return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
-  };
-  const background = (el) => {
-    let node = el;
-    while (node && node instanceof Element) {
-      const color = parseColor(getComputedStyle(node).backgroundColor);
-      if (color && color.a > 0.5) return color;
-      node = node.parentElement;
-    }
-    return {r: 250, g: 248, b: 245, a: 1};
-  };
-  const textHosts = 'p, li, h1, h2, h3, h4, h5, h6, blockquote, figcaption, td, th, .dr-title, .dr-text, .dr-caption, .dr-list-title, .dr-list-description, .dr-badge, .dr-label, .dr-chart-legend, .dr-shortcode, .dr-sec-break, .dr-quote figcaption, .dr-timeline .dr-list-marker, .dr-feedback, .dr-source-chip, .dr-preview-button';
-  document.querySelectorAll(textHosts).forEach((el) => {
-    if (!visible(el)) return;
-    if (!(el.textContent || '').trim()) return;
-    const style = getComputedStyle(el);
-    const fontSize = parseFloat(style.fontSize) || 16;
-    if (fontSize < MIN_FONT) {
-      push('smallText', {what: label(el), px: Math.round(fontSize * 10) / 10});
-    }
-    const foreground = parseColor(style.color);
-    const behind = background(el);
-    if (!foreground || foreground.a < 0.5) return;
-    const contrast = ratio(foreground, behind);
-    const bold = (parseInt(style.fontWeight, 10) || 400) >= 700;
-    const large = fontSize >= 24 || (fontSize >= 18.66 && bold);
-    const threshold = large ? 3 : 4.5;
-    if (contrast + 0.01 < threshold) {
-      push('contrast', {
-        what: label(el), ratio: Math.round(contrast * 100) / 100, required: threshold,
-        color: style.color, background: 'rgb(' + behind.r + ',' + behind.g + ',' + behind.b + ')',
-      });
+  // Every visible text node: minimum type size and effective contrast.
+  // The traversal walks each element's direct child text nodes instead of a
+  // TreeWalker with a custom NodeFilter callback, because a scripting-disabled
+  // pass (`--no-js`) cannot run JavaScript callbacks even when DevTools is
+  // driving the page. Every text node still has exactly one parent element, so
+  // coverage is identical.
+  const textParents = [];
+  document.querySelectorAll('body *').forEach((element) => {
+    if (/^(script|style|title|noscript|template|textarea)$/i.test(element.tagName)) return;
+    for (let index = 0; index < element.childNodes.length; index += 1) {
+      const child = element.childNodes[index];
+      if (child.nodeType === 3 && child.nodeValue && child.nodeValue.trim()) {
+        textParents.push(element);
+        break;
+      }
     }
   });
+  textParents.forEach((el) => {
+    if (!inSvg(el) && visible(el)) {
+      const style = cs(el);
+      const fontSize = parseFloat(style.fontSize) || 16;
+      if (fontSize < MIN_FONT) {
+        push('smallText', {what: label(el), px: round(fontSize)});
+      }
+      const foreground = parseColor(style.color);
+      if (foreground) {
+        const behind = background(el);
+        const alpha = Math.max(0, Math.min(1, effectiveAlpha(el, foreground)));
+        const seen = blend({r: foreground.r, g: foreground.g, b: foreground.b, a: 1}, behind, alpha);
+        const contrast = ratio(seen, behind);
+        const bold = (parseInt(style.fontWeight, 10) || 400) >= 700;
+        const large = fontSize >= 24 || (fontSize >= 18.66 && bold);
+        const threshold = large ? 3 : 4.5;
+        if (contrast + 0.01 < threshold) {
+          push('contrast', {
+            what: label(el), ratio: round(contrast), required: threshold,
+            color: style.color, alpha: round(alpha),
+            background: 'rgb(' + Math.round(behind.r) + ',' + Math.round(behind.g) + ',' + Math.round(behind.b) + ')',
+          });
+        }
+      }
+    }
+  });
+
+  // Touch targets.
   document.querySelectorAll('a, button, summary, input, select, textarea, [role="button"]').forEach((el) => {
     if (!visible(el)) return;
-    if (el.tagName === 'A' && el.closest('p, li, td, th, .dr-text')) return;
+    if (el.tagName === 'A') {
+      // Inline links inside running prose are text, not touch targets. A
+      // standalone navigation link inside a list item is still measured.
+      if (el.closest('p, td, th, .dr-text, .dr-caption, blockquote, .dr-prose')) return;
+      const item = el.closest('li');
+      if (item) {
+        const itemText = (item.textContent || '').replace(/\s+/g, ' ').trim();
+        const linkText = (el.textContent || '').replace(/\s+/g, ' ').trim();
+        if (itemText !== linkText) return;
+      }
+    }
     const rect = el.getBoundingClientRect();
     if (rect.width + 0.5 < MIN_TOUCH || rect.height + 0.5 < MIN_TOUCH) {
       push('touch', {what: label(el), width: Math.round(rect.width), height: Math.round(rect.height)});
@@ -513,8 +688,22 @@ MEASURE_JS = r"""
     if (count > 1) push('duplicateIds', {id: id, count: count});
   });
 
-  // Focus visibility is measured with real Tab key presses (see focus_audit):
-  // scripted el.focus() does not reproduce :focus-visible reliably.
+  // Visible prose, used to prove a language switch changed what is read.
+  const prose = [];
+  document.querySelectorAll('article[data-chapter] p, main p').forEach((paragraph) => {
+    if (prose.length >= 6) return;
+    if (!visible(paragraph)) return;
+    const text = (paragraph.textContent || '').replace(/\s+/g, ' ').trim();
+    if (!text) return;
+    const branch = paragraph.closest('.dr-translated') ? 'translated'
+      : paragraph.closest('.dr-orig') ? 'original' : 'single';
+    const inline = Array.from(paragraph.querySelectorAll('.dr-orig-inline')).some((node) => {
+      const style = getComputedStyle(node);
+      const rect = node.getBoundingClientRect();
+      return style.display !== 'none' && style.visibility !== 'hidden' && rect.width > 0.5 && rect.height > 0.5;
+    });
+    prose.push({branch: branch, inlineOriginal: inline, text: text.slice(0, 160)});
+  });
 
   return {
     viewport: innerWidth,
@@ -525,47 +714,30 @@ MEASURE_JS = r"""
     active: document.documentElement.getAttribute('data-chapter'),
     languageMode: document.documentElement.getAttribute('data-lang-mode'),
     face: document.documentElement.getAttribute('data-face'),
+    prose: prose,
+    images: document.images.length,
   };
 })()
 """
 
-NAV_JS = r"""
+CATALOG_JS = r"""
 (() => {
-  const result = {tocLinks: 0, brokenToc: [], steps: 0, afterGoto: null, afterNext: null, afterPrev: null};
-  const ids = Array.from(document.querySelectorAll('article[data-chapter]')).map((node) => node.getAttribute('data-chapter'));
-  const links = Array.from(document.querySelectorAll('[data-chapter-link]'));
-  result.tocLinks = links.length;
-  links.forEach((link) => {
-    const target = link.getAttribute('data-chapter-link') || '';
-    if (!document.getElementById(target)) result.brokenToc.push(target);
-  });
-  result.steps = document.querySelectorAll('[data-chapter-step]').length;
-  if (ids.length < 2 || !links.length) return result;
-  const goto = (id) => {
-    const link = links.find((candidate) => candidate.getAttribute('data-chapter-link') === id);
-    if (link) link.click();
-    return document.documentElement.getAttribute('data-chapter');
+  const buttons = Array.from(document.querySelectorAll('[data-language]'));
+  return {
+    hasScript: !!document.querySelector('script'),
+    hasRuntime: document.documentElement.classList.contains('dr-js') || !!document.querySelector('script'),
+    staticMode: document.documentElement.getAttribute('data-lang-mode') || '',
+    languages: buttons.map((button) => button.getAttribute('data-language')).filter(Boolean),
+    chapters: Array.from(document.querySelectorAll('article[data-chapter]')).map((node) => node.getAttribute('data-chapter')),
+    tocLinks: Array.from(document.querySelectorAll('[data-chapter-link]')).map((link) => link.getAttribute('data-chapter-link')),
+    steppers: document.querySelectorAll('[data-chapter-step]').length,
+    translatedBranches: document.querySelectorAll('.dr-translated').length,
+    originalBranches: document.querySelectorAll('.dr-orig').length,
+    images: document.images.length,
+    lang: document.documentElement.getAttribute('lang') || '',
+    faces: Array.from(document.querySelectorAll('[data-face-target]')).map((button) => button.getAttribute('data-face-target')),
   };
-  result.afterGoto = goto(ids[1]);
-  const next = document.querySelector('[data-chapter-step="1"]');
-  if (next) next.click();
-  result.afterNext = document.documentElement.getAttribute('data-chapter');
-  result.expectedNext = ids[2] || ids[ids.length - 1];
-  const prev = document.querySelector('[data-chapter-step="-1"]');
-  if (prev) prev.click();
-  result.afterPrev = document.documentElement.getAttribute('data-chapter');
-  result.expectedPrev = ids[0];
-  return result;
 })()
-"""
-
-SET_LANGUAGE_JS = r"""
-((mode) => {
-  const button = document.querySelector('[data-language="' + mode + '"]');
-  if (button) { button.click(); }
-  document.documentElement.setAttribute('data-lang-mode', mode);
-  return document.documentElement.getAttribute('data-lang-mode');
-})('%s')
 """
 
 PREPARE_JS = r"""
@@ -573,9 +745,31 @@ PREPARE_JS = r"""
   // The runtime reveals one chapter at a time. Typography, geometry, contrast,
   // and touch-target checks must cover every chapter a reader can reach, so the
   // harness reveals the whole book (equivalent to print/whole-book reading)
-  // before measuring. Chapter navigation is measured separately with NAV_JS.
+  // before measuring. Chapter navigation is measured separately on a fresh load.
   document.querySelectorAll('article[data-chapter]').forEach((node) => { node.hidden = false; });
   return document.querySelectorAll('article[data-chapter]').length;
+})()
+"""
+
+SWITCH_LANGUAGE_JS = r"""
+((mode) => {
+  const button = document.querySelector('[data-language="' + mode + '"]');
+  if (!button) return {applied: false, reason: 'no [data-language] control for ' + mode};
+  const style = getComputedStyle(button);
+  const rect = button.getBoundingClientRect();
+  if (style.display === 'none' || style.visibility === 'hidden' || rect.width < 1 || rect.height < 1) {
+    return {applied: false, reason: 'language control for ' + mode + ' is not visible'};
+  }
+  return {applied: true, x: rect.left + rect.width / 2, y: rect.top + rect.height / 2};
+})('%s')
+"""
+
+LANGUAGE_STATE_JS = r"""
+(() => {
+  const pressed = Array.from(document.querySelectorAll('[data-language]'))
+    .filter((button) => button.getAttribute('aria-pressed') === 'true')
+    .map((button) => button.getAttribute('data-language'));
+  return {mode: document.documentElement.getAttribute('data-lang-mode'), pressed: pressed};
 })()
 """
 
@@ -583,9 +777,149 @@ SET_FACE_JS = r"""
 ((face) => {
   const button = document.querySelector('[data-face-target="' + face + '"]');
   if (button) { button.click(); }
-  document.documentElement.setAttribute('data-face', face);
   return document.documentElement.getAttribute('data-face');
 })('%s')
+"""
+
+NAV_SETTLE_JS = r"""
+((want) => {
+  const chapters = Array.from(document.querySelectorAll('article[data-chapter]'));
+  const shown = chapters.filter((el) => {
+    if (el.hidden) return false;
+    const style = getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden') return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0.5 && rect.height > 0.5;
+  }).map((el) => el.getAttribute('data-chapter'));
+  if (shown.length !== 1 || shown[0] !== want) return false;
+  const focus = document.activeElement;
+  const chapter = focus && focus.closest ? focus.closest('[data-chapter]') : null;
+  return !!(chapter && chapter.tagName.toLowerCase() !== 'html' &&
+    chapter.getAttribute('data-chapter') === want);
+})('%s')
+"""
+
+NAV_STATE_JS = r"""
+(() => {
+  const chapters = Array.from(document.querySelectorAll('article[data-chapter]'));
+  const shown = chapters.filter((el) => {
+    if (el.hidden) return false;
+    const style = getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden') return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0.5 && rect.height > 0.5;
+  }).map((el) => el.getAttribute('data-chapter'));
+  const focus = document.activeElement;
+  const focusChapter = focus && focus.closest ? focus.closest('[data-chapter]') : null;
+  return {
+    chapters: chapters.map((el) => el.getAttribute('data-chapter')),
+    visible: shown,
+    root: document.documentElement.getAttribute('data-chapter'),
+    hash: location.hash,
+    toc: Array.from(document.querySelectorAll('[data-chapter-link]'))
+      .filter((link) => {
+        const current = link.getAttribute('aria-current');
+        return current && current !== 'false';
+      })
+      .map((link) => link.getAttribute('data-chapter-link')),
+    focusChapter: focusChapter && focusChapter.tagName.toLowerCase() !== 'html'
+      ? focusChapter.getAttribute('data-chapter') : null,
+    focusTag: focus ? focus.tagName.toLowerCase() : null,
+  };
+})()
+"""
+
+STEP_CENTER_JS = r"""
+((delta) => {
+  const chapters = Array.from(document.querySelectorAll('article[data-chapter]'));
+  const active = chapters.find((el) => {
+    if (el.hidden) return false;
+    const style = getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden') return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0.5 && rect.height > 0.5;
+  });
+  if (!active) return {error: 'no visible chapter to step from'};
+  const button = active.querySelector('[data-chapter-step="' + delta + '"]');
+  if (!button) return {error: 'no [data-chapter-step="' + delta + '"] inside the active chapter ' + active.getAttribute('data-chapter')};
+  const style = getComputedStyle(button);
+  const rect = button.getBoundingClientRect();
+  if (style.display === 'none' || style.visibility === 'hidden' || rect.width < 1 || rect.height < 1) {
+    return {error: 'stepper inside ' + active.getAttribute('data-chapter') + ' is not visible'};
+  }
+  return {x: rect.left + rect.width / 2, y: rect.top + rect.height / 2, chapter: active.getAttribute('data-chapter')};
+})(%d)
+"""
+
+FOCUS_BASELINE_JS = r"""
+(() => {
+  const selector = 'a[href], button, input, select, textarea, summary, [tabindex]:not([tabindex="-1"])';
+  const signature = (el) => {
+    const style = getComputedStyle(el);
+    return [
+      style.outlineStyle, style.outlineWidth, style.outlineColor, style.boxShadow,
+      style.backgroundColor, style.color, style.borderTopWidth, style.borderTopColor,
+      style.borderBottomWidth, style.borderBottomColor, style.textDecorationLine,
+    ].join('|');
+  };
+  const isVisible = (el) => {
+    if (el.closest('[hidden]') || el.closest('.dr-sr-only')) return false;
+    const style = getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden') return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0.5 && rect.height > 0.5;
+  };
+  const entries = [];
+  Array.from(document.querySelectorAll(selector)).forEach((el, index) => {
+    const id = 'dr-focus-' + index;
+    el.setAttribute('data-dr-focus', id);
+    entries.push({
+      id: id,
+      tag: el.tagName.toLowerCase(),
+      text: ((el.getAttribute('aria-label') || el.textContent || '').trim().replace(/\s+/g, ' ')).slice(0, 36),
+      visible: isVisible(el),
+      baseline: signature(el),
+    });
+  });
+  window.__drFocusBaseline = entries;
+  return entries.filter((entry) => entry.visible).length;
+})()
+"""
+
+FOCUS_PROBE_JS = r"""
+(() => {
+  const el = document.activeElement;
+  if (!el || el === document.body || el === document.documentElement) return null;
+  const style = getComputedStyle(el);
+  return {
+    id: el.getAttribute('data-dr-focus'),
+    tag: el.tagName.toLowerCase(),
+    text: ((el.getAttribute('aria-label') || el.textContent || '').trim().replace(/\s+/g, ' ')).slice(0, 36),
+    focusVisible: el.matches(':focus-visible'),
+    style: [
+      style.outlineStyle, style.outlineWidth, style.outlineColor, style.boxShadow,
+      style.backgroundColor, style.color, style.borderTopWidth, style.borderTopColor,
+      style.borderBottomWidth, style.borderBottomColor, style.textDecorationLine,
+    ].join('|'),
+  };
+})()
+"""
+
+PRINT_PROBE_JS = r"""
+// Emulated print media: every indicator image must still be rendered there.
+(() => {
+  const images = Array.from(document.images);
+  return {
+    total: images.length,
+    visible: images.filter((image) => {
+      const style = getComputedStyle(image);
+      if (style.display === 'none' || style.visibility === 'hidden') return false;
+      const rect = image.getBoundingClientRect();
+      return rect.width > 0.5 && rect.height > 0.5;
+    }).length,
+    broken: images.filter((image) => image.complete && image.naturalWidth === 0).length,
+  };
+})()
 """
 
 
@@ -620,6 +954,7 @@ class RunResult:
     findings: list[Finding] = field(default_factory=list)
     nav: dict[str, Any] | None = None
     error: str | None = None
+    skipped: dict[str, str] = field(default_factory=dict)
 
 
 CHECK_LABELS = {
@@ -634,36 +969,94 @@ CHECK_LABELS = {
     "focus": "missing focus indicator",
     "navigation": "chapter navigation",
     "deeplink": "deep link",
+    "language": "language mode",
+    "printImage": "print media image",
+    "network": "offline isolation",
     "error": "harness error",
 }
+
+REMOTE_SCHEMES = ("file:", "data:", "blob:", "about:", "chrome:", "devtools:")
+PROSE_CHECKS = ("overflow", "clipped", "svgOutside", "svgOverlap", "smallText", "contrast", "touch", "duplicateIds")
 
 
 # ---------------------------------------------------------------------------
 # Verification
 # ---------------------------------------------------------------------------
 
-FOCUS_PROBE_JS = r"""
-(() => {
-  const el = document.activeElement;
-  if (!el || el === document.body || el === document.documentElement) return null;
-  const style = getComputedStyle(el);
-  const outline = (style.outlineStyle !== 'none' && parseFloat(style.outlineWidth) > 0) || style.boxShadow !== 'none';
-  return {
-    tag: el.tagName.toLowerCase(),
-    text: ((el.getAttribute('aria-label') || el.textContent || '').trim().replace(/\s+/g, ' ')).slice(0, 36),
-    focusVisible: el.matches(':focus-visible'),
-    indicator: outline,
-    outline: style.outlineStyle + ' ' + style.outlineWidth,
-  };
-})()
-"""
+def available_modes(catalog: dict[str, Any], scripting: str) -> list[str]:
+    """Modes this document can actually show in this scripting pass.
+
+    Without a live runtime only the statically exported mode exists; with one,
+    the modes are the ones the visible language controls offer, plus the static
+    default. A mode absent from both is never counted as checked.
+    """
+    static = str(catalog.get("staticMode") or "")
+    runtime = scripting == "on" and bool(catalog.get("hasRuntime"))
+    if not runtime:
+        return [static] if static in MODES else []
+    modes = [mode for mode in catalog.get("languages") or [] if mode in MODES]
+    if static in MODES and static not in modes:
+        modes.append(static)
+    return modes
 
 
-def focus_audit(cdp: CDP, limit: int = 25) -> dict[str, Any]:
-    """Tab through the page and verify each keyboard focus stop has an indicator."""
-    cdp.evaluate("document.activeElement && document.activeElement.blur(); document.body.setAttribute('tabindex', '-1'); document.body.focus();")
+def catalog_document(cdp: CDP, html_path: Path) -> dict[str, Any]:
+    """Probe one export with scripting enabled to learn what it offers."""
+    cdp.call("Emulation.setScriptExecutionDisabled", {"value": False})
+    cdp.call("Emulation.setDeviceMetricsOverride", {
+        "width": 768, "height": VIEWPORT_HEIGHT, "deviceScaleFactor": 1, "mobile": False,
+    })
+    cdp.navigate(html_path.resolve().as_uri())
+    info = cdp.evaluate(CATALOG_JS) or {}
+    return info if isinstance(info, dict) else {}
+
+
+def check_network(cdp: CDP) -> list[dict[str, Any]]:
+    requests = cdp.drain("Network.requestWillBeSent")
+    remote = []
+    for request in requests:
+        url = str(request.get("request", {}).get("url", ""))
+        if url and not url.startswith(REMOTE_SCHEMES):
+            remote.append({"url": url[:160]})
+    return remote
+
+
+def switch_language(cdp: CDP, mode: str) -> dict[str, Any]:
+    """Activate the real visible language control and report what changed."""
+    target = cdp.evaluate(SWITCH_LANGUAGE_JS % mode)
+    if not isinstance(target, dict):
+        return {"applied": False, "reason": "language probe failed"}
+    if not target.get("applied"):
+        return target
+    cdp.click_at(float(target["x"]), float(target["y"]))
+    state = cdp.evaluate(LANGUAGE_STATE_JS) or {}
+    return {"applied": True, "state": state}
+
+
+def measure_face(cdp: CDP, face: str) -> dict[str, Any]:
+    if face != "genui":
+        cdp.evaluate(SET_FACE_JS % face)
+    return cdp.evaluate(MEASURE_JS) or {}
+
+
+def focus_audit(cdp: CDP) -> dict[str, Any]:
+    """Tab through every reachable focus stop and compare pre/post focus styles."""
+    cdp.evaluate(
+        "document.activeElement && document.activeElement.blur();"
+        "document.body.setAttribute('tabindex', '-1'); document.body.focus();"
+    )
+    candidates = cdp.evaluate(FOCUS_BASELINE_JS) or 0
+    baseline = cdp.evaluate(
+        "(() => { const map = {}; (window.__drFocusBaseline || []).forEach((entry) => { map[entry.id] = entry; }); return map; })()"
+    ) or {}
+    if not isinstance(baseline, dict):
+        baseline = {}
+    reachable = sum(1 for entry in baseline.values() if entry.get("visible"))
+    limit = max(int(reachable) + 2, 1)
+    limit = min(limit, 500)
     checked = 0
     missing: list[dict[str, Any]] = []
+    seen: set[str] = set()
     for _ in range(limit):
         for event in ("keyDown", "keyUp"):
             cdp.call("Input.dispatchKeyEvent", {
@@ -673,93 +1066,315 @@ def focus_audit(cdp: CDP, limit: int = 25) -> dict[str, Any]:
         info = cdp.evaluate(FOCUS_PROBE_JS)
         if not isinstance(info, dict):
             break
+        identifier = str(info.get("id") or "")
+        if identifier in seen:
+            # The traversal wrapped around; every reachable stop was visited.
+            break
+        seen.add(identifier)
+        entry = baseline.get(identifier)
+        if not isinstance(entry, dict):
+            continue
         checked += 1
-        if info.get("focusVisible") and not info.get("indicator"):
-            missing.append(info)
-    return {"checked": checked, "missing": missing}
+        if entry.get("baseline") == info.get("style"):
+            missing.append({
+                "tag": info.get("tag"),
+                "text": info.get("text"),
+                "focusVisible": info.get("focusVisible"),
+                "style": info.get("style"),
+            })
+    return {"candidates": int(candidates), "reachable": reachable, "checked": checked, "missing": missing}
 
 
-def verify_page(cdp: CDP, html_path: Path, width: int, mode: str, scripting: str, check_focus: bool = False) -> RunResult:
-    result = RunResult(file=str(html_path), width=width, mode=mode, scripting=scripting, measured={})
+def verify_page(
+    cdp: CDP,
+    html_path: Path,
+    width: int,
+    scripting: str,
+    catalog: dict[str, Any],
+    modes: list[str],
+    check_focus: bool = False,
+    check_print: bool = False,
+) -> list[RunResult]:
+    """Measure one (export, width, scripting) cell across every offered mode."""
+    uri = html_path.resolve().as_uri()
+    offered = available_modes(catalog, scripting)
+    skipped: dict[str, str] = {}
+    for mode in modes:
+        if mode not in offered:
+            if scripting == "off":
+                skipped[mode] = f"static export declares {catalog.get('staticMode') or 'unknown'}; no script to switch modes"
+            elif not catalog.get("hasRuntime"):
+                skipped[mode] = f"document ships no script; static export declares {catalog.get('staticMode') or 'unknown'}"
+            else:
+                skipped[mode] = f"no visible language control for {mode}"
+    measured_modes = [mode for mode in modes if mode in offered]
+    results: dict[str, RunResult] = {}
     cdp.call("Emulation.setScriptExecutionDisabled", {"value": scripting == "off"})
     cdp.call("Emulation.setDeviceMetricsOverride", {
         "width": width, "height": VIEWPORT_HEIGHT, "deviceScaleFactor": 1, "mobile": width <= 768,
     })
-    cdp.navigate(html_path.resolve().as_uri())
-    has_runtime = False
+    cdp.call("Emulation.setEmulatedMedia", {"media": ""})
+    cdp.drain()
+    cdp.navigate(uri)
+    network = check_network(cdp)
+    runtime = scripting == "on" and bool(catalog.get("hasRuntime"))
+    faces = ["genui", "read"] if runtime and catalog.get("faces") else ["genui"]
+    if not measured_modes:
+        return []
+    prose_by_mode: dict[str, list[dict[str, Any]]] = {}
     try:
-        has_runtime = bool(cdp.evaluate("document.documentElement.classList.contains('dr-js')"))
-    except RuntimeError:
-        has_runtime = False
-    try:
-        cdp.evaluate(SET_LANGUAGE_JS % mode)
-        cdp.evaluate(PREPARE_JS)
-    except RuntimeError:
-        # Scripting-disabled passes still need the exported default language
-        # mode; when DevTools evaluation is unavailable the page keeps it.
-        pass
-    faces = ["genui", "read"] if scripting == "on" else ["genui"]
-    bucket_counts: dict[str, int] = {}
-    bucket_samples: dict[str, list[dict[str, Any]]] = {}
-    try:
-        for face in faces:
-            if face == "read":
-                cdp.evaluate(SET_FACE_JS % face)
-            measured = cdp.evaluate(MEASURE_JS) or {}
-            result.measured = measured
-            for bucket, count in (measured.get("counts") or {}).items():
-                if count:
-                    bucket_counts[bucket] = bucket_counts.get(bucket, 0) + int(count)
-            for bucket, samples in (measured.get("findings") or {}).items():
-                bucket_samples.setdefault(bucket, []).extend(samples)
-        for bucket, count in bucket_counts.items():
-            if not count or bucket not in CHECK_LABELS:
+        for mode in measured_modes:
+            result = RunResult(file=str(html_path), width=width, mode=mode, scripting=scripting, measured={}, skipped=dict(skipped))
+            results[mode] = result
+            switch: dict[str, Any] = {"applied": True}
+            if scripting == "on" and catalog.get("hasRuntime") and mode in (catalog.get("languages") or []):
+                switch = switch_language(cdp, mode)
+            if not switch.get("applied"):
+                result.findings.append(Finding("language", str(html_path), width, mode, scripting, {
+                    "mode": mode, "reason": switch.get("reason", "language control not usable")}))
                 continue
-            unique: list[dict[str, Any]] = []
-            seen_samples: set[str] = set()
-            for sample in bucket_samples.get(bucket, []):
-                key = json.dumps(sample, sort_keys=True, ensure_ascii=False)
-                if key in seen_samples:
+            state = switch.get("state") or {}
+            if state.get("mode") and state["mode"] != mode:
+                result.findings.append(Finding("language", str(html_path), width, mode, scripting, {
+                    "requested": mode, "active": state.get("mode")}))
+            if state.get("pressed") is not None and mode in (catalog.get("languages") or []) and mode not in state.get("pressed", []):
+                result.findings.append(Finding("language", str(html_path), width, mode, scripting, {
+                    "requested": mode, "pressed": state.get("pressed")}))
+            if scripting == "on" and switch.get("applied"):
+                cdp.evaluate(PREPARE_JS)
+            bucket_counts: dict[str, int] = {}
+            bucket_samples: dict[str, list[dict[str, Any]]] = {}
+            last_measured: dict[str, Any] = {}
+            for face in faces:
+                measured = measure_face(cdp, face)
+                if not isinstance(measured, dict):
                     continue
-                seen_samples.add(key)
-                unique.append(sample)
-            result.findings.append(Finding(bucket, str(html_path), width, mode, scripting, {
-                "count": count, "samples": unique[:3]}))
-        result.measured["counts"] = bucket_counts
-        if check_focus:
+                last_measured = measured
+                for bucket, count in (measured.get("counts") or {}).items():
+                    if count:
+                        bucket_counts[bucket] = bucket_counts.get(bucket, 0) + int(count)
+                for bucket, samples in (measured.get("findings") or {}).items():
+                    bucket_samples.setdefault(bucket, []).extend(samples)
+            result.measured = last_measured
+            for bucket, count in bucket_counts.items():
+                if not count or bucket not in PROSE_CHECKS:
+                    continue
+                unique: list[dict[str, Any]] = []
+                seen_samples: set[str] = set()
+                for sample in bucket_samples.get(bucket, []):
+                    key = json.dumps(sample, sort_keys=True, ensure_ascii=False)
+                    if key in seen_samples:
+                        continue
+                    seen_samples.add(key)
+                    unique.append(sample)
+                result.findings.append(Finding(bucket, str(html_path), width, mode, scripting, {
+                    "count": count, "samples": unique[:3]}))
+            result.measured["counts"] = bucket_counts
+            prose_by_mode[mode] = list(last_measured.get("prose") or [])
+            if face_counts := (last_measured.get("counts") or {}).get("svgText"):
+                result.measured["svgText"] = face_counts
+        # Language honesty: the switch must change the text a reader sees.
+        check_language_transition(results, prose_by_mode, html_path, width, scripting)
+        if check_focus and scripting == "on":
+            cdp.drain()
+            cdp.navigate(uri)
             focus = focus_audit(cdp)
-            result.measured["focus"] = focus
+            first = results[measured_modes[0]]
+            first.measured["focus"] = focus
             if focus.get("missing"):
-                result.findings.append(Finding("focus", str(html_path), width, mode, "on/keyboard", {
+                first.findings.append(Finding("focus", str(html_path), width, measured_modes[0], "on/keyboard", {
                     "missing": len(focus["missing"]), "samples": focus["missing"][:3],
                     "stops": focus.get("checked"),
                 }))
-        if scripting == "on" and has_runtime:
-            nav = cdp.evaluate(NAV_JS)
-            result.nav = nav if isinstance(nav, dict) else None
-            if nav:
-                if nav.get("brokenToc"):
-                    result.findings.append(Finding("navigation", str(html_path), width, mode, "on", {
-                        "brokenToc": nav["brokenToc"]}))
-                if nav.get("afterNext") and nav.get("expectedNext") and nav["afterNext"] != nav["expectedNext"]:
-                    result.findings.append(Finding("navigation", str(html_path), width, mode, "on", {
-                        "step": "next", "got": nav["afterNext"], "want": nav["expectedNext"]}))
-                if nav.get("afterPrev") and nav.get("expectedPrev") and nav["afterPrev"] != nav["expectedPrev"]:
-                    result.findings.append(Finding("navigation", str(html_path), width, mode, "on", {
-                        "step": "previous", "got": nav["afterPrev"], "want": nav["expectedPrev"]}))
-            # Deep link: a fresh load of #<third chapter> must open that chapter.
-            chapters = (result.measured.get("chapters") or [])
-            if len(chapters) >= 3:
-                target = chapters[2]
-                cdp.navigate(f"{html_path.resolve().as_uri()}#{target}")
-                active = cdp.evaluate("document.documentElement.getAttribute('data-chapter')")
-                if active != target:
-                    result.findings.append(Finding("deeplink", str(html_path), width, mode, "on", {
-                        "hash": target, "opened": active}))
-    except RuntimeError as error:
-        result.error = str(error)
-        result.findings.append(Finding("error", str(html_path), width, mode, scripting, {"error": str(error)}))
-    return result
+        if check_print and scripting == "on":
+            cdp.drain()
+            cdp.call("Emulation.setEmulatedMedia", {"media": "print"})
+            cdp.navigate(uri)
+            probe = cdp.evaluate(PRINT_PROBE_JS) or {}
+            cdp.call("Emulation.setEmulatedMedia", {"media": ""})
+            first = results[measured_modes[0]]
+            first.measured["print"] = probe
+            if isinstance(probe, dict):
+                if probe.get("broken"):
+                    first.findings.append(Finding("printImage", str(html_path), width, measured_modes[0], "on/print", {
+                        "broken": probe["broken"], "total": probe.get("total")}))
+                hidden = int(probe.get("total") or 0) - int(probe.get("visible") or 0)
+                if probe.get("total") and hidden > 0:
+                    first.findings.append(Finding("printImage", str(html_path), width, measured_modes[0], "on/print", {
+                        "notPrintable": hidden, "total": probe["total"]}))
+        if runtime:
+            cdp.drain()
+            nav = verify_navigation(cdp, uri, html_path, width, results[measured_modes[0]], catalog)
+            results[measured_modes[0]].nav = nav
+        if network:
+            for result in results.values():
+                result.findings.append(Finding("network", str(html_path), width, result.mode, scripting, {
+                    "requests": network[:3], "count": len(network)}))
+    except Exception as error:  # CDP timeouts and page errors become findings
+        for result in results.values() or [RunResult(str(html_path), width, measured_modes[0], scripting, {})]:
+            result.error = str(error)
+            result.findings.append(Finding("error", str(html_path), width, result.mode, scripting, {"error": str(error)}))
+    for mode in measured_modes:
+        results[mode].skipped = dict(skipped)
+    return [results[mode] for mode in measured_modes]
+
+
+def check_language_transition(
+    results: dict[str, RunResult],
+    prose_by_mode: dict[str, list[dict[str, Any]]],
+    html_path: Path,
+    width: int,
+    scripting: str,
+) -> None:
+    """Compare visible prose per mode, so a no-op switch is never a pass."""
+    translated = prose_by_mode.get("translated") or []
+    original = prose_by_mode.get("original") or []
+    bilingual = prose_by_mode.get("bilingual") or []
+    original_result = results.get("original")
+    if translated and original and "translated" in results and "original" in results:
+        translated_text = " ".join(entry.get("text", "") for entry in translated)
+        original_text = " ".join(entry.get("text", "") for entry in original)
+        if translated_text and translated_text == original_text:
+            results["translated"].findings.append(Finding("language", str(html_path), width, "translated", scripting, {
+                "reason": "switching to original mode left the visible reading text unchanged",
+                "text": translated_text[:120]}))
+    if bilingual and "bilingual" in results:
+        branches = {entry.get("branch") for entry in bilingual}
+        inline = any(entry.get("inlineOriginal") for entry in bilingual)
+        if not inline and not {"translated", "original"} <= branches:
+            results["bilingual"].findings.append(Finding("language", str(html_path), width, "bilingual", scripting, {
+                "reason": "bilingual mode does not co-display the original branch",
+                "branches": sorted(branch for branch in branches if branch)}))
+    if "original" in results and original:
+        translated_only = [entry for entry in original if entry.get("branch") == "translated"]
+        if len(translated_only) == len(original):
+            original_result.findings.append(Finding("language", str(html_path), width, "original", scripting, {
+                "reason": "original mode still shows only the translated branch",
+                "text": original[0].get("text", "")[:120]}))
+    if "translated" in results and translated:
+        non_translated = [entry for entry in translated if entry.get("branch") == "original"]
+        if len(non_translated) == len(translated):
+            results["translated"].findings.append(Finding("language", str(html_path), width, "translated", scripting, {
+                "reason": "translated mode shows only the original branch", "text": translated[0].get("text", "")[:120]}))
+
+
+def verify_navigation(cdp: CDP, uri: str, html_path: Path, width: int, result: RunResult, catalog: dict[str, Any]) -> dict[str, Any]:
+    """Cold start, step-through, deep link, reload, and browser history."""
+    nav: dict[str, Any] = {"chapters": list(catalog.get("chapters") or []), "steps": [], "history": {}}
+    chapters = nav["chapters"]
+    if len(chapters) < 3:
+        nav["skipped"] = "fewer than three chapters"
+        return nav
+
+    def finding(detail: dict[str, Any]) -> None:
+        result.findings.append(Finding("navigation", str(html_path), width, result.mode, "on", detail))
+
+    def link_finding(detail: dict[str, Any]) -> None:
+        result.findings.append(Finding("deeplink", str(html_path), width, result.mode, "on", detail))
+
+    def state() -> dict[str, Any]:
+        return cdp.evaluate(NAV_STATE_JS) or {}
+
+    # Broken table-of-contents targets.
+    broken = [target for target in (catalog.get("tocLinks") or []) if target not in chapters]
+    if broken:
+        finding({"brokenToc": broken})
+
+    # Cold start on chapter one: exactly one visible chapter.
+    cdp.navigate(uri)
+    cdp.wait_for(NAV_SETTLE_JS % chapters[0], 0.8)
+    first = state()
+    if first.get("visible") != [chapters[0]]:
+        finding({"step": "cold-start", "visible": first.get("visible"), "want": [chapters[0]]})
+
+    # Step forward twice, then back twice, always through the controls that
+    # belong to the chapter the reader is currently looking at.
+    expected_forward = (chapters[1], chapters[2])
+    stepping_broken = False
+    for index, want in enumerate(expected_forward):
+        before = state()
+        center = cdp.evaluate(STEP_CENTER_JS % 1)
+        if not isinstance(center, dict) or center.get("error"):
+            finding({"step": "next", "from": before.get("visible"), "error": (center or {}).get("error", "no stepper")})
+            nav["steps"].append({"delta": 1, "from": before.get("visible"), "error": "no stepper"})
+            stepping_broken = True
+            break
+        cdp.click_at(float(center["x"]), float(center["y"]))
+        # Settle on the expected chapter *and* its keyboard focus: the runtime
+        # (or the control page) may move focus one task after the click.
+        cdp.wait_for(NAV_SETTLE_JS % want, 0.8)
+        after = state()
+        nav["steps"].append({"delta": 1, "from": before.get("visible"), "to": after.get("visible")})
+        if after.get("visible") != [want]:
+            finding({"step": "next", "from": before.get("visible"), "got": after.get("visible"), "want": [want]})
+        if want not in (after.get("toc") or []):
+            finding({"step": "next", "tocActive": after.get("toc"), "want": want})
+        if after.get("focusChapter") != want:
+            finding({"step": "next", "focus": after.get("focusChapter"), "focusTag": after.get("focusTag"), "want": want})
+        if index == 0 and after.get("root") not in (None, want):
+            finding({"step": "next", "root": after.get("root"), "want": want})
+        if after.get("visible") != [want]:
+            # The remaining steps cannot be evaluated meaningfully once the
+            # reader cannot move forward at all.
+            stepping_broken = True
+            break
+
+    for want in (() if stepping_broken else (chapters[1], chapters[0])):
+        before = state()
+        center = cdp.evaluate(STEP_CENTER_JS % -1)
+        if not isinstance(center, dict) or center.get("error"):
+            finding({"step": "previous", "from": before.get("visible"), "error": (center or {}).get("error", "no stepper")})
+            nav["steps"].append({"delta": -1, "from": before.get("visible"), "error": "no stepper"})
+            break
+        cdp.click_at(float(center["x"]), float(center["y"]))
+        cdp.wait_for(NAV_SETTLE_JS % want, 0.8)
+        after = state()
+        nav["steps"].append({"delta": -1, "from": before.get("visible"), "to": after.get("visible")})
+        if after.get("visible") != [want]:
+            finding({"step": "previous", "from": before.get("visible"), "got": after.get("visible"), "want": [want]})
+        if after.get("focusChapter") != want:
+            finding({"step": "previous", "focus": after.get("focusChapter"), "want": want})
+
+    # True cold-start deep link, in a fresh browser context.
+    target = chapters[1]
+    cdp.navigate(f"{uri}#{target}")
+    cdp.wait_for(NAV_SETTLE_JS % target, 0.8)
+    opened = state()
+    nav["history"]["coldStart"] = {"hash": target, "visible": opened.get("visible")}
+    if opened.get("visible") != [target]:
+        link_finding({"step": "cold-start", "hash": target, "visible": opened.get("visible")})
+
+    # Reload must preserve the deep-linked chapter.
+    cdp.reload()
+    cdp.wait_for(NAV_SETTLE_JS % target, 0.8)
+    reloaded = state()
+    nav["history"]["reload"] = {"hash": reloaded.get("hash"), "visible": reloaded.get("visible")}
+    if reloaded.get("visible") != [target]:
+        link_finding({"step": "reload", "hash": target, "visible": reloaded.get("visible")})
+
+    # Browser history: forward hash, back, forward.
+    third = chapters[2]
+    cdp.evaluate(f"location.hash = '#{third}'")
+    cdp.wait_for(NAV_SETTLE_JS % third, 1.5)
+    forward = state()
+    nav["history"]["forwardHash"] = {"visible": forward.get("visible")}
+    if forward.get("visible") != [third]:
+        link_finding({"step": "hash-forward", "hash": third, "visible": forward.get("visible")})
+
+    cdp.evaluate("history.back()")
+    cdp.wait_for(NAV_SETTLE_JS % target, 1.5)
+    back = state()
+    nav["history"]["back"] = {"hash": back.get("hash"), "visible": back.get("visible")}
+    if back.get("visible") != [target]:
+        link_finding({"step": "back", "hash": target, "visible": back.get("visible")})
+
+    cdp.evaluate("history.forward()")
+    cdp.wait_for(NAV_SETTLE_JS % third, 1.5)
+    again = state()
+    nav["history"]["forward"] = {"hash": again.get("hash"), "visible": again.get("visible")}
+    if again.get("visible") != [third]:
+        link_finding({"step": "forward", "hash": third, "visible": again.get("visible")})
+    return nav
 
 
 def finding_weight(finding: Finding) -> int:
@@ -812,24 +1427,56 @@ def run_verification(args: argparse.Namespace) -> int:
         return 2
     scripting_passes = ["on", "off"] if args.no_js else ["on"]
     results: list[RunResult] = []
+    coverage: list[dict[str, Any]] = []
     with Chrome(binary) as chrome:
         assert chrome.cdp is not None
         chrome.cdp.call("Page.enable")
         chrome.cdp.call("Runtime.enable")
+        # Enable network observation BEFORE the first navigation so no request
+        # can slip through unrecorded.
+        chrome.cdp.call("Network.enable")
         for path in files:
-            for width in widths:
+            catalog = catalog_document(chrome.cdp, path)
+            chrome.cdp.drain()
+            for scripting in scripting_passes:
+                offered = available_modes(catalog, scripting)
                 for mode in modes:
-                    for scripting in scripting_passes:
-                        # Keyboard focus only changes with layout, so audit it
-                        # once per (file, width) rather than per language mode.
-                        check_focus = scripting == "on" and mode == modes[0]
-                        result = verify_page(chrome.cdp, path, width, mode, scripting, check_focus)
+                    if mode not in offered:
+                        coverage.append({
+                            "file": path.name, "mode": mode, "scripting": scripting,
+                            "checked": False, "reason": (
+                                "static export only" if scripting == "off" else "no language control in document"),
+                        })
+                print(
+                    f"  {path.name} js={scripting}: modes checked={sorted(offered)} "
+                    f"skipped={sorted(set(modes) - set(offered))}",
+                    file=sys.stderr,
+                )
+            for width in widths:
+                for scripting in scripting_passes:
+                    check_focus = scripting == "on"
+                    check_print = scripting == "on"
+                    cell = verify_page(
+                        chrome.cdp, path, width, scripting, catalog, modes,
+                        check_focus=check_focus, check_print=check_print,
+                    )
+                    for result in cell:
                         results.append(result)
+                        coverage.append({
+                            "file": path.name, "mode": result.mode, "scripting": scripting,
+                            "width": width, "checked": True,
+                        })
                         status = f"{len(result.findings)} finding(s)" if result.findings else "clean"
-                        print(f"  {path.name} {width}px {mode} js={scripting}: {status}", file=sys.stderr)
+                        skipped = f" (not measured: {', '.join(sorted(result.skipped))})" if result.skipped else ""
+                        print(f"  {path.name} {width}px {result.mode} js={scripting}: {status}{skipped}", file=sys.stderr)
     total = group_counts(results)
     print(f"Browser harness: {len(files)} file(s) × {len(widths)} widths × {len(modes)} modes × {len(scripting_passes)} scripting pass(es) = {len(results)} run(s)")
     print(f"Findings: {describe(results)}")
+    unchecked = [entry for entry in coverage if not entry.get("checked")]
+    if unchecked:
+        print("Not measured (document offers no such mode): " + ", ".join(
+            f"{entry['file']}:{entry['mode']}/js={entry['scripting']}" for entry in unchecked
+        ))
     for result in results:
         for finding in result.findings:
             print(finding.line())
@@ -840,6 +1487,7 @@ def run_verification(args: argparse.Namespace) -> int:
             "modes": modes,
             "scripting": scripting_passes,
             "summary": total,
+            "modeCoverage": coverage,
             "runs": [
                 {
                     "file": result.file,
@@ -848,7 +1496,10 @@ def run_verification(args: argparse.Namespace) -> int:
                     "scripting": result.scripting,
                     "error": result.error,
                     "nav": result.nav,
+                    "skipped": result.skipped,
                     "counts": result.measured.get("counts"),
+                    "print": result.measured.get("print"),
+                    "focus": result.measured.get("focus"),
                     "findings": [
                         {"check": finding.check, "detail": finding.detail, "face": finding.scripting}
                         for finding in result.findings
@@ -869,7 +1520,7 @@ def run_verification(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------
-# Self-check (no browser required)
+# Self-check (no browser required for the unit half; real Chrome for controls)
 # ---------------------------------------------------------------------------
 
 def _unmask(payload: bytes, mask: bytes) -> bytes:
@@ -888,7 +1539,261 @@ def wcag_contrast(foreground: tuple[int, int, int], background: tuple[int, int, 
     return (high + 0.05) / (low + 0.05)
 
 
-def self_check() -> int:
+def control_png(width: int, height: int, seed: int) -> bytes:
+    """Build a small original PNG in pure Python (no Pillow, no assets)."""
+    import zlib
+
+    def chunk(tag: bytes, payload: bytes) -> bytes:
+        body = tag + payload
+        return struct.pack(">I", len(payload)) + body + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
+
+    rows = bytearray()
+    for y in range(height):
+        rows.append(0)  # filter type 0
+        for x in range(width):
+            band = (x * 5 + seed * 3) % 32
+            shade = 40 + (y * 3) % 80
+            rows += bytes((shade + band, 120 + (x % 40), 160 - band)) if (x // 8 + y // 8) % 2 else bytes((20, 40, 90))
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", header)
+        + chunk(b"IDAT", zlib.compress(bytes(rows), 9))
+        + chunk(b"IEND", b"")
+    )
+
+
+CONTROL_CSS = """
+*{box-sizing:border-box}
+html{background:#fff;color:#1a1a1a;font-family:-apple-system,system-ui,sans-serif;font-size:16px}
+body{margin:0;padding:16px}
+h1{font-size:24px;margin:0 0 12px;color:#1a1a1a}
+h2{font-size:20px;margin:0 0 8px;color:#1a1a1a}
+p{margin:0 0 12px;font-size:16px;line-height:1.6;color:#1a1a1a}
+a{color:#123a6b}
+a.nav,button{display:inline-flex;align-items:center;justify-content:center;min-width:44px;min-height:44px;
+  padding:8px 12px;font-size:16px;border:1px solid #123a6b;border-radius:8px;background:#fff;color:#123a6b}
+:focus-visible{outline:3px solid #b3261e;outline-offset:2px}
+.topbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:0 0 16px}
+.langs{display:flex;flex-wrap:wrap;gap:8px}
+article[data-chapter]{margin:0 0 24px}
+html.js article[data-chapter][hidden]{display:none}
+html.js[data-lang-mode="translated"] .dr-orig{display:none}
+html.js[data-lang-mode="original"] .dr-translated{display:none}
+img{display:block;max-width:100%;height:auto;margin:0 0 12px}
+figure{margin:0 0 12px}
+svg{display:block;width:288px;max-width:100%;height:auto}
+.chapter-nav{display:flex;gap:8px}
+@media print{article[data-chapter][hidden]{display:block !important}}
+"""
+
+CONTROL_SCRIPT = """
+(function(){
+  var d=document,root=d.documentElement;root.classList.add('js');
+  var chapters=[].slice.call(d.querySelectorAll('article[data-chapter]'));
+  var ids=chapters.map(function(c){return c.getAttribute('data-chapter');});
+  function fromHash(){var h=(location.hash||'').replace('#','');return ids.indexOf(h)>=0?h:'';}
+  function show(id,focus){
+    if(ids.indexOf(id)<0)id=ids[0];
+    root.setAttribute('data-chapter',id);
+    chapters.forEach(function(c){
+      if(c.getAttribute('data-chapter')===id){c.removeAttribute('hidden');}
+      else{c.setAttribute('hidden','');}
+    });
+    [].slice.call(d.querySelectorAll('[data-chapter-link]')).forEach(function(a){
+      if(a.getAttribute('data-chapter-link')===id){a.setAttribute('aria-current','location');}
+      else{a.removeAttribute('aria-current');}
+    });
+    if(focus){
+      var heading=chapters[ids.indexOf(id)].querySelector('h2');
+      if(heading&&heading.focus)heading.focus();
+    }
+  }
+  function lang(mode){
+    root.setAttribute('data-lang-mode',mode);
+    [].slice.call(d.querySelectorAll('[data-language]')).forEach(function(b){
+      b.setAttribute('aria-pressed',b.getAttribute('data-language')===mode?'true':'false');
+    });
+  }
+  [].slice.call(d.querySelectorAll('[data-language]')).forEach(function(b){
+    b.addEventListener('click',function(){lang(b.getAttribute('data-language'));});
+  });
+  [].slice.call(d.querySelectorAll('[data-chapter-step]')).forEach(function(b){
+    b.addEventListener('click',function(){
+      var i=ids.indexOf(root.getAttribute('data-chapter'));
+      var next=Math.max(0,Math.min(ids.length-1,i+Number(b.getAttribute('data-chapter-step'))));
+      location.hash='#'+ids[next];
+    });
+  });
+  function hashChanged(){var id=fromHash();if(id&&id!==root.getAttribute('data-chapter')){show(id,true);}else if(id){show(id,true);}}
+  window.addEventListener('hashchange',hashChanged);
+  window.addEventListener('popstate',hashChanged);
+  lang(root.getAttribute('data-lang-mode')||'translated');
+  show(fromHash()||ids[0],false);
+})();
+"""
+
+def control_chapters() -> str:
+    def chapter(index: int, title_en: str, title_zh: str, body_en: str, body_zh: str, images: int) -> str:
+        chunk = [f'<article id="c{index:02d}" data-chapter="c{index:02d}">']
+        chunk.append(f'<h2 tabindex="-1">{title_en} / {title_zh}</h2>')
+        chunk.append(f'<div class="dr-translated" lang="zh-CN"><p>{body_zh}</p></div>')
+        chunk.append(f'<div class="dr-orig" lang="en"><p>{body_en}</p></div>')
+        if index == 1:
+            # A standalone navigation link inside a list item: it is a touch
+            # target, unlike an inline link inside running prose.
+            chunk.append('<ul class="toc-list"><li><a class="nav" href="#c03">第三章</a></li></ul>')
+        for image in range(images):
+            payload = base64.b64encode(control_png(48, 32, index * 10 + image)).decode()
+            chunk.append(
+                f'<img alt="indicator table {index}-{image}" width="96" height="64" '
+                f'src="data:image/png;base64,{payload}">'
+            )
+        chunk.append(
+            '<figure class="chart"><svg viewBox="0 0 288 96" role="img" aria-label="indicator chart">'
+            '<rect x="0" y="0" width="288" height="96" fill="#f4f1ec"/>'
+            '<g font-family="sans-serif">'
+            f'<text x="16" y="30" font-size="16" fill="#1a1a1a">Series {index}</text>'
+            f'<text x="16" y="56" font-size="14" fill="#1a1a1a">Value {index * 7}</text>'
+            '<text x="16" y="80" font-size="14" fill="#1a1a1a">Unit index</text>'
+            '</g></svg></figure>'
+        )
+        chunk.append(
+            '<nav class="chapter-nav" aria-label="Chapter navigation">'
+            '<button type="button" data-chapter-step="-1">上一章</button>'
+            '<button type="button" data-chapter-step="1">下一章</button>'
+            '</nav></article>'
+        )
+        return "".join(chunk)
+
+    return "".join([
+        chapter(1, "Chapter one", "第一章",
+                "The first control chapter states a plain readable sentence.",
+                "第一章给出了一句可读的中文陈述。", 1),
+        chapter(2, "Chapter two", "第二章",
+                "The second control chapter states a second readable sentence.",
+                "第二章给出了第二句可读的中文陈述。", 1),
+        chapter(3, "Chapter three", "第三章",
+                "The third control chapter states a third readable sentence.",
+                "第三章给出了第三句可读的中文陈述。", 2),
+    ])
+
+
+def control_page(defects: str = "") -> str:
+    toc = "".join(
+        f'<a class="nav" href="#c{index:02d}" data-chapter-link="c{index:02d}">'
+        f'{"一二三"[index - 1]}</a>'
+        for index in (1, 2, 3)
+    )
+    return (
+        "<!doctype html>\n<html lang=\"zh-CN\" data-lang-mode=\"translated\">\n<head>"
+        "<meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+        "<title>Browser harness control reader</title>"
+        f"<style>{CONTROL_CSS}</style>"
+        "</head>\n<body>\n<nav class=\"topbar\" aria-label=\"Reader controls\">"
+        f"{toc}"
+        "<span class=\"langs\">"
+        "<button type=\"button\" data-language=\"translated\" aria-pressed=\"true\">中文</button>"
+        "<button type=\"button\" data-language=\"original\" aria-pressed=\"false\">EN</button>"
+        "<button type=\"button\" data-language=\"bilingual\" aria-pressed=\"false\">双语</button>"
+        "</span></nav>\n<main>\n"
+        + control_chapters()
+        + defects
+        + "\n</main>\n<script>"
+        + CONTROL_SCRIPT
+        + "</script>\n</body>\n</html>\n"
+    )
+
+
+def negative_control_page() -> str:
+    """The audit's negative control: known-bad shapes that must all be found."""
+    payload = base64.b64encode(control_png(24, 24, 99)).decode()
+    defects = (
+        '<section class="defects">'
+        # 1. 8px body text.
+        '<p style="font-size:8px">Microscopic footnote text cannot be read.</p>'
+        # 2. white-on-white-ish text at opacity 0.2.
+        '<p style="font-size:16px;color:#fefefe;opacity:0.2">Almost invisible paragraph text.</p>'
+        # 3. a label drawn past the SVG's 308px screen right edge (318px).
+        '<svg viewBox="0 0 308 88" style="width:308px;height:88px" role="img" aria-label="clipped label">'
+        '<rect x="0" y="0" width="308" height="88" fill="#f4f1ec"/>'
+        '<text x="318" y="44" font-size="16" fill="#1a1a1a">Label past the right edge</text>'
+        '</svg>'
+        # 4. two SVG labels overlapping by roughly 29x18 screen pixels.
+        '<svg viewBox="0 0 308 88" style="width:308px;height:88px" role="img" aria-label="overlapping labels">'
+        '<rect x="0" y="0" width="308" height="88" fill="#f4f1ec"/>'
+        '<text x="20" y="44" font-size="18" fill="#1a1a1a">Alpha</text>'
+        '<text x="49" y="46" font-size="18" fill="#1a1a1a">Beta</text>'
+        '</svg>'
+        f'<img alt="negative control indicator" width="48" height="32" src="data:image/png;base64,{payload}">'
+        # 5. a standalone list link that is too small to be a touch target.
+        '<ul class="toc-list"><li><a href="#c01" style="font-size:13px;line-height:1.2">Small list link</a></li></ul>'
+        '</section>'
+    )
+    return control_page(defects)
+
+
+def _run_cli(argv: list[str]) -> tuple[int, str]:
+    completed = subprocess.run(
+        [sys.executable, str(Path(__file__).resolve()), *argv],
+        capture_output=True, text=True,
+    )
+    return completed.returncode, completed.stdout + completed.stderr
+
+
+def browser_controls(binary: str) -> list[str]:
+    """Real Chrome positive/negative controls proving the checks discriminate."""
+    failures: list[str] = []
+    with tempfile.TemporaryDirectory(prefix="deepread-controls-") as work:
+        workdir = Path(work)
+        good = workdir / "positive-control.html"
+        bad = workdir / "negative-control.html"
+        good.write_text(control_page(), encoding="utf-8")
+        bad.write_text(negative_control_page(), encoding="utf-8")
+        good_json = workdir / "positive.json"
+        bad_json = workdir / "negative.json"
+
+        code, output = _run_cli([
+            "--html", str(good),
+            "--widths", ",".join(str(width) for width in WIDTHS),
+            "--modes", ",".join(MODES),
+            "--no-js", "--strict", "--chrome", binary, "--json", str(good_json),
+        ])
+        if code != 0:
+            failures.append(f"positive control must pass --strict with 0 findings (exit {code})\n{output}")
+        else:
+            report = json.loads(good_json.read_text(encoding="utf-8"))
+            if report.get("summary"):
+                failures.append(f"positive control reported findings: {report['summary']}")
+            checked = {(entry["file"], entry["mode"], entry["scripting"]) for entry in report.get("modeCoverage", []) if entry.get("checked")}
+            for mode in MODES:
+                if (good.name, mode, "on") not in checked:
+                    failures.append(f"positive control never measured mode {mode} with scripting")
+            if (good.name, "translated", "off") not in checked:
+                failures.append("positive control never measured its static no-js mode")
+            runs = report.get("runs", [])
+            if not any(isinstance(run.get("nav"), dict) and run["nav"].get("steps") for run in runs):
+                failures.append("positive control did not exercise chapter stepping")
+            if not any(run.get("print", {}).get("visible") == 4 for run in runs if run.get("print")):
+                failures.append("positive control print check did not confirm four printable images")
+
+        code, output = _run_cli([
+            "--html", str(bad), "--widths", "390", "--modes", "translated",
+            "--strict", "--chrome", binary, "--json", str(bad_json),
+        ])
+        if code == 0:
+            failures.append(f"negative control must fail --strict (exit 0)\n{output}")
+        report = {}
+        if bad_json.exists():
+            report = json.loads(bad_json.read_text(encoding="utf-8"))
+        found = set((report.get("summary") or {}).keys())
+        for required in ("smallText", "contrast", "svgOutside", "svgOverlap", "touch"):
+            if required not in found:
+                failures.append(f"negative control did not report {required} (reported {sorted(found)})")
+    return failures
+
+
+def self_check(run_browser_controls: bool = False, binary: str | None = None) -> int:
     failures: list[str] = []
     payload = b'{"id":1,"method":"Runtime.enable"}'
     mask = bytes([0x12, 0x34, 0x56, 0x78])
@@ -905,16 +1810,52 @@ def self_check() -> int:
         failures.append("width matrix is incomplete")
     if set(MODES) != {"translated", "original", "bilingual"}:
         failures.append("language mode matrix is incomplete")
-    if "duplicateIds" not in MEASURE_JS or "svgOverlap" not in MEASURE_JS:
-        failures.append("measurement script lost a required check")
+    measurement = MEASURE_JS + PRINT_PROBE_JS
+    for required in ("duplicateIds", "svgOverlap", "svgOutside", "childNodes", "opacity", "print"):
+        if required not in measurement:
+            failures.append(f"measurement script lost a required check: {required}")
+    if "history.back()" not in inspect_source(verify_navigation):
+        failures.append("deep-link check lost browser history assertions")
+    if "Network.requestWillBeSent" not in inspect_source(check_network):
+        failures.append("offline isolation no longer records network requests")
     if (MIN_FONT_PX, MIN_TOUCH_PX) != (12.0, 44.0):
         failures.append("minimum font/touch thresholds drifted from ADR 0008 §11")
+    negative = negative_control_page()
+    for marker in ("font-size:8px", "opacity:0.2", 'x="318"', 'x="49"', "Small list link"):
+        if marker not in negative:
+            failures.append(f"negative control lost its {marker} defect")
+    if control_page().count('data-chapter-step') < 6:
+        failures.append("positive control lost its per-chapter steppers")
     if failures:
         for failure in failures:
             print(f"self-check failed: {failure}", file=sys.stderr)
         return 1
-    print("verify_browser self-check passed (websocket framing, WCAG contrast, matrix, measurement script)")
+    print("verify_browser self-check passed (websocket framing, WCAG contrast, matrix, measurement script, controls)")
+    if not run_browser_controls:
+        print("verify_browser self-check: browser controls not requested (use --self-check with Chrome installed)")
+        return 0
+    if not binary:
+        print(
+            "verify_browser self-check: SKIP browser controls — no Chrome/Chromium found.",
+            file=sys.stderr,
+        )
+        return 0
+    control_failures = browser_controls(binary)
+    if control_failures:
+        for failure in control_failures:
+            print(f"self-check failed: {failure}", file=sys.stderr)
+        return 1
+    print("verify_browser self-check passed (real Chrome positive control: 0 findings; negative control: every required defect found)")
     return 0
+
+
+def inspect_source(function: Any) -> str:
+    import inspect
+
+    try:
+        return inspect.getsource(function)
+    except (OSError, TypeError):
+        return ""
 
 
 # ---------------------------------------------------------------------------
@@ -931,10 +1872,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", default="", help="write a machine-readable report")
     parser.add_argument("--chrome", default="", help="explicit Chrome/Chromium binary")
     parser.add_argument("--require-browser", action="store_true", help="exit 2 instead of skipping when no Chrome is installed")
-    parser.add_argument("--self-check", action="store_true", help="validate harness internals without a browser")
+    parser.add_argument("--self-check", action="store_true", help="validate harness internals; runs real Chrome controls when a browser is available")
     args = parser.parse_args(argv)
     if args.self_check:
-        return self_check()
+        binary = find_chrome(args.chrome)
+        if args.require_browser and not binary:
+            print(
+                "verify_browser: --require-browser and no Chrome/Chromium found; "
+                "refusing to skip the positive/negative controls.",
+                file=sys.stderr,
+            )
+            return 2
+        return self_check(run_browser_controls=True, binary=binary)
     if not args.html:
         parser.error("at least one --html file is required (or use --self-check)")
     return run_verification(args)

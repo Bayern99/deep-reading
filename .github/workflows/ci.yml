@@ -36,19 +36,55 @@ jobs:
       - name: Distribution check
         run: python3 scripts/check_distribution.py
 
-      - name: Browser harness self-check (no browser required)
+      - name: Browser harness self-check (unit half, no browser required)
         run: python3 scripts/verify_browser.py --self-check
 
-      - name: Browser acceptance report (non-blocking until #30-#34 land)
-        continue-on-error: true
+      - name: Cross-build static binaries
+        run: make cross-build
+
+  browser:
+    # Headless Chrome acceptance matrix. The runner image ships Chrome; the
+    # harness still fails loudly if it cannot find it (--require-browser).
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Harness positive/negative controls (real Chrome)
+        run: python3 scripts/verify_browser.py --self-check --require-browser
+
+      - name: Generate synthetic fixtures
+        # No continue-on-error: a generator error must fail the job instead of
+        # leaving the harness to measure nothing.
+        run: go run ./internal/testkit/synthbook -o "$RUNNER_TEMP/deepread-synth"
+
+      - name: Browser acceptance report
+        # Baseline product defects (#21-#27) are reported, not hidden: the run
+        # stays non-strict until the fixing slices land. Harness crashes, CDP
+        # errors, and remote requests still exit non-zero, so this step fails on
+        # infrastructure faults while publishing the defect report.
         run: |
-          go run ./internal/testkit/synthbook -o "$RUNNER_TEMP/deepread-synth"
           python3 scripts/verify_browser.py \
             --html "$RUNNER_TEMP/deepread-synth/export/translated.html" \
             --html "$RUNNER_TEMP/deepread-synth/export/original.html" \
             --html "$RUNNER_TEMP/deepread-synth/export/bilingual.html" \
             --html "$RUNNER_TEMP/deepread-synth/export/nojs.html" \
-            --no-js --json "$RUNNER_TEMP/browser-report.json"
+            --no-js --require-browser --json "$RUNNER_TEMP/browser-report.json"
 
-      - name: Cross-build static binaries
-        run: make cross-build
+      - name: Upload browser report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-report
+          path: ${{ runner.temp }}/browser-report.json
+          if-no-files-found: error

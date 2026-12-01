@@ -7,9 +7,21 @@ package export
 // characterize still-unfixed defects must NOT fail `go test ./...`: before
 // #30–#34 land, a reproduced defect is a recorded observation, not a build
 // break. The suite therefore asserts fixture integrity and registry metadata
-// strictly, and reports the reader-visible state as confirmed/reproduced/passing
-// counters. The fixing slices flip each case to passing by changing the
-// observed behaviour, never by deleting the case.
+// strictly, reports the reader-visible state as confirmed/reproduced/passing
+// counters, and locks the exact set of cases allowed to pass today so a
+// regression on a passing case fails `go test` immediately.
+//
+// Two structural rules keep the registry honest as the fixing slices land:
+//
+//   - Inputs a strict gate is expected to reject (banned key-value tables, a
+//     stale clean rule, an unconfirmed large book, a stale citation with no
+//     module) live in their own minimal fixtures, never in the shared book, so
+//     one future rejection cannot abort the other cases. Each asserts the exact
+//     error code it expects (`GENERIC_KV_TABLE`, `STALE_CLEAN_RULE`,
+//     `UNCONFIRMED_SCOPE`).
+//   - Geometry, citation, caveat, and calculation assertions read the exported
+//     HTML (or the exported SVG's own `viewBox` and `<text>` values) instead of
+//     hard-coded constants, so a fixture edit cannot leave a check vacuous.
 
 import (
 	"errors"
@@ -17,11 +29,14 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"unicode"
 
 	"deepread/internal/bundle"
+	"deepread/internal/ingest"
 	"deepread/internal/testkit"
 	"deepread/internal/view"
 )
@@ -33,6 +48,19 @@ const (
 	variantNoJS       = "nojs"
 )
 
+// Strict-gate error codes the isolated rejection fixtures expect.
+const (
+	codeGenericKVTable   = "GENERIC_KV_TABLE"
+	codeStaleCleanRule   = "STALE_CLEAN_RULE"
+	codeUnconfirmedScope = "UNCONFIRMED_SCOPE"
+	codeUnboundClaim     = "UNBOUND_CLAIM"
+)
+
+type variantSpec struct {
+	mode string
+	noJS bool
+}
+
 type synthBook struct {
 	fixture *testkit.Fixture
 	html    map[string]string
@@ -40,31 +68,44 @@ type synthBook struct {
 
 func newSynthBook(t *testing.T) *synthBook {
 	t.Helper()
-	dir := t.TempDir()
-	fixture, err := testkit.BuildBook(dir)
+	fixture, err := testkit.BuildBook(t.TempDir())
 	if err != nil {
 		t.Fatalf("build synthetic book: %v", err)
 	}
+	return exportBook(t, fixture, map[string]variantSpec{
+		variantTranslated: {mode: bundle.ReadModeTranslated},
+		variantOriginal:   {mode: bundle.ReadModeOriginal},
+		variantBilingual:  {mode: bundle.ReadModeBilingual},
+		variantNoJS:       {mode: bundle.ReadModeTranslated, noJS: true},
+	})
+}
+
+// newMiniBook materializes an isolated fixture and exports only the variants a
+// case needs.
+func newMiniBook(t *testing.T, title string, specs []testkit.ChapterSpec, variants map[string]variantSpec) *synthBook {
+	t.Helper()
+	fixture, err := testkit.BuildMiniBook(t.TempDir(), title, specs)
+	if err != nil {
+		t.Fatalf("build mini fixture %q: %v", title, err)
+	}
+	return exportBook(t, fixture, variants)
+}
+
+func exportBook(t *testing.T, fixture *testkit.Fixture, variants map[string]variantSpec) *synthBook {
+	t.Helper()
 	book := &synthBook{fixture: fixture, html: map[string]string{}}
-	for _, variant := range []struct {
-		name string
-		mode string
-		noJS bool
-	}{
-		{variantTranslated, bundle.ReadModeTranslated, false},
-		{variantOriginal, bundle.ReadModeOriginal, false},
-		{variantBilingual, bundle.ReadModeBilingual, false},
-		{variantNoJS, bundle.ReadModeTranslated, true},
-	} {
-		path := filepath.Join(dir, "export-"+variant.name+".html")
-		if _, err := ExportBook(fixture.BookDir, nil, path, ExportOptions{Mode: variant.mode, NoJS: variant.noJS, Lang: "zh-CN"}); err != nil {
-			t.Fatalf("export %s synthetic book: %v", variant.name, err)
+	for name, variant := range variants {
+		path := filepath.Join(t.TempDir(), "export-"+name+".html")
+		if _, err := ExportBook(fixture.BookDir, nil, path, ExportOptions{
+			Mode: variant.mode, NoJS: variant.noJS, Lang: "zh-CN",
+		}); err != nil {
+			t.Fatalf("export %s synthetic book: %v", name, err)
 		}
 		data, err := os.ReadFile(path)
 		if err != nil {
-			t.Fatalf("read %s export: %v", variant.name, err)
+			t.Fatalf("read %s export: %v", name, err)
 		}
-		book.html[variant.name] = string(data)
+		book.html[name] = string(data)
 	}
 	return book
 }
@@ -147,17 +188,288 @@ func duplicateSummary(duplicates map[string]int) string {
 	for id := range duplicates {
 		ids = append(ids, fmt.Sprintf("%s×%d", id, duplicates[id]))
 	}
+	sort.Strings(ids)
 	return "duplicate ids: " + strings.Join(ids, ", ")
 }
 
-// steppingTarget mirrors runtimeJS chapter stepping on the current baseline: a
+// ---------------------------------------------------------------------------
+// Reader-visible HTML probes
+// ---------------------------------------------------------------------------
+
+// moduleSection returns one rendered module section by its statement name.
+func moduleSection(chapter, prefix, name string) (string, bool) {
+	idAt := strings.Index(chapter, fmt.Sprintf(`id="%s-g-%s"`, prefix, name))
+	if idAt < 0 {
+		return "", false
+	}
+	open := strings.LastIndex(chapter[:idAt], "<section")
+	if open < 0 {
+		return "", false
+	}
+	end := strings.Index(chapter[idAt:], "</section>")
+	if end < 0 {
+		return "", false
+	}
+	return chapter[open : idAt+end], true
+}
+
+func mustModule(t *testing.T, chapter, prefix, name string) string {
+	t.Helper()
+	module, ok := moduleSection(chapter, prefix, name)
+	if !ok {
+		t.Fatalf("chapter has no module %s-g-%s", prefix, name)
+	}
+	return module
+}
+
+var (
+	legendGroupRE = regexp.MustCompile(`(?s)<g class="dr-chart-legend">(.*?)</g>`)
+	svgTextTagRE  = regexp.MustCompile(`(?s)<text([^>]*)>(.*?)</text>`)
+	tagRE         = regexp.MustCompile(`(?s)<[^>]+>`)
+	attrRE        = func(name string) *regexp.Regexp {
+		return regexp.MustCompile(`\b` + name + `="([^"]*)"`)
+	}
+	popoverRE = regexp.MustCompile(`(?s)<span class="dr-source-popover"[^>]*>(.*?)</span>`)
+	detailsRE = regexp.MustCompile(`(?s)<details.*?</details>`)
+)
+
+func attrValue(raw, name string) string {
+	match := attrRE(name).FindStringSubmatch(raw)
+	if len(match) < 2 {
+		return ""
+	}
+	return match[1]
+}
+
+func plainText(raw string) string {
+	return strings.Join(strings.Fields(tagRE.ReplaceAllString(raw, " ")), " ")
+}
+
+// chartLegendLabels returns the legend text of one exported chart.
+func chartLegendLabels(module string) []string {
+	match := legendGroupRE.FindStringSubmatch(module)
+	if len(match) < 2 {
+		return nil
+	}
+	labels := []string{}
+	for _, text := range svgTextTagRE.FindAllStringSubmatch(match[1], -1) {
+		labels = append(labels, plainText(text[2]))
+	}
+	return labels
+}
+
+// svgFigure is one exported `<svg>` reduced to what a geometry check needs: its
+// own declared viewBox and the numbers its `<text>` elements actually carry.
+type svgFigure struct {
+	ViewBox []float64
+	Labels  []svgLabel
+}
+
+type svgLabel struct {
+	X        float64
+	Y        float64
+	FontSize float64
+	Text     string
+}
+
+func parseSVG(module string) (svgFigure, bool) {
+	start := strings.Index(module, "<svg")
+	if start < 0 {
+		return svgFigure{}, false
+	}
+	end := strings.Index(module[start:], "</svg>")
+	if end < 0 {
+		return svgFigure{}, false
+	}
+	tagEnd := strings.Index(module[start:], ">")
+	if tagEnd < 0 {
+		return svgFigure{}, false
+	}
+	tag := module[start : start+tagEnd]
+	figure := svgFigure{}
+	for _, field := range strings.Fields(attrValue(tag, "viewBox")) {
+		value, err := strconv.ParseFloat(field, 64)
+		if err != nil {
+			return svgFigure{}, false
+		}
+		figure.ViewBox = append(figure.ViewBox, value)
+	}
+	for _, text := range svgTextTagRE.FindAllStringSubmatch(module[start:start+end], -1) {
+		label := svgLabel{Text: plainText(text[2])}
+		label.X, _ = strconv.ParseFloat(attrValue(text[1], "x"), 64)
+		label.Y, _ = strconv.ParseFloat(attrValue(text[1], "y"), 64)
+		label.FontSize, _ = strconv.ParseFloat(attrValue(text[1], "font-size"), 64)
+		figure.Labels = append(figure.Labels, label)
+	}
+	if len(figure.ViewBox) != 4 {
+		return svgFigure{}, false
+	}
+	return figure, true
+}
+
+// defaultVisibleText strips everything a reader must open or hover to see: a
+// caveat that only lives inside a preview popover or a collapsed disclosure is
+// not on the default reading path (ADR 0008 §8).
+func defaultVisibleText(module string) string {
+	stripped := popoverRE.ReplaceAllString(module, " ")
+	stripped = detailsRE.ReplaceAllString(stripped, " ")
+	return plainText(stripped)
+}
+
+// staticDeadLinks returns `href="#target"` links whose target id does not exist
+// in the same document. It is the no-JS check: with scripting disabled nothing
+// can repair a dead anchor at read time.
+var staticHrefRE = regexp.MustCompile(`href="#([^"]+)"`)
+
+func staticDeadLinks(doc string) []string {
+	ids := map[string]bool{}
+	for _, match := range htmlIDRE.FindAllStringSubmatch(doc, -1) {
+		ids[match[1]] = true
+	}
+	dead := []string{}
+	seen := map[string]bool{}
+	for _, match := range staticHrefRE.FindAllStringSubmatch(doc, -1) {
+		target := match[1]
+		if ids[target] || seen[target] || strings.HasPrefix(target, "dr-") {
+			continue
+		}
+		seen[target] = true
+		dead = append(dead, target)
+	}
+	sort.Strings(dead)
+	return dead
+}
+
+// componentMarkers classifies the reader-visible component of a module. The
+// order is canonical so a fingerprint is stable across renders.
+var componentMarkers = []struct {
+	kind   string
+	marker string
+}{
+	{"chart", `class="dr-chart `},
+	{"image", `class="dr-image"`},
+	{"list", `class="dr-list `},
+	{"popover", `class="dr-popover"`},
+	{"quote", `class="dr-quote"`},
+	{"svg", `class="dr-svg"`},
+	{"table", `class="dr-table`},
+	{"text", `class="dr-text `},
+	{"title", `class="dr-title`},
+}
+
+// moduleComponents returns the sorted component kinds inside one module.
+func moduleComponents(module string) []string {
+	kinds := []string{}
+	for _, marker := range componentMarkers {
+		if strings.Contains(module, marker.marker) {
+			kinds = append(kinds, marker.kind)
+		}
+	}
+	return kinds
+}
+
+// chapterSkeleton renders one chapter's module-by-module component fingerprint.
+// It reads the export, so two chapters share a fingerprint only if the reader
+// actually receives the same skeleton.
+func chapterSkeleton(chapter, prefix string) []string {
+	modules := []string{}
+	rest := chapter
+	for {
+		marker := fmt.Sprintf(`<section id="%s-g-`, prefix)
+		start := strings.Index(rest, marker)
+		if start < 0 {
+			break
+		}
+		open := start
+		end := strings.Index(rest[start:], "</section>")
+		if end < 0 {
+			modules = append(modules, rest[open:])
+			break
+		}
+		modules = append(modules, rest[open:start+end])
+		rest = rest[start+end+len("</section>"):]
+	}
+	fingerprint := make([]string, 0, len(modules))
+	for _, module := range modules {
+		fingerprint = append(fingerprint, strings.Join(moduleComponents(module), "+"))
+	}
+	return fingerprint
+}
+
+// identicalSkeletonPairs returns the chapter prefixes whose skeleton repeats.
+func identicalSkeletonPairs(prefixes []string, skeletons map[string][]string) [][2]string {
+	pairs := [][2]string{}
+	for i := 0; i < len(prefixes); i++ {
+		for j := i + 1; j < len(prefixes); j++ {
+			if len(skeletons[prefixes[i]]) == 0 || len(skeletons[prefixes[j]]) == 0 {
+				continue
+			}
+			if strings.Join(skeletons[prefixes[i]], "|") == strings.Join(skeletons[prefixes[j]], "|") {
+				pairs = append(pairs, [2]string{prefixes[i], prefixes[j]})
+			}
+		}
+	}
+	return pairs
+}
+
+func chapterPrefixes(fixture *testkit.Fixture) []string {
+	prefixes := make([]string, 0, len(fixture.Chapters))
+	for _, chapter := range fixture.Chapters {
+		prefixes = append(prefixes, chapter.Prefix)
+	}
+	return prefixes
+}
+
+func prefixOf(book *synthBook, slug string) string {
+	chapter, err := book.fixture.Chapter(slug)
+	if err != nil {
+		return ""
+	}
+	return chapter.Prefix
+}
+
+func citedBlockIDs(fixture *testkit.Fixture, slug string, texts ...string) ([]string, error) {
+	ids := make([]string, 0, len(texts))
+	for _, text := range texts {
+		id, err := fixture.BlockID(slug, text)
+		if err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, nil
+}
+
+// structuredCode extracts the machine-readable code of a rejection so a case
+// can assert the exact gate it expects, not just "some error".
+func structuredCode(err error) string {
+	if err == nil {
+		return "none"
+	}
+	var validation *view.ValidationError
+	if errors.As(err, &validation) {
+		return validation.Code
+	}
+	var coded interface{ ErrorCode() string }
+	if errors.As(err, &coded) {
+		return coded.ErrorCode()
+	}
+	text := err.Error()
+	if index := strings.Index(text, ":"); index > 0 {
+		head := text[:index]
+		if head == strings.ToUpper(head) && !strings.ContainsAny(head, " \t") && len(head) > 3 {
+			return head
+		}
+	}
+	return "none"
+}
+
+// steppingTarget models the chapter stepping this commit actually ships: a
 // chapter() call writes the active id onto <html data-chapter>, and the step
 // handler enumerates every [data-chapter] node, so the root element is always
 // element 0 and findIndex() returns 0 no matter which chapter is active.
 func steppingTarget(chapters []string, active string, delta int) string {
 	nodes := append([]string{"<html>"}, chapters...)
-	// chapter(active) has just written the id onto <html>, so the first node
-	// matching "active" is always the root at index 0.
 	current := 0
 	target := current + delta
 	if target < 0 {
@@ -173,6 +485,26 @@ func steppingTarget(chapters []string, active string, delta int) string {
 		return active
 	}
 	return nodes[target]
+}
+
+// expectedStep is the behaviour the reader expects: exactly one chapter each
+// way, clamped at the ends.
+func expectedStep(chapters []string, active string, delta int) string {
+	index := 0
+	for position, chapter := range chapters {
+		if chapter == active {
+			index = position
+			break
+		}
+	}
+	index += delta
+	if index < 0 {
+		index = 0
+	}
+	if index >= len(chapters) {
+		index = len(chapters) - 1
+	}
+	return chapters[index]
 }
 
 func strictValidationError(t *testing.T, docPath string) error {
@@ -199,13 +531,92 @@ func strictValidationError(t *testing.T, docPath string) error {
 	return err
 }
 
-func validationCode(err error) string {
-	var validation *view.ValidationError
-	if errors.As(err, &validation) {
-		return validation.Code
-	}
-	return "none"
+func validationCode(err error) string { return structuredCode(err) }
+
+var (
+	renderedTableRE = regexp.MustCompile(`(?s)<table class="dr-table">(.*?)</table>`)
+	tableHeaderRE   = regexp.MustCompile(`(?s)<th[^>]*>(.*?)</th>`)
+	headerTagRE     = regexp.MustCompile(`<[^>]+>`)
+)
+
+// bannedKVPairs mirrors the validator's GENERIC_KV_TABLE list so a published
+// table can be classified without trusting the module that produced it.
+var bannedKVPairs = map[string]bool{
+	"指标|数值": true, "项目|事实": true, "项目|数值": true, "对象|事实": true,
+	"案例|事实": true, "项目|原文事实": true, "metric|value": true, "item|fact": true,
+	"key|value": true, "fact|detail": true, "indicator|value": true,
 }
+
+func normalizeHeader(raw string) string {
+	raw = strings.ToLower(headerTagRE.ReplaceAllString(raw, ""))
+	var out strings.Builder
+	for _, r := range raw {
+		if unicode.IsSpace(r) || unicode.IsPunct(r) {
+			continue
+		}
+		out.WriteRune(r)
+	}
+	return out.String()
+}
+
+// bannedKVTableCount counts published two-column key-value tables whose only
+// visual is a banned generic pair.
+func bannedKVTableCount(doc string) int {
+	count := 0
+	for _, table := range renderedTableRE.FindAllStringSubmatch(doc, -1) {
+		headers := tableHeaderRE.FindAllStringSubmatch(table[1], -1)
+		if len(headers) != 2 {
+			continue
+		}
+		if bannedKVPairs[normalizeHeader(headers[0][1])+"|"+normalizeHeader(headers[1][1])] {
+			count++
+		}
+	}
+	return count
+}
+
+// fundingDimensions are the comparison dimensions a shared axis must match. A
+// legend that mixes two of them is an incomparable shared axis (`c80`).
+var fundingDimensions = []struct {
+	name    string
+	markers []string
+}{
+	{"pledge", []string{"承诺", "pledge", "promised"}},
+	{"valuation", []string{"估值", "valuation"}},
+	{"spend", []string{"支出", "花费", "spend"}},
+}
+
+// sharedIncomparableAxis returns the distinct dimensions a single chart plots.
+func sharedIncomparableAxis(module string) []string {
+	found := map[string]bool{}
+	for _, label := range chartLegendLabels(module) {
+		lower := strings.ToLower(label)
+		for _, dimension := range fundingDimensions {
+			for _, marker := range dimension.markers {
+				if strings.Contains(lower, marker) {
+					found[dimension.name] = true
+				}
+			}
+		}
+	}
+	dimensions := make([]string, 0, len(found))
+	for name := range found {
+		dimensions = append(dimensions, name)
+	}
+	sort.Strings(dimensions)
+	return dimensions
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+// ---------------------------------------------------------------------------
+// Registry
+// ---------------------------------------------------------------------------
 
 // counterexamples returns the registered #21–#27 failure shapes.
 func counterexamples(t *testing.T, book *synthBook) []testkit.Counterexample {
@@ -273,18 +684,41 @@ func counterexamples(t *testing.T, book *synthBook) []testkit.Counterexample {
 		{
 			ID: "CX-21-05", Issue: "#21", Class: "reader-navigation",
 			Trigger:  "open chapter two, then press next chapter (and previous from chapter three)",
-			Expected: "next/previous move exactly one chapter and the initial URL hash selects its chapter",
+			Expected: "next/previous move exactly one chapter each way, controls belong to the visible chapter, and the URL hash selects its chapter",
 			Run: func() (testkit.Outcome, error) {
 				chapters := chapterPrefixes(book.fixture)
 				second, third := chapters[1], chapters[2]
-				nextFromTwo := steppingTarget(chapters, second, 1)
-				prevFromThree := steppingTarget(chapters, third, -1)
+				// True expectations: one chapter each way, never id[0].
+				wantNextFromTwo := expectedStep(chapters, second, 1)
+				wantPrevFromThree := expectedStep(chapters, third, -1)
+				gotNextFromTwo := steppingTarget(chapters, second, 1)
+				gotPrevFromThree := steppingTarget(chapters, third, -1)
 				hashRestore := strings.Contains(runtimeJS, "hashchange") || strings.Contains(runtimeJS, "popstate")
 				rootCounted := strings.Contains(runtimeJS, `root.setAttribute('data-chapter'`) && strings.Contains(runtimeJS, `all('[data-chapter]')`)
-				reproduced := rootCounted && !hashRestore && nextFromTwo != third
-				detail := fmt.Sprintf("next(%s)=%s want %s; prev(%s)=%s want %s; hash/history restore=%v; root counted=%v",
-					second, nextFromTwo, third, third, prevFromThree, second, hashRestore, rootCounted)
-				return testkit.Outcome{Reproduced: reproduced, Passing: !rootCounted && hashRestore, Detail: detail}, nil
+				// Controls must sit inside the chapter they navigate.
+				scoped := 0
+				for _, prefix := range chapters {
+					chapter, found := book.chapter(variantTranslated, prefix)
+					if !found {
+						return testkit.Outcome{}, fmt.Errorf("no chapter %s in translated export", prefix)
+					}
+					if strings.Contains(chapter, `class="dr-chapter-nav"`) &&
+						strings.Contains(chapter, `data-chapter-step="1"`) &&
+						strings.Contains(chapter, `data-chapter-step="-1"`) {
+						scoped++
+					}
+				}
+				reproduced := (!hashRestore || gotNextFromTwo != wantNextFromTwo || gotPrevFromThree != wantPrevFromThree)
+				passing := hashRestore && !rootCounted &&
+					gotNextFromTwo == wantNextFromTwo && gotPrevFromThree == wantPrevFromThree &&
+					scoped == len(chapters)
+				detail := fmt.Sprintf(
+					"next(%s)=%s want %s; prev(%s)=%s want %s; hash/history restore=%v; root counted=%v; per-chapter controls=%d/%d",
+					second, gotNextFromTwo, wantNextFromTwo,
+					third, gotPrevFromThree, wantPrevFromThree,
+					hashRestore, rootCounted, scoped, len(chapters),
+				)
+				return testkit.Outcome{Reproduced: reproduced, Passing: passing, Detail: detail}, nil
 			},
 		},
 		{
@@ -303,25 +737,59 @@ func counterexamples(t *testing.T, book *synthBook) []testkit.Counterexample {
 		{
 			ID: "CX-21-07", Issue: "#21", Class: "no-js-degradation",
 			Trigger:  "export with --no-js and open the file offline",
-			Expected: "all content, images, and evidence stay readable with ordinary links and disclosure controls",
+			Expected: "all content, images, and evidence stay readable with ordinary links and disclosure controls, and every static evidence link resolves",
 			Run: func() (testkit.Outcome, error) {
 				doc := book.html[variantNoJS]
 				chapters := strings.Count(doc, `data-chapter="c`)
 				noScript := !strings.Contains(doc, "<script")
-				prose := strings.Contains(doc, "In March 2024 the riverside observatory") &&
-					strings.Contains(doc, "Four indicator tables copied from the synthetic source.")
-				passing := noScript && chapters == 7 && prose
+				prose := strings.Contains(doc, "2024 年 3 月，河畔观测站作为志愿团体成立。") &&
+					strings.Contains(doc, "四张来自合成来源的指标表。")
+				dead := staticDeadLinks(doc)
+				passing := noScript && chapters == 7 && prose && len(dead) == 0
 				return testkit.Outcome{
 					Reproduced: !passing,
 					Passing:    passing,
-					Detail:     fmt.Sprintf("script-free=%v chapters=%d prose=%v", noScript, chapters, prose),
+					Detail: fmt.Sprintf("script-free=%v chapters=%d prose=%v dead static links=%d %v",
+						noScript, chapters, prose, len(dead), dead),
 				}, nil
+			},
+		},
+		{
+			ID: "CX-21-08", Issue: "#21", Class: "chapter-structure",
+			Trigger:  "ingest a synthetic EPUB whose indicator chapter carries four PNG tables, then export it",
+			Expected: "every source indicator image reaches the delivery as a readable, printable inline image",
+			Run: func() (testkit.Outcome, error) {
+				root := t.TempDir()
+				epubPath, err := testkit.BuildIndicatorEPUB(root)
+				if err != nil {
+					return testkit.Outcome{}, fmt.Errorf("build synthetic indicator EPUB: %w", err)
+				}
+				ingested, err := ingest.Ingest(epubPath, filepath.Join(root, "book"), ingest.Options{})
+				if err != nil {
+					return testkit.Outcome{}, fmt.Errorf("ingest synthetic indicator EPUB: %w", err)
+				}
+				outPath := filepath.Join(root, "indicator-export.html")
+				if _, err := ExportBook(ingested.OutDir, nil, outPath, ExportOptions{Mode: bundle.ReadModeOriginal}); err != nil {
+					return testkit.Outcome{}, fmt.Errorf("export synthetic indicator book: %w", err)
+				}
+				data, err := os.ReadFile(outPath)
+				if err != nil {
+					return testkit.Outcome{}, err
+				}
+				doc := string(data)
+				images := strings.Count(doc, "<img")
+				pngDataURIs := regexp.MustCompile(`<img[^>]+src="data:image/png;base64,`).FindAllString(doc, -1)
+				alts := regexp.MustCompile(`<img[^>]+alt="[^"]+"`).FindAllString(doc, -1)
+				detail := fmt.Sprintf("ingested images=%d, exported <img>=%d, inline PNG=%d, with alt=%d",
+					ingested.ImageCount, images, len(pngDataURIs), len(alts))
+				passing := ingested.ImageCount == 4 && len(pngDataURIs) == 4 && len(alts) == 4
+				return testkit.Outcome{Reproduced: !passing, Passing: passing, Detail: detail}, nil
 			},
 		},
 		{
 			ID: "CX-22-01", Issue: "#22", Class: "citation-chain",
 			Trigger:  "one module cites three supporting paragraphs",
-			Expected: "all three passages are retained, navigable, and shown in the preview",
+			Expected: "all three passages are retained, navigable, previewable, and returnable from that module",
 			Run: func() (testkit.Outcome, error) {
 				ids, err := citedBlockIDs(book.fixture, "quiet-rivers",
 					"In March 2024 the riverside observatory was founded as a volunteer group.",
@@ -330,47 +798,72 @@ func counterexamples(t *testing.T, book *synthBook) []testkit.Counterexample {
 				if err != nil {
 					return testkit.Outcome{}, err
 				}
-				doc := book.html[variantTranslated]
 				prefix := book.prefix(t, "quiet-rivers")
-				jumpTargets, previews := 0, 0
-				for _, id := range ids {
-					jumpTargets += strings.Count(doc, fmt.Sprintf(`data-jump-target="#%s-%s"`, prefix, id))
+				chapter, found := book.chapter(variantTranslated, prefix)
+				if !found {
+					return testkit.Outcome{}, errors.New("no quiet-rivers chapter in translated export")
 				}
-				previews = strings.Count(doc, `class="dr-source-popover" popover id="`+prefix+`-g-m6-preview-`)
-				reproduced := jumpTargets == 1 && len(ids) == 3
-				return testkit.Outcome{
-					Reproduced: reproduced,
-					Passing:    jumpTargets == len(ids),
-					Detail:     fmt.Sprintf("cited=%d jump-targets=%d previews=%d", len(ids), jumpTargets, previews),
-				}, nil
+				module := mustModule(t, chapter, prefix, "m6")
+				jumps, previews, returns := 0, 0, 0
+				for _, id := range ids {
+					if strings.Contains(module, fmt.Sprintf(`data-jump-target="#%s-%s"`, prefix, id)) {
+						jumps++
+					}
+					// Preview content must actually hold the cited passage, in
+					// either the translated or the original language form.
+					variants := passageVariants(chapter, prefix, id)
+					for _, popover := range popoverRE.FindAllStringSubmatch(module, -1) {
+						if matchesAny(plainText(popover[1]), variants) {
+							previews++
+							break
+						}
+					}
+					// Return path: the cited paragraph links back to this module.
+					if strings.Contains(chapter, fmt.Sprintf(`data-jump-genui="#%s-g-m6"`, prefix)) &&
+						strings.Contains(chapter, fmt.Sprintf(`id="%s-%s"`, prefix, id)) {
+						returns++
+					}
+				}
+				passing := jumps == len(ids) && previews == len(ids) && returns == len(ids)
+				detail := fmt.Sprintf("cited=%d module jumps=%d previews-with-passage=%d returns=%d",
+					len(ids), jumps, previews, returns)
+				return testkit.Outcome{Reproduced: !passing, Passing: passing, Detail: detail}, nil
 			},
 		},
 		{
 			ID: "CX-22-02", Issue: "#22", Class: "citation-chain",
 			Trigger:  "switch the translated export to EN, then press a citation jump",
-			Expected: "the jump targets a visible paragraph in the active language branch",
+			Expected: "the jump targets the exact cited paragraph as a visible anchor in the active language branch",
 			Run: func() (testkit.Outcome, error) {
 				prefix := book.prefix(t, "quiet-rivers")
 				chapter, found := book.chapter(variantTranslated, prefix)
 				if !found {
-					return testkit.Outcome{}, errors.New("no c04 chapter in translated export")
+					return testkit.Outcome{}, errors.New("no quiet-rivers chapter in translated export")
 				}
-				translatedAt := strings.Index(chapter, `class="dr-translated"`)
-				originalAt := strings.Index(chapter, `class="dr-orig"`)
 				ids, err := citedBlockIDs(book.fixture, "quiet-rivers",
 					"In March 2024 the riverside observatory was founded as a volunteer group.")
 				if err != nil {
 					return testkit.Outcome{}, err
 				}
-				anchorAt := strings.Index(chapter, fmt.Sprintf(`id="%s-%s"`, prefix, ids[0]))
-				hiddenInEN := translatedAt >= 0 && originalAt > translatedAt && anchorAt > translatedAt && anchorAt < originalAt
-				enBranchAnchors := strings.Count(chapter[originalAt:], `id="`+prefix+`-b`)
+				anchor := fmt.Sprintf(`id="%s-%s"`, prefix, ids[0])
+				translatedAt := strings.Index(chapter, `class="dr-translated"`)
+				originalAt := strings.Index(chapter, `class="dr-orig"`)
+				anchorAt := strings.Index(chapter, anchor)
+				if translatedAt < 0 || originalAt < 0 || anchorAt < 0 {
+					return testkit.Outcome{}, fmt.Errorf("chapter lacks the translated/original branches or the cited anchor (anchor=%v)", anchorAt >= 0)
+				}
+				// The EN branch is the second language block; an anchor there is
+				// the only one an English reader can land on.
+				enBranch := chapter[originalAt:]
+				enAnchor := strings.Contains(enBranch, anchor)
+				hiddenInEN := anchorAt > translatedAt && anchorAt < originalAt
 				cssHidesTranslated := strings.Contains(book.html[variantTranslated], `.dr-js[data-lang-mode="original"] .dr-translated { display: none; }`)
-				reproduced := hiddenInEN && enBranchAnchors == 0 && cssHidesTranslated
+				reproduced := hiddenInEN && !enAnchor && cssHidesTranslated
 				return testkit.Outcome{
 					Reproduced: reproduced,
-					Passing:    anchorAt > originalAt || enBranchAnchors > 0,
-					Detail:     fmt.Sprintf("anchor inside translated=%v, EN-branch anchors=%d, EN hides translated=%v", hiddenInEN, enBranchAnchors, cssHidesTranslated),
+					Passing:    enAnchor,
+					Detail: fmt.Sprintf("cited anchor %s inside translated branch=%v, present in EN branch=%v, EN hides translated=%v",
+						ids[0], hiddenInEN, enAnchor, cssHidesTranslated),
 				}, nil
 			},
 		},
@@ -401,14 +894,36 @@ func counterexamples(t *testing.T, book *synthBook) []testkit.Counterexample {
 			Trigger:  "keep a citation for a module that was deleted, then open the reading face",
 			Expected: "stale citations are reported or cleaned, never rendered as a dead back-link",
 			Run: func() (testkit.Outcome, error) {
-				doc := book.html[variantTranslated]
-				prefix := book.prefix(t, "farewell")
-				deadLink := strings.Contains(doc, `href="#`+prefix+`-g-gone"`)
-				targetExists := strings.Contains(doc, `id="`+prefix+`-g-gone"`)
+				// Isolated fixture: a stale citation must never be part of the
+				// shared book, or cleaning it later would mask the other cases.
+				isolated := newMiniBook(t, "Stale Citation", []testkit.ChapterSpec{{
+					Index: 1, Slug: "dead-cite", Title: "Dead Cite", Role: testkit.RoleArticle, Lax: true,
+					Head: `head = Col([Title("失效引用", "xl"), Text("合成夹具：一条指向已删除模块的引用。", "sm")])`,
+					Blocks: []testkit.Block{
+						{Kind: "h1", EN: "Dead Cite", ZH: "失效引用页"},
+						{Kind: "h2", EN: "Citations", ZH: "引用"},
+						{Kind: "p", EN: "This paragraph cites a module that was deleted.", ZH: "这一段引用了一个已被删除的模块。"},
+					},
+					Modules: []testkit.Module{{
+						Name: "n1", Heading: "Citations", Cites: []int{2},
+						Children: `Title("01 术语与声音", "md"), Quote("河流记得每一次改道。", "合成档案")`,
+					}},
+					DeadLinks: map[string][]int{"gone": {2}},
+				}}, map[string]variantSpec{variantTranslated: {mode: bundle.ReadModeTranslated}})
+				doc := isolated.html[variantTranslated]
+				prefix := isolated.prefix(t, "dead-cite")
+				dead := staticDeadLinks(doc)
+				want := prefix + "-g-gone"
+				hasDead := false
+				for _, link := range dead {
+					if link == want {
+						hasDead = true
+					}
+				}
 				return testkit.Outcome{
-					Reproduced: deadLink && !targetExists,
-					Passing:    !deadLink || targetExists,
-					Detail:     fmt.Sprintf("dead back-link=%v target exists=%v", deadLink, targetExists),
+					Reproduced: hasDead,
+					Passing:    !hasDead,
+					Detail:     fmt.Sprintf("dead back-link %s=%v (all dead static links: %v)", want, hasDead, dead),
 				}, nil
 			},
 		},
@@ -432,31 +947,58 @@ func counterexamples(t *testing.T, book *synthBook) []testkit.Counterexample {
 		{
 			ID: "CX-23-02", Issue: "#23", Class: "fact-binding",
 			Trigger:  "render the funding claim without its decisive qualification",
-			Expected: "the mandatory-dues and limited-information caveat is co-displayed with the claim on the default path",
+			Expected: "the mandatory-dues and limited-information caveat is co-displayed with the claim on the default visible path",
 			Run: func() (testkit.Outcome, error) {
-				genui, _ := book.mustPanels(t, variantTranslated, book.prefix(t, "quiet-rivers"))
-				claim := strings.Contains(genui, "强制会费")
-				caveat := strings.Contains(genui, "有限的公开信息")
+				prefix := book.prefix(t, "quiet-rivers")
+				chapter, found := book.chapter(variantTranslated, prefix)
+				if !found {
+					return testkit.Outcome{}, errors.New("no quiet-rivers chapter in translated export")
+				}
+				module := mustModule(t, chapter, prefix, "m6")
+				visible := defaultVisibleText(module)
+				claim := strings.Contains(visible, "强制会费")
+				caveatOnPath := strings.Contains(visible, "有限的公开信息")
+				// A caveat that only exists inside a preview popover or a
+				// collapsed disclosure is explicitly not enough (ADR 0008 §8).
+				caveatInPreview := false
+				for _, popover := range popoverRE.FindAllStringSubmatch(module, -1) {
+					if strings.Contains(popover[1], "有限的公开信息") {
+						caveatInPreview = true
+					}
+				}
+				detail := fmt.Sprintf("claim on default path=%v, caveat on default path=%v, caveat only in preview=%v",
+					claim, caveatOnPath, caveatInPreview && !caveatOnPath)
 				return testkit.Outcome{
-					Reproduced: claim && !caveat,
-					Passing:    claim && caveat,
-					Detail:     fmt.Sprintf("claim on genui path=%v, decisive qualification=%v", claim, caveat),
+					Reproduced: claim && !caveatOnPath,
+					Passing:    claim && caveatOnPath,
+					Detail:     detail,
 				}, nil
 			},
 		},
 		{
 			ID: "CX-23-03", Issue: "#23", Class: "calculation",
 			Trigger:  "chart a precise 49% derived from an unspecified \"further 2%\"",
-			Expected: "derived values stay separate from reported values and carry an explicit assumption (49% pp vs 48.06% relative)",
+			Expected: "reported values, derived result, explicit assumption label, and formula/inputs are all separately visible (49% pp vs 48.06% relative)",
 			Run: func() (testkit.Outcome, error) {
-				genui, _ := book.mustPanels(t, variantTranslated, book.prefix(t, "quiet-rivers"))
-				precise := strings.Contains(genui, ">49<")
-				assumption := strings.Contains(genui, "48.06") || strings.Contains(genui, "百分点")
-				return testkit.Outcome{
-					Reproduced: precise && !assumption,
-					Passing:    precise && assumption,
-					Detail:     fmt.Sprintf("precise 49%% label=%v, assumption shown=%v (pp=49%%, relative=48.06%%)", precise, assumption),
-				}, nil
+				prefix := book.prefix(t, "quiet-rivers")
+				chapter, found := book.chapter(variantTranslated, prefix)
+				if !found {
+					return testkit.Outcome{}, errors.New("no quiet-rivers chapter in translated export")
+				}
+				module := mustModule(t, chapter, prefix, "m2")
+				text := defaultVisibleText(module)
+				reported := strings.Contains(text, " 36") || strings.Contains(text, "36%")
+				reported = reported && (strings.Contains(text, " 47") || strings.Contains(text, "47%"))
+				result := strings.Contains(text, "49")
+				assumption := strings.Contains(text, "百分点") || strings.Contains(text, "48.06") ||
+					strings.Contains(text, "假设：") || strings.Contains(text, "假定")
+				formula := strings.Contains(text, "2,000") || strings.Contains(text, "2000") ||
+					(strings.Contains(text, "=") && strings.Count(text, "2") > 0)
+				passing := reported && result && assumption && formula
+				reproduced := reported && result && (!assumption || !formula)
+				detail := fmt.Sprintf("reported values=%v, derived result=%v, explicit assumption label=%v, formula/inputs=%v",
+					reported, result, assumption, formula)
+				return testkit.Outcome{Reproduced: reproduced, Passing: passing, Detail: detail}, nil
 			},
 		},
 		{
@@ -465,35 +1007,54 @@ func counterexamples(t *testing.T, book *synthBook) []testkit.Counterexample {
 			Expected: "incomparable geographies, periods, or definitions never share an axis; small multiples or a table is used",
 			Run: func() (testkit.Outcome, error) {
 				prefix := book.prefix(t, "quiet-rivers")
-				genui, _ := book.mustPanels(t, variantTranslated, prefix)
-				start := strings.Index(genui, `id="`+prefix+`-g-m3"`)
-				if start < 0 {
-					return testkit.Outcome{}, errors.New("no m3 chart module in c04")
+				chapter, found := book.chapter(variantTranslated, prefix)
+				if !found {
+					return testkit.Outcome{}, errors.New("no quiet-rivers chapter in translated export")
 				}
-				end := strings.Index(genui[start:], "</section>")
-				module := genui[start : start+end]
-				shared := strings.Contains(module, "国家级（单年）") && strings.Contains(module, "地区级（五年）")
+				module := mustModule(t, chapter, prefix, "m3")
+				labels := chartLegendLabels(module)
+				shared := len(labels) >= 2 && strings.Contains(strings.Join(labels, " "), "单年") &&
+					strings.Contains(strings.Join(labels, " "), "五年")
 				return testkit.Outcome{
 					Reproduced: shared,
 					Passing:    !shared,
-					Detail:     fmt.Sprintf("one chart holds both observation periods=%v", shared),
+					Detail:     fmt.Sprintf("one chart plots observation periods %v", labels),
 				}, nil
 			},
 		},
 		{
 			ID: "CX-23-05", Issue: "#23", Class: "geometry",
-			Trigger:  "render an SVG whose label is wider than its viewBox",
+			Trigger:  "render an SVG whose label is wider than its own viewBox",
 			Expected: "labels are measured in Go and either wrapped, shortened, or rejected before export",
 			Run: func() (testkit.Outcome, error) {
-				const label = "Estimated cumulative sediment retention by basin (provisional)"
-				genui, _ := book.mustPanels(t, variantTranslated, book.prefix(t, "quiet-rivers"))
-				rendered := strings.Contains(genui, label) && strings.Contains(genui, `font-size="14"`)
-				overflow := !testkit.TextFitsViewBox(label, 4, 14, 220)
+				prefix := book.prefix(t, "quiet-rivers")
+				chapter, found := book.chapter(variantTranslated, prefix)
+				if !found {
+					return testkit.Outcome{}, errors.New("no quiet-rivers chapter in translated export")
+				}
+				module := mustModule(t, chapter, prefix, "m4")
+				// Read the geometry the reader actually receives.
+				figure, ok := parseSVG(module)
+				if !ok {
+					return testkit.Outcome{}, errors.New("m4 has no parseable <svg> with a viewBox")
+				}
+				if len(figure.Labels) == 0 {
+					return testkit.Outcome{}, errors.New("m4 <svg> has no <text> geometry")
+				}
+				overflowing := []string{}
+				for _, label := range figure.Labels {
+					width := testkit.TextWidthPX(label.Text, label.FontSize)
+					if !testkit.TextFitsViewBox(label.Text, label.X, label.FontSize, figure.ViewBox[2]) {
+						overflowing = append(overflowing, fmt.Sprintf("x=%.0f size=%.0f width=%.1f>%.1f %q",
+							label.X, label.FontSize, label.X+width, figure.ViewBox[2], label.Text))
+					}
+				}
+				detail := fmt.Sprintf("exported viewBox=%v, labels=%d, overflowing=%d %v",
+					figure.ViewBox, len(figure.Labels), len(overflowing), overflowing)
 				return testkit.Outcome{
-					Reproduced: rendered && overflow,
-					Passing:    rendered && !overflow,
-					Detail: fmt.Sprintf("rendered=%v conservative width=%.1fpx in a 220px viewBox",
-						rendered, testkit.TextWidthPX(label, 14)+4),
+					Reproduced: len(overflowing) > 0,
+					Passing:    len(overflowing) == 0,
+					Detail:     detail,
 				}, nil
 			},
 		},
@@ -517,33 +1078,263 @@ func counterexamples(t *testing.T, book *synthBook) []testkit.Counterexample {
 		{
 			ID: "CX-25-01", Issue: "#25", Class: "delivery-validation",
 			Trigger:  "formally export six modules whose only visual is a banned two-column key-value table",
-			Expected: "formal export reports every banned generic table and refuses to publish a reviewed delivery",
+			Expected: "formal delivery validation reports every banned generic table and refuses to publish, with GENERIC_KV_TABLE",
 			Run: func() (testkit.Outcome, error) {
-				tables := 0
-				for _, slug := range []string{"quiet-rivers", "farewell"} {
-					chapter, found := book.chapter(variantTranslated, prefixOf(book, slug))
-					if !found {
-						return testkit.Outcome{}, fmt.Errorf("no chapter %s in translated export", slug)
-					}
-					tables += bannedKVTableCount(chapter)
+				// Isolated fixture: a banned table must never force the shared
+				// book to be rejected once #25 lands.
+				specs := []testkit.ChapterSpec{{
+					Index: 1, Slug: "banned-tables", Title: "Banned Tables", Role: testkit.RoleIndicatorTable, Lax: true,
+					Head: `head = Col([Title("禁用的键值表", "xl"), Text("合成夹具：六张被禁用的两列键值表。", "sm")])`,
+					Blocks: []testkit.Block{
+						{Kind: "h1", EN: "Banned Tables", ZH: "禁用的键值表"},
+						{Kind: "h2", EN: "Tables", ZH: "表格"},
+						{Kind: "p", EN: "Six banned tables are the only visual in this chapter.", ZH: "六张禁用表是本章唯一的视觉元素。"},
+					},
+					Modules: []testkit.Module{
+						{Name: "t1", Heading: "Tables", Children: `Title("01 指标表", "md"), Table(["指标", "数值"], [["年度降水", "820 毫米"]])`},
+						{Name: "t2", Heading: "Tables", Children: `Title("02 项目表", "md"), Table(["项目", "数值"], [["志愿成员", "48 人"]])`},
+						{Name: "t3", Heading: "Tables", Children: `Title("03 事实表", "md"), Table(["项目", "事实"], [["退休年份", "2025"]])`},
+						{Name: "t4", Heading: "Tables", Children: `Title("04 案例表", "md"), Table(["案例", "事实"], [["桥梁", "12 座"]])`},
+						{Name: "t5", Heading: "Tables", Children: `Title("05 键值表", "md"), Table(["key", "value"], [["alpha", "one"]])`},
+						{Name: "t6", Heading: "Tables", Children: `Title("06 指标表", "md"), Table(["indicator", "value"], [["flow", "210"]])`},
+					},
+				}}
+				isolated := newMiniBook(t, "Banned Tables Book", specs, map[string]variantSpec{
+					variantTranslated: {mode: bundle.ReadModeTranslated},
+				})
+				chapter, err := isolated.fixture.Chapter("banned-tables")
+				if err != nil {
+					return testkit.Outcome{}, err
 				}
-				var strictCodes []string
-				for _, slug := range []string{"quiet-rivers", "farewell"} {
-					chapter, err := book.fixture.Chapter(slug)
-					if err != nil {
-						return testkit.Outcome{}, err
-					}
-					strict := strictValidationError(t, chapter.DocPath)
-					if strict == nil {
-						strictCodes = append(strictCodes, "strict-accepted")
-						continue
-					}
-					strictCodes = append(strictCodes, validationCode(strict))
+				strict := strictValidationError(t, chapter.DocPath)
+				strictCode := validationCode(strict)
+				published := bannedKVTableCount(isolated.html[variantTranslated])
+				outPath := filepath.Join(t.TempDir(), "revalidated.html")
+				_, exportErr := ExportBook(isolated.fixture.BookDir, nil, outPath, ExportOptions{Mode: bundle.ReadModeTranslated, Lang: "zh-CN"})
+				code := structuredCode(exportErr)
+				passing := exportErr != nil && code == codeGenericKVTable && strictCode == codeGenericKVTable
+				reproduced := exportErr == nil && published == 6
+				detail := fmt.Sprintf("published banned tables=%d; export code=%s; strict validator code=%s",
+					published, code, strictCode)
+				return testkit.Outcome{Reproduced: reproduced, Passing: passing, Detail: detail}, nil
+			},
+		},
+		{
+			ID: "CX-25-02", Issue: "#25", Class: "delivery-validation",
+			Trigger:  "formally export a table that compares real subjects on meaningful dimensions",
+			Expected: "a legitimate subject-named comparison table is accepted, so the ban only rejects generic dumps",
+			Run: func() (testkit.Outcome, error) {
+				isolated := newMiniBook(t, "Comparable Table", []testkit.ChapterSpec{{
+					Index: 1, Slug: "comparable", Title: "Comparable", Role: testkit.RoleArticle,
+					Head: `head = Col([Title("可比对照", "xl"), Text("合成夹具：一张按主体命名的对照表。", "sm")])`,
+					Blocks: []testkit.Block{
+						{Kind: "h1", EN: "Comparable", ZH: "可比对照"},
+						{Kind: "h2", EN: "Basins", ZH: "流域"},
+						{Kind: "p", EN: "Two basins compared on the same dimensions.", ZH: "两条流域在同一组维度上对比。"},
+					},
+					Modules: []testkit.Module{{
+						Name: "t1", Heading: "Basins",
+						Children: `Title("01 流域对照", "md"), Table(["水域", "记录条数", "观测期"], [["甲河", "120", "2019-2026"], ["乙河", "90", "2019-2026"]])`,
+					}},
+				}}, map[string]variantSpec{variantTranslated: {mode: bundle.ReadModeTranslated}})
+				chapter, err := isolated.fixture.Chapter("comparable")
+				if err != nil {
+					return testkit.Outcome{}, err
 				}
+				strict := strictValidationError(t, chapter.DocPath)
+				published := bannedKVTableCount(isolated.html[variantTranslated])
+				module := mustModule(t, isolated.html[variantTranslated], isolated.prefix(t, "comparable"), "t1")
+				tables := strings.Count(module, "<table")
+				passing := strict == nil && published == 0 && tables == 1
 				return testkit.Outcome{
-					Reproduced: tables == 6,
-					Passing:    tables == 0,
-					Detail:     fmt.Sprintf("banned tables published=%d; strict validator says %s", tables, strings.Join(strictCodes, ",")),
+					Reproduced: !passing,
+					Passing:    passing,
+					Detail: fmt.Sprintf("strict validator code=%s, published banned tables=%d, rendered tables=%d",
+						validationCode(strict), published, tables),
+				}, nil
+			},
+		},
+		{
+			ID: "CX-25-03", Issue: "#25", Class: "delivery-validation",
+			Trigger:  "edit a prepared chapter so the recorded source digest and clean rules no longer describe the prose",
+			Expected: "a stale clean rule blocks delivery review and reports STALE_CLEAN_RULE",
+			Run: func() (testkit.Outcome, error) {
+				isolated := newMiniBook(t, "Stale Clean Rule", []testkit.ChapterSpec{{
+					Index: 1, Slug: "stale-clean", Title: "Stale Clean", Role: testkit.RoleArticle,
+					Head: `head = Col([Title("陈旧的清理规则", "xl"), Text("合成夹具：清洗规则与正文不再对应。", "sm")])`,
+					Blocks: []testkit.Block{
+						{Kind: "h1", EN: "Stale Clean", ZH: "陈旧的清理规则"},
+						{Kind: "h2", EN: "Notes", ZH: "记录"},
+						{Kind: "p", EN: "The prepared prose stops here.", ZH: "已准备的正文到此为止。"},
+					},
+				}}, map[string]variantSpec{variantTranslated: {mode: bundle.ReadModeTranslated}})
+				chapter, err := isolated.fixture.Chapter("stale-clean")
+				if err != nil {
+					return testkit.Outcome{}, err
+				}
+				docBytes, err := os.ReadFile(chapter.DocPath)
+				if err != nil {
+					return testkit.Outcome{}, err
+				}
+				manifest, _, err := bundle.LoadManifest(chapter.DocPath, docBytes)
+				if err != nil {
+					return testkit.Outcome{}, err
+				}
+				// A post-prepare edit simulates a clean rule whose inputs moved.
+				edited := append(append([]byte{}, docBytes...), []byte("\nThe prose gained a paragraph after the clean rules were recorded.\n")...)
+				if err := os.WriteFile(chapter.DocPath, edited, 0o644); err != nil {
+					return testkit.Outcome{}, err
+				}
+				outPath := filepath.Join(t.TempDir(), "stale.html")
+				_, exportErr := ExportBook(isolated.fixture.BookDir, nil, outPath, ExportOptions{Mode: bundle.ReadModeOriginal})
+				code := structuredCode(exportErr)
+				digestStale := manifest.SourceDigest != bundle.SHA256Hex(edited)
+				passing := exportErr != nil && code == codeStaleCleanRule
+				reproduced := exportErr == nil && digestStale
+				return testkit.Outcome{
+					Reproduced: reproduced,
+					Passing:    passing,
+					Detail: fmt.Sprintf("export code=%s, recorded digest matches edited prose=%v",
+						code, !digestStale),
+				}, nil
+			},
+		},
+		{
+			ID: "CX-25-05", Issue: "#25", Class: "delivery-validation",
+			Trigger:  "review a delivery whose claim record cites a statement that no longer exists",
+			Expected: "a claim that cannot be bound to a live block rejects the delivery with UNBOUND_CLAIM",
+			Run: func() (testkit.Outcome, error) {
+				isolated := newMiniBook(t, "Unbound Claim", []testkit.ChapterSpec{{
+					Index: 1, Slug: "claim", Title: "Claim", Role: testkit.RoleArticle, Lax: true,
+					Head: `head = Col([Title("无法绑定判断", "xl"), Text("合成夹具：引用指向已不存在的陈述。", "sm")])`,
+					Blocks: []testkit.Block{
+						{Kind: "h1", EN: "Claim", ZH: "无法绑定判断"},
+						{Kind: "h2", EN: "Evidence", ZH: "证据"},
+						{Kind: "p", EN: "A live paragraph the module may cite.", ZH: "模块可以引用的现存段落。"},
+					},
+					Modules: []testkit.Module{{
+						Name: "n1", Heading: "Evidence", Cites: []int{2},
+						Children: `Title("01 判断", "md"), Text("新增资金大多来自强制会费。")`,
+					}},
+				}}, map[string]variantSpec{variantTranslated: {mode: bundle.ReadModeTranslated}})
+				chapter, err := isolated.fixture.Chapter("claim")
+				if err != nil {
+					return testkit.Outcome{}, err
+				}
+				citations, err := bundle.LoadCitations(chapter.DocPath)
+				if err != nil {
+					return testkit.Outcome{}, err
+				}
+				// A stale claim binding: the statement name is not in the view.
+				citations["stale-claim"] = map[string][]string{"s1": {chapter.Blocks[2].ID}}
+				if err := bundle.SaveCitations(chapter.DocPath, citations); err != nil {
+					return testkit.Outcome{}, err
+				}
+				outPath := filepath.Join(t.TempDir(), "unbound.html")
+				_, exportErr := ExportBook(isolated.fixture.BookDir, nil, outPath, ExportOptions{Mode: bundle.ReadModeTranslated, Lang: "zh-CN"})
+				code := structuredCode(exportErr)
+				dangling := false
+				if exportErr == nil {
+					data, readErr := os.ReadFile(outPath)
+					if readErr != nil {
+						return testkit.Outcome{}, readErr
+					}
+					prefix := isolated.prefix(t, "claim")
+					dangling = strings.Contains(string(data), fmt.Sprintf(`href="#%s-g-stale-claim"`, prefix))
+				}
+				passing := exportErr != nil && code == codeUnboundClaim
+				reproduced := exportErr == nil && dangling
+				return testkit.Outcome{
+					Reproduced: reproduced,
+					Passing:    passing,
+					Detail:     fmt.Sprintf("export code=%s, published a link to a non-existent statement=%v", code, dangling),
+				}, nil
+			},
+		},
+		{
+			ID: "CX-25-04", Issue: "#25", Class: "delivery-validation",
+			Trigger:  "formally export an untouched prepared chapter",
+			Expected: "a genuine delivery whose recorded digest still matches its prose passes the provenance gate",
+			Run: func() (testkit.Outcome, error) {
+				prefix := book.prefix(t, "quiet-rivers")
+				chapter, err := book.fixture.Chapter("quiet-rivers")
+				if err != nil {
+					return testkit.Outcome{}, err
+				}
+				docBytes, err := os.ReadFile(chapter.DocPath)
+				if err != nil {
+					return testkit.Outcome{}, err
+				}
+				manifest, _, err := bundle.LoadManifest(chapter.DocPath, docBytes)
+				if err != nil {
+					return testkit.Outcome{}, err
+				}
+				matches := manifest.SourceDigest == bundle.SHA256Hex(docBytes)
+				_, read := book.mustPanels(t, variantTranslated, prefix)
+				passing := matches && len(read) > 0
+				return testkit.Outcome{
+					Reproduced: !passing,
+					Passing:    passing,
+					Detail:     fmt.Sprintf("recorded digest matches prose=%v, reading face=%d bytes", matches, len(read)),
+				}, nil
+			},
+		},
+		{
+			ID: "CX-26-01", Issue: "#26", Class: "scope-confirmation",
+			Trigger:  "compile a five-chapter book with no confirmed reading plan",
+			Expected: "a large multi-chapter scope is refused with UNCONFIRMED_SCOPE until the reading plan is confirmed",
+			Run: func() (testkit.Outcome, error) {
+				isolated := newMiniBook(t, "Unconfirmed Scope", largeBookSpecs(5), map[string]variantSpec{
+					variantTranslated: {mode: bundle.ReadModeTranslated},
+				})
+				plan, exists, err := testkit.LoadReadingPlan(isolated.fixture.BookDir)
+				if err != nil {
+					return testkit.Outcome{}, err
+				}
+				outPath := filepath.Join(t.TempDir(), "unconfirmed.html")
+				_, exportErr := ExportBook(isolated.fixture.BookDir, nil, outPath, ExportOptions{Mode: bundle.ReadModeTranslated, Lang: "zh-CN"})
+				code := structuredCode(exportErr)
+				needsPlan := testkit.NeedsConfirmation(len(isolated.fixture.Chapters))
+				passing := needsPlan && exportErr != nil && code == codeUnconfirmedScope
+				reproduced := needsPlan && exportErr == nil && !exists
+				return testkit.Outcome{
+					Reproduced: reproduced,
+					Passing:    passing,
+					Detail: fmt.Sprintf("chapters=%d needs confirmation=%v, plan present=%v confirmed=%v, export code=%s",
+						len(isolated.fixture.Chapters), needsPlan, exists, plan.FullyConfirmed(), code),
+				}, nil
+			},
+		},
+		{
+			ID: "CX-26-02", Issue: "#26", Class: "scope-confirmation",
+			Trigger:  "compile the same five-chapter book with every chapter tier explicitly confirmed",
+			Expected: "a confirmed reading plan still compiles, so the scope gate never blocks legitimate work",
+			Run: func() (testkit.Outcome, error) {
+				isolated := newMiniBook(t, "Confirmed Scope", largeBookSpecs(5), map[string]variantSpec{
+					variantTranslated: {mode: bundle.ReadModeTranslated},
+				})
+				plan := testkit.ConfirmReadingPlan(isolated.fixture, func(slug string) string {
+					if slug == "chapter-01" {
+						return testkit.TierFull
+					}
+					return testkit.TierStandard
+				})
+				if err := testkit.WriteReadingPlan(isolated.fixture.BookDir, plan); err != nil {
+					return testkit.Outcome{}, err
+				}
+				reloaded, exists, err := testkit.LoadReadingPlan(isolated.fixture.BookDir)
+				if err != nil {
+					return testkit.Outcome{}, err
+				}
+				outPath := filepath.Join(t.TempDir(), "confirmed.html")
+				result, exportErr := ExportBook(isolated.fixture.BookDir, nil, outPath, ExportOptions{Mode: bundle.ReadModeTranslated, Lang: "zh-CN"})
+				passing := exportErr == nil && exists && reloaded.FullyConfirmed() &&
+					result.ChapterCount == len(isolated.fixture.Chapters)
+				return testkit.Outcome{
+					Reproduced: !passing,
+					Passing:    passing,
+					Detail: fmt.Sprintf("plan present=%v, fully confirmed=%v, exported chapters=%d, error=%v",
+						exists, reloaded.FullyConfirmed(), result.ChapterCount, exportErr),
 				}, nil
 			},
 		},
@@ -589,84 +1380,292 @@ func counterexamples(t *testing.T, book *synthBook) []testkit.Counterexample {
 				}, nil
 			},
 		},
+		{
+			ID: "CX-27-03", Issue: "#27", Class: "editorial-design",
+			Trigger:  "deliver two distinct flagship chapters that share one identical module skeleton",
+			Expected: "a cross-chapter skeleton fingerprint collision is reported, not only a repeat inside one chapter",
+			Run: func() (testkit.Outcome, error) {
+				isolated := newMiniBook(t, "Twinned Flagships",
+					twinnedFlagshipSpecs(), map[string]variantSpec{
+						variantTranslated: {mode: bundle.ReadModeTranslated},
+					})
+				prefixes := chapterPrefixes(isolated.fixture)
+				skeletons := map[string][]string{}
+				for _, prefix := range prefixes {
+					chapter, found := isolated.chapter(variantTranslated, prefix)
+					if !found {
+						return testkit.Outcome{}, fmt.Errorf("no chapter %s in translated export", prefix)
+					}
+					skeletons[prefix] = chapterSkeleton(chapter, prefix)
+				}
+				pairs := identicalSkeletonPairs(prefixes, skeletons)
+				detail := fmt.Sprintf("skeletons=%v, identical pairs=%v", skeletons, pairs)
+				return testkit.Outcome{
+					Reproduced: len(pairs) > 0,
+					Passing:    len(pairs) == 0,
+					Detail:     detail,
+				}, nil
+			},
+		},
+		{
+			ID: "CX-27-04", Issue: "#27", Class: "editorial-design",
+			Trigger:  "deliver two flagship chapters with deliberately different signature graphics",
+			Expected: "distinct signatures produce distinct fingerprints, so the collision check is discriminating",
+			Run: func() (testkit.Outcome, error) {
+				isolated := newMiniBook(t, "Distinct Flagships",
+					distinctFlagshipSpecs(), map[string]variantSpec{
+						variantTranslated: {mode: bundle.ReadModeTranslated},
+					})
+				prefixes := chapterPrefixes(isolated.fixture)
+				skeletons := map[string][]string{}
+				for _, prefix := range prefixes {
+					chapter, found := isolated.chapter(variantTranslated, prefix)
+					if !found {
+						return testkit.Outcome{}, fmt.Errorf("no chapter %s in translated export", prefix)
+					}
+					skeletons[prefix] = chapterSkeleton(chapter, prefix)
+				}
+				pairs := identicalSkeletonPairs(prefixes, skeletons)
+				nonEmpty := true
+				for _, skeleton := range skeletons {
+					if len(skeleton) == 0 {
+						nonEmpty = false
+					}
+				}
+				passing := nonEmpty && len(pairs) == 0
+				return testkit.Outcome{
+					Reproduced: !passing,
+					Passing:    passing,
+					Detail:     fmt.Sprintf("skeletons=%v, identical pairs=%v", skeletons, pairs),
+				}, nil
+			},
+		},
+		{
+			ID: "CX-80-01", Issue: "#23", Class: "comparability",
+			Trigger:  "plot a pledge, a company valuation, and an approximate five-year spend on one axis",
+			Expected: "funding amounts with different meanings never share one axis; the shared axis is rejected",
+			Run: func() (testkit.Outcome, error) {
+				isolated := newMiniBook(t, "Funding Axis", fundingAxisSpecs(true), map[string]variantSpec{
+					variantTranslated: {mode: bundle.ReadModeTranslated},
+				})
+				prefix := isolated.prefix(t, "funding")
+				chapter, found := isolated.chapter(variantTranslated, prefix)
+				if !found {
+					return testkit.Outcome{}, errors.New("no funding chapter in translated export")
+				}
+				modules := findModules(chapter, prefix)
+				if len(modules) == 0 {
+					return testkit.Outcome{}, errors.New("funding chapter rendered no modules")
+				}
+				dimensions := sharedIncomparableAxis(modules[0])
+				passing := len(dimensions) < 2
+				return testkit.Outcome{
+					Reproduced: len(dimensions) >= 2,
+					Passing:    passing,
+					Detail:     fmt.Sprintf("one axis plots dimensions %v (legend=%v)", dimensions, chartLegendLabels(modules[0])),
+				}, nil
+			},
+		},
+		{
+			ID: "CX-80-02", Issue: "#23", Class: "comparability",
+			Trigger:  "draw the same three funding amounts as separate single-series figures",
+			Expected: "small multiples keep each meaning on its own axis, so no chart mixes dimensions",
+			Run: func() (testkit.Outcome, error) {
+				isolated := newMiniBook(t, "Funding Multiples", fundingAxisSpecs(false), map[string]variantSpec{
+					variantTranslated: {mode: bundle.ReadModeTranslated},
+				})
+				prefix := isolated.prefix(t, "funding")
+				chapter, found := isolated.chapter(variantTranslated, prefix)
+				if !found {
+					return testkit.Outcome{}, errors.New("no funding chapter in translated export")
+				}
+				modules := findModules(chapter, prefix)
+				mixed := 0
+				for _, module := range modules {
+					if len(sharedIncomparableAxis(module)) >= 2 {
+						mixed++
+					}
+				}
+				passing := len(modules) == 3 && mixed == 0
+				return testkit.Outcome{
+					Reproduced: !passing,
+					Passing:    passing,
+					Detail:     fmt.Sprintf("figures=%d, figures mixing dimensions=%d", len(modules), mixed),
+				}, nil
+			},
+		},
 	}
 }
 
-var (
-	renderedTableRE = regexp.MustCompile(`(?s)<table class="dr-table">(.*?)</table>`)
-	tableHeaderRE   = regexp.MustCompile(`(?s)<th[^>]*>(.*?)</th>`)
-	headerTagRE     = regexp.MustCompile(`<[^>]+>`)
-)
-
-// bannedKVPairs mirrors the validator's GENERIC_KV_TABLE list so a published
-// table can be classified without trusting the module that produced it.
-var bannedKVPairs = map[string]bool{
-	"指标|数值": true, "项目|事实": true, "项目|数值": true, "对象|事实": true,
-	"案例|事实": true, "项目|原文事实": true, "metric|value": true, "item|fact": true,
-	"key|value": true, "fact|detail": true, "indicator|value": true,
-}
-
-func normalizeHeader(raw string) string {
-	raw = strings.ToLower(headerTagRE.ReplaceAllString(raw, ""))
-	var out strings.Builder
-	for _, r := range raw {
-		if unicode.IsSpace(r) || unicode.IsPunct(r) {
-			continue
+// findModules returns every rendered module section of one chapter, in order.
+func findModules(chapter, prefix string) []string {
+	modules := []string{}
+	rest := chapter
+	marker := fmt.Sprintf(`<section id="%s-g-`, prefix)
+	for {
+		start := strings.Index(rest, marker)
+		if start < 0 {
+			break
 		}
-		out.WriteRune(r)
-	}
-	return out.String()
-}
-
-// bannedKVTableCount counts published two-column key-value tables whose only
-// visual is a banned generic pair.
-func bannedKVTableCount(doc string) int {
-	count := 0
-	for _, table := range renderedTableRE.FindAllStringSubmatch(doc, -1) {
-		headers := tableHeaderRE.FindAllStringSubmatch(table[1], -1)
-		if len(headers) != 2 {
-			continue
+		end := strings.Index(rest[start:], "</section>")
+		if end < 0 {
+			modules = append(modules, rest[start:])
+			break
 		}
-		if bannedKVPairs[normalizeHeader(headers[0][1])+"|"+normalizeHeader(headers[1][1])] {
-			count++
+		modules = append(modules, rest[start:start+end])
+		rest = rest[start+end+len("</section>"):]
+	}
+	return modules
+}
+
+// passageVariants returns the language forms the reading face actually shows
+// for one cited block: the translated paragraph text and its inline original.
+func passageVariants(chapter, prefix, blockID string) []string {
+	at := strings.Index(chapter, fmt.Sprintf(`id="%s-%s"`, prefix, blockID))
+	if at < 0 {
+		return nil
+	}
+	end := strings.Index(chapter[at:], "</p>")
+	if end < 0 {
+		return nil
+	}
+	paragraph := chapter[at : at+end]
+	variants := []string{plainText(paragraph)}
+	for _, inline := range regexp.MustCompile(`(?s)<span class="dr-orig-inline"[^>]*>(.*?)</span>`).FindAllStringSubmatch(paragraph, -1) {
+		variants = append(variants, plainText(inline[1]))
+	}
+	return variants
+}
+
+func matchesAny(haystack string, needles []string) bool {
+	collapsed := strings.Join(strings.Fields(haystack), " ")
+	for _, needle := range needles {
+		candidate := strings.Join(strings.Fields(needle), " ")
+		if candidate != "" && strings.Contains(collapsed, candidate) {
+			return true
 		}
 	}
-	return count
+	return false
 }
 
-func chapterPrefixes(fixture *testkit.Fixture) []string {
-	prefixes := make([]string, 0, len(fixture.Chapters))
-	for _, chapter := range fixture.Chapters {
-		prefixes = append(prefixes, chapter.Prefix)
+// largeBookSpecs builds an n-chapter book of small articles.
+func largeBookSpecs(chapters int) []testkit.ChapterSpec {
+	specs := make([]testkit.ChapterSpec, 0, chapters)
+	for index := 1; index <= chapters; index++ {
+		slug := fmt.Sprintf("chapter-%02d", index)
+		specs = append(specs, testkit.ChapterSpec{
+			Index: index, Slug: slug, Title: fmt.Sprintf("Chapter %02d", index), Role: testkit.RoleArticle,
+			Blocks: []testkit.Block{
+				{Kind: "h1", EN: fmt.Sprintf("Chapter %02d", index), ZH: fmt.Sprintf("第 %02d 章", index)},
+				{Kind: "p", EN: fmt.Sprintf("Paragraph one of synthetic chapter %02d.", index), ZH: fmt.Sprintf("合成第 %02d 章的第一段。", index)},
+				{Kind: "p", EN: fmt.Sprintf("Paragraph two of synthetic chapter %02d.", index), ZH: fmt.Sprintf("合成第 %02d 章的第二段。", index)},
+			},
+		})
 	}
-	return prefixes
+	return specs
 }
 
-func prefixOf(book *synthBook, slug string) string {
-	chapter, err := book.fixture.Chapter(slug)
-	if err != nil {
-		return ""
-	}
-	return chapter.Prefix
-}
-
-func citedBlockIDs(fixture *testkit.Fixture, slug string, texts ...string) ([]string, error) {
-	ids := make([]string, 0, len(texts))
-	for _, text := range texts {
-		id, err := fixture.BlockID(slug, text)
-		if err != nil {
-			return nil, err
+// flagshipChapters returns two article specs with the given module sequences.
+func flagshipChapters(first, second []string) []testkit.ChapterSpec {
+	build := func(index int, slug, title, zhTitle string, children []string) testkit.ChapterSpec {
+		modules := make([]testkit.Module, 0, len(children))
+		for position, child := range children {
+			modules = append(modules, testkit.Module{
+				Name: fmt.Sprintf("f%d", position+1), Heading: "Notes", Children: child,
+			})
 		}
-		ids = append(ids, id)
+		return testkit.ChapterSpec{
+			Index: index, Slug: slug, Title: title, Role: testkit.RoleArticle,
+			Head: fmt.Sprintf(`head = Col([Title(%q, "xl"), Text("合成旗舰章：两个不同的论证形状。", "sm")])`, zhTitle),
+			Blocks: []testkit.Block{
+				{Kind: "h1", EN: title, ZH: zhTitle},
+				{Kind: "h2", EN: "Notes", ZH: "记录"},
+				{Kind: "p", EN: fmt.Sprintf("Prose for the synthetic flagship chapter %s.", slug), ZH: fmt.Sprintf("合成旗舰章 %s 的正文。", zhTitle)},
+			},
+			Modules: modules,
+		}
 	}
-	return ids, nil
+	listQuote := []string{
+		`Title("01 引文", "md"), Quote("合成引文。", "合成来源"), List([ListItem("要点一", "说明一", "标签")], "none")`,
+	}
+	chartTitle := []string{
+		`Title("01 图表", "md"), Chart("bar", flagshipData, "label", ["value"], "number", false, 220, {value: "合成数值"})`,
+	}
+	tableTitle := []string{
+		`Title("01 对照", "md"), Table(["水域", "记录条数"], [["甲河", "120"], ["乙河", "90"]])`,
+	}
+	if first[0] == "chart" {
+		return []testkit.ChapterSpec{
+			build(1, "flagship-a", "Flagship A", "旗舰甲", chartTitle),
+			build(2, "flagship-b", "Flagship B", "旗舰乙", tableTitle),
+		}
+	}
+	return []testkit.ChapterSpec{
+		build(1, "flagship-a", "Flagship A", "旗舰甲", listQuote),
+		build(2, "flagship-b", "Flagship B", "旗舰乙", listQuote),
+	}
 }
 
-func minInt(a, b int) int {
-	if a < b {
-		return a
+func twinnedFlagshipSpecs() []testkit.ChapterSpec {
+	specs := flagshipChapters([]string{"list"}, nil)
+	specs[0].Blocks = append(specs[0].Blocks, testkit.Block{
+		Kind: "p", EN: "Shared flagship data row.", ZH: "共享的旗舰数据行。",
+	})
+	specs[1].Blocks = append(specs[1].Blocks, testkit.Block{
+		Kind: "p", EN: "Shared flagship data row.", ZH: "共享的旗舰数据行。",
+	})
+	specs[0].Data = "flagshipData = [{label: \"甲\", value: 4}]"
+	specs[1].Data = "flagshipData = [{label: \"甲\", value: 4}]"
+	return specs
+}
+
+func distinctFlagshipSpecs() []testkit.ChapterSpec {
+	specs := flagshipChapters([]string{"chart"}, nil)
+	specs[0].Data = "flagshipData = [{label: \"甲\", value: 4}]"
+	specs[1].Data = "flagshipData = [{label: \"甲\", value: 4}]"
+	return specs
+}
+
+// fundingAxisSpecs builds one chapter whose three funding amounts either share
+// one axis (mixed) or are drawn as three single-series figures.
+func fundingAxisSpecs(mixed bool) []testkit.ChapterSpec {
+	spec := testkit.ChapterSpec{
+		Index: 1, Slug: "funding", Title: "Funding Brief", Role: testkit.RoleArticle,
+		Head: `head = Col([Title("资金口径", "xl"), Text("合成夹具：承诺、估值与支出。", "sm")])`,
+		Blocks: []testkit.Block{
+			{Kind: "h1", EN: "Funding Brief", ZH: "资金简报"},
+			{Kind: "h2", EN: "Amounts", ZH: "金额"},
+			{Kind: "p", EN: "Three synthetic funding amounts with different meanings.", ZH: "三个含义不同的合成资金数字。"},
+		},
 	}
-	return b
+	if mixed {
+		spec.Modules = []testkit.Module{{
+			Name: "f1", Heading: "Amounts",
+			Children: `Title("01 资金口径", "md"), Chart("bar", fundMixed, "label", ["pledge", "valuation", "spend"], "number", false, 240, {pledge: "承诺金额（未到账）", valuation: "公司估值", spend: "五年支出（约）"}), Caption("合成数据：三种含义不同的金额共用同一坐标轴。")`,
+		}}
+		spec.Data = `fundMixed = [{label: "甲", pledge: 20, valuation: 110, spend: 4}]`
+		return []testkit.ChapterSpec{spec}
+	}
+	spec.Modules = []testkit.Module{
+		{Name: "f1", Heading: "Amounts", Children: `Title("01 承诺金额", "md"), Chart("bar", pledgeData, "label", ["pledge"], "number", false, 220, {pledge: "承诺金额（未到账）"})`},
+		{Name: "f2", Heading: "Amounts", Children: `Title("02 公司估值", "md"), Chart("bar", valuationData, "label", ["valuation"], "number", false, 220, {valuation: "公司估值"})`},
+		{Name: "f3", Heading: "Amounts", Children: `Title("03 五年支出", "md"), Chart("bar", spendData, "label", ["spend"], "number", false, 220, {spend: "五年支出（约）"})`},
+	}
+	spec.Data = "pledgeData = [{label: \"甲\", pledge: 20}]\nvaluationData = [{label: \"甲\", valuation: 110}]\nspendData = [{label: \"甲\", spend: 4}]"
+	return []testkit.ChapterSpec{spec}
+}
+
+// expectedPassingIDs locks exactly which cases must already pass. Any case that
+// regresses out of (or drifts into) this set fails the suite, so a "passing"
+// observation can never quietly change.
+var expectedPassingIDs = []string{
+	"CX-21-07",
+	"CX-21-08",
+	"CX-25-02",
+	"CX-25-04",
+	"CX-26-02",
+	"CX-27-04",
+	"CX-80-02",
 }
 
 func TestCounterexampleRegistry(t *testing.T) {
@@ -686,8 +1685,17 @@ func TestCounterexampleRegistry(t *testing.T) {
 	if pending := report.Pending(); pending > 0 {
 		t.Fatalf("%d counterexample case(s) neither reproduce nor pass:\n%s", pending, report.String())
 	}
-	if report.Passing() == 0 {
-		t.Fatalf("registry has no passing case; it cannot distinguish a fixed defect from a broken observation:\n%s", report.String())
+	passing := []string{}
+	for _, result := range report.Results {
+		if result.Err == nil && result.Outcome.Passing {
+			passing = append(passing, result.Case.ID)
+		}
+	}
+	sort.Strings(passing)
+	want := append([]string{}, expectedPassingIDs...)
+	sort.Strings(want)
+	if strings.Join(passing, ",") != strings.Join(want, ",") {
+		t.Fatalf("passing counterexample set changed:\n got: %v\nwant: %v\n%s", passing, want, report.String())
 	}
 }
 

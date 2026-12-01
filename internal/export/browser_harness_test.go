@@ -47,3 +47,62 @@ func TestBrowserHarnessSkipAndSelfCheck(t *testing.T) {
 		t.Fatalf("missing-browser run should print an explicit SKIP message, got: %s", stderr.String())
 	}
 }
+
+// TestBrowserHarnessControls runs the audit's positive and negative controls
+// through the real harness: a known-good three-chapter page must pass --strict
+// with zero findings (including chapter stepping, cold-start deep links,
+// reload, back/forward, language modes, focus, and print media), and a
+// known-bad page must fail with all four visual defects reported. Without an
+// installed browser the case skips, exactly like the harness itself.
+func TestBrowserHarnessControls(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not available; browser harness controls skipped")
+	}
+	chrome := findChromeBinary()
+	if chrome == "" {
+		t.Skip("no Chrome/Chromium installed; browser harness controls skipped")
+	}
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := filepath.Join(repoRoot, "scripts", "verify_browser.py")
+	cmd := exec.Command(python, script, "--self-check", "--require-browser", "--chrome", chrome)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("verify_browser.py --self-check --require-browser failed: %v\n%s", err, output)
+	}
+	if !strings.Contains(string(output), "negative control: every required defect found") {
+		t.Fatalf("harness controls did not report the negative-control defects:\n%s", output)
+	}
+}
+
+// findChromeBinary mirrors the harness's discovery order so the Go test and the
+// script agree on what counts as an installed browser.
+func findChromeBinary() string {
+	candidates := []string{
+		os.Getenv("CHROME_BIN"),
+		"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+		"/Applications/Chromium.app/Contents/MacOS/Chromium",
+		"/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+		"google-chrome",
+		"google-chrome-stable",
+		"chromium",
+		"chromium-browser",
+		"chrome",
+		"msedge",
+	}
+	for _, candidate := range candidates {
+		if candidate == "" {
+			continue
+		}
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
+			return candidate
+		}
+		if path, err := exec.LookPath(candidate); err == nil {
+			return path
+		}
+	}
+	return ""
+}
