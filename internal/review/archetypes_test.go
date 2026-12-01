@@ -125,7 +125,8 @@ func buildFundingFixture(t *testing.T) *fundingFixture {
 					Meaning: review.Meaning{Subject: "信息有限的限定"}},
 				{ID: "c-amount", Kind: review.KindReported, Evidence: []string{"e-amount"},
 					Meaning: review.Meaning{Subject: "承诺总额", Unit: "million credits",
-						Value: &review.Number{Amount: "20", Unit: "million credits"}}},
+						Value: testkit.LocalizedNumber("20", "million credits", map[string]string{
+							"zh-CN": "百万合成信用单位", "en": "million credits", "ja": "百万合成クレジット"})}},
 			},
 			Path: []review.PathItem{
 				{ID: "p-funding", Kind: review.PathClaim, Heading: "What the pledge covers", ClaimIDs: []string{"c-funding"}},
@@ -294,7 +295,8 @@ func TestArchetypeFundingSingleSourceMutationAndPresentationDrift(t *testing.T) 
 		if mutated.Claims[index].ID != "c-amount" {
 			continue
 		}
-		mutated.Claims[index].Meaning.Value = &review.Number{Amount: "24", Unit: "million credits"}
+		mutated.Claims[index].Meaning.Value = testkit.LocalizedNumber("24", "million credits", map[string]string{
+			"zh-CN": "百万合成信用单位", "en": "million credits", "ja": "百万合成クレジット"})
 	}
 	report, err := review.Validate(mutated, review.ValidateOptions{Input: inputFor(t, fixture)})
 	if err != nil {
@@ -322,22 +324,29 @@ func TestArchetypeFundingSingleSourceMutationAndPresentationDrift(t *testing.T) 
 	}
 
 	// Wording-only change: presentation digest moves, semantics still match, and
-	// publication is not blocked but the drift is reported.
+	// `review status` keeps reporting the distinct stale_presentation state. A
+	// formal delivery still refuses it, because a hand-edited figure must never
+	// ship without a re-approval.
 	reworded := cloneRecord(t, funding.record)
 	for index := range reworded.Expressions {
 		if reworded.Expressions[index].ID == "claim:q-funding" {
 			reworded.Expressions[index].Langs["zh-CN"] = review.ExpressionText{Text: fundingCaveatText + "（措辞微调）"}
 		}
 	}
-	presentation, err := review.Validate(reworded, review.ValidateOptions{Input: inputFor(t, fixture), RequireApproved: true})
+	presentation, err := review.Validate(reworded, review.ValidateOptions{Input: inputFor(t, fixture)})
 	if err != nil {
-		t.Fatalf("presentation-only drift blocked publication: %v", err)
+		t.Fatalf("status-only validation rejected a wording change: %v", err)
 	}
 	if presentation.Status != review.StatusStalePresentation {
 		t.Fatalf("wording-only status = %q, want stale_presentation", presentation.Status)
 	}
 	if !presentation.Approved {
-		t.Fatalf("presentation-only drift must keep the review approved")
+		t.Fatalf("presentation-only drift must keep the review approved in status reporting")
+	}
+	if _, err := review.Compile(reworded, inputFor(t, fixture), review.CompileOptions{Lang: "zh-CN", RequireApproved: true}); err == nil {
+		t.Fatalf("a wording-stale record compiled as a formal delivery")
+	} else {
+		assertCode(t, err, "STALE_PRESENTATION_REVIEW")
 	}
 }
 

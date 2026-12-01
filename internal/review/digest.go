@@ -15,7 +15,8 @@ import (
 //     disposition. Any change here invalidates the review (stale_semantic).
 //   - PresentationDigest covers reading-path order, expressions (wording), and
 //     the declared display of a derived value. A change here is reported as
-//     stale_presentation and does not block publication.
+//     stale_presentation: a distinct status for editors, and a blocking
+//     rejection for a formal delivery (STALE_PRESENTATION_REVIEW).
 type Digests struct {
 	Semantic     string
 	Presentation string
@@ -136,13 +137,31 @@ func byteRangeKey(r *ByteRange) string {
 func meaningKey(m Meaning) string {
 	value := ""
 	if m.Value != nil {
-		value = m.Value.Amount + "/" + m.Value.Unit + "/" + baselineKey(m.Value.Baseline)
+		value = m.Value.Amount + "/" + m.Value.Unit + "/" + baselineKey(m.Value.Baseline) + "/" + unitLabelsKey(m.Value.UnitLabels)
 	}
 	return strings.Join([]string{
 		m.Subject, m.Event, m.Period, m.EventYear, m.TargetYear, m.PublishedYear,
 		m.Unit, m.Geography, m.GeographyLevel, m.Definition, m.Denominator,
 		m.Baseline, m.Precision, m.Certainty, value,
 	}, "|")
+}
+
+// unitLabelsKey renders the reviewed per-language unit wording deterministically,
+// so changing a translated unit invalidates the review like any other meaning.
+func unitLabelsKey(labels map[string]string) string {
+	if len(labels) == 0 {
+		return ""
+	}
+	langs := make([]string, 0, len(labels))
+	for lang := range labels {
+		langs = append(langs, lang)
+	}
+	sort.Strings(langs)
+	parts := make([]string, 0, len(langs))
+	for _, lang := range langs {
+		parts = append(parts, lang+"="+labels[lang])
+	}
+	return strings.Join(parts, ",")
 }
 
 func baselineKey(b *Baseline) string {

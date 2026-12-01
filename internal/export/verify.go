@@ -8,12 +8,13 @@ package export
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode"
 
@@ -47,6 +48,9 @@ const (
 	// CodePrimaryMediaNotVisible reports a primary-evidence figure that is not
 	// rendered on the default reading path.
 	CodePrimaryMediaNotVisible = "PRIMARY_MEDIA_NOT_VISIBLE"
+	// CodeChapterUnresolved reports a --doc verification that cannot bind its
+	// document to any chapter of the delivery.
+	CodeChapterUnresolved = "CHAPTER_UNRESOLVED"
 )
 
 // FinalOutputChecks is the ordered list of checks the release gate runs. It is
@@ -146,13 +150,28 @@ type VerifyChapter struct {
 
 // VerifyOptions carries the optional bundle context for `deepread verify`.
 type VerifyOptions struct {
-	BookDir        string
+	BookDir string
+	// DocPath is the single-document shorthand; DocPaths carries the repeatable
+	// `--doc` form of a multi-document delivery, in export order.
 	DocPath        string
+	DocPaths       []string
 	ProvenancePath string
 	CompatUpstream bool
 	Chapters       []VerifyChapter
-	// FlagshipReviews maps a chapter key to the digest a review record pinned.
-	FlagshipReviews map[string]string
+}
+
+// documentPaths returns every --doc input in export order.
+func (o VerifyOptions) documentPaths() []string {
+	out := make([]string, 0, len(o.DocPaths)+1)
+	for _, path := range o.DocPaths {
+		if strings.TrimSpace(path) != "" {
+			out = append(out, path)
+		}
+	}
+	if strings.TrimSpace(o.DocPath) != "" {
+		out = append(out, o.DocPath)
+	}
+	return out
 }
 
 // ReviewBinding is one reviewed chapter's expectation for the gate: the exact
@@ -170,12 +189,18 @@ type ReviewBinding struct {
 // verifyScope is the exporter-internal form of the verification context.
 type verifyScope struct {
 	compatUpstream bool
+	// publishing marks the export release gate (a staged document about to be
+	// published) as opposed to a standalone re-verification of a live delivery.
+	publishing bool
+	// noJS records that the delivery ships without its constant runtime, so a
+	// <noscript> fallback is the visible reading path.
+	noJS           bool
+	bookMode       bool
 	mode           string
 	lang           string
 	outPath        string
 	externalAssets bool
 	chapters       []VerifyChapter
-	reviews        map[string]string
 	reviewBindings []ReviewBinding
 	provenance     *RunProvenance
 }
@@ -193,7 +218,6 @@ func Verify(target string, opts VerifyOptions) (VerifyReport, error) {
 		compatUpstream: opts.CompatUpstream,
 		outPath:        target,
 		chapters:       opts.Chapters,
-		reviews:        opts.FlagshipReviews,
 	}
 	provenancePath := strings.TrimSpace(opts.ProvenancePath)
 	if provenancePath == "" {
@@ -212,23 +236,45 @@ func Verify(target string, opts VerifyOptions) (VerifyReport, error) {
 		scope.externalAssets = provenance.ExportOptions.ExternalAssets
 		scope.mode = provenance.ExportOptions.Mode
 		scope.lang = provenance.ExportOptions.Lang
+		scope.noJS = provenance.ExportOptions.NoJS
+	}
+	if scope.provenance == nil {
+		// Without recorded export options the presence of the constant runtime
+		// decides whether a <noscript> fallback is hidden, and the scan needs
+		// that answer while it walks the document.
+		scope.noJS = !strings.Contains(string(rendered), "<script")
+	}
+	// The document itself is scanned before the bundle contexts load, because
+	// resolving a repeatable --doc to its chapter prefix needs the rendered
+	// chapters (data-chapter / data-slug / data-stable-id) as evidence.
+	scan, err := scanRenderedHTML(string(rendered), scope)
+	if err != nil {
+		return VerifyReport{}, fmt.Errorf("scan rendered HTML: %w", err)
+	}
+	if scope.mode == "" {
+		scope.mode = scan.scope.mode
+	}
+	if scope.lang == "" {
+		scope.lang = scan.scope.lang
 	}
 	if strings.TrimSpace(opts.BookDir) != "" {
+		scope.bookMode = true
 		if err := verifyBookContext(opts.BookDir, &scope); err != nil {
 			return VerifyReport{}, err
 		}
 	}
-	if strings.TrimSpace(opts.DocPath) != "" {
-		if err := verifyDocContext(opts.DocPath, &scope); err != nil {
+	if docPaths := opts.documentPaths(); len(docPaths) > 0 {
+		if err := verifyDocContext(docPaths, scan, &scope); err != nil {
 			return VerifyReport{}, err
 		}
 	}
-	return verifyRendered(rendered, scope)
+	scan.scope = scope
+	scan.finish()
+	return evaluateRendered(scan, rendered, scope)
 }
 
 // verifyBookContext re-checks the book-level contracts a published delivery
-// depends on: clean-rule freshness and, when a review record exists, flagship
-// review digests. A missing record is permitted before #34 lands.
+// depends on: clean-rule freshness and every per-chapter review record.
 func verifyBookContext(bookDir string, scope *verifyScope) error {
 	raw, err := os.ReadFile(filepath.Join(bookDir, "book.json"))
 	if err != nil {
@@ -240,13 +286,6 @@ func verifyBookContext(bookDir string, scope *verifyScope) error {
 	}
 	if metadata.CleanRulesVersion != nil && *metadata.CleanRulesVersion < ingest.CurrentCleanRulesVersion {
 		return fmt.Errorf("%w: book.json cleanRulesVersion=%d, current=%d", ErrStaleCleanRules, *metadata.CleanRulesVersion, ingest.CurrentCleanRulesVersion)
-	}
-	reviews, err := loadReviewRecord(bookDir)
-	if err != nil {
-		return err
-	}
-	if scope.reviews == nil {
-		scope.reviews = reviews
 	}
 	bindings, err := chapterReviewBindings(bookDir, metadata, scope)
 	if err != nil {
@@ -299,35 +338,265 @@ func chapterReviewBindings(bookDir string, metadata bookManifest, scope *verifyS
 	return out, nil
 }
 
-func verifyDocContext(docPath string, scope *verifyScope) error {
-	snap, err := bundle.LoadDocSnapshot(docPath, "")
-	if err != nil {
-		return fmt.Errorf("verify --doc: %w", err)
+// verifyDocContext binds every repeatable `--doc` input to its chapter in the
+// delivery, checks the multi-document input fingerprint, and pins the chapter's
+// reviewed reading path. A doc resolves to its prefix from run provenance, from
+// book.json, or from the rendered chapter attributes, never from a hardcoded
+// "c01".
+func verifyDocContext(docPaths []string, scan *htmlScan, scope *verifyScope) error {
+	snaps := make([]bundle.DocSnapshot, 0, len(docPaths))
+	seen := map[string]bool{}
+	for _, docPath := range docPaths {
+		canonical, err := filepath.Abs(docPath)
+		if err != nil {
+			canonical = docPath
+		}
+		if seen[canonical] {
+			continue
+		}
+		seen[canonical] = true
+		snap, err := bundle.LoadDocSnapshot(docPath, "")
+		if err != nil {
+			return fmt.Errorf("verify --doc: %w", err)
+		}
+		snaps = append(snaps, snap)
 	}
-	fingerprint := inputFingerprint([]bundle.DocSnapshot{snap}, nil)
-	if scope.provenance != nil && scope.provenance.InputFingerprint != "" && scope.provenance.InputFingerprint != fingerprint {
-		return &VerificationError{
-			Code:    CodeProvenanceMismatch,
-			Message: fmt.Sprintf("the document bundle does not match the fingerprint recorded in run provenance (recorded %s, current %s)", scope.provenance.InputFingerprint, fingerprint),
-			Hint:    "Re-export the delivery after re-preparing the bundle, or verify the HTML that was actually published.",
+	if scope.provenance != nil && scope.provenance.InputFingerprint != "" {
+		// A book export fingerprints its book.json alongside the chapters, while
+		// an aggregated multi-document export fingerprints the documents only.
+		// Both shapes are legitimate, so a delivery matches when either one does.
+		candidates := []string{inputFingerprint(snaps, nil)}
+		if bookRaw, ok := governingBookRaw(snaps); ok {
+			candidates = append(candidates, inputFingerprint(snaps, bookRaw))
+		}
+		matched := false
+		for _, candidate := range candidates {
+			if candidate == scope.provenance.InputFingerprint {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return &VerificationError{
+				Code:    CodeProvenanceMismatch,
+				Message: fmt.Sprintf("the --doc bundles do not match the fingerprint recorded in run provenance (recorded %s, current %s)", scope.provenance.InputFingerprint, candidates[0]),
+				Hint:    "Pass every --doc of the delivery in export order, re-export the delivery after re-preparing the bundles, or verify the HTML that was actually published.",
+			}
 		}
 	}
-	record, found, err := review.Load(docPath)
-	if err != nil {
-		return fmt.Errorf("verify --doc: %w", err)
+	for _, snap := range snaps {
+		record, found, err := review.Load(snap.DocPath)
+		if err != nil {
+			return fmt.Errorf("verify --doc: %w", err)
+		}
+		if !found {
+			continue
+		}
+		prefix := resolveChapterPrefix(snap.DocPath, snap, scan, scope.provenance)
+		if prefix == "" {
+			return &VerificationError{
+				Code:    CodeChapterUnresolved,
+				Message: fmt.Sprintf("verify --doc: cannot bind %s to a chapter of this delivery", filepath.Base(snap.DocPath)),
+				Hint:    "Pass the document's slug as --doc, verify with --book <book-dir>, or verify the HTML the bundle was exported into.",
+			}
+		}
+		// A reviewed chapter must stay approved, semantically fresh, and
+		// wording-fresh for any formal delivery.
+		binding, err := buildReviewBinding(snap.DocPath, record, true, []string{scope.lang}, prefix)
+		if err != nil {
+			return fmt.Errorf("verify --doc: %w", err)
+		}
+		scope.reviewBindings = append(scope.reviewBindings, binding)
 	}
-	if !found {
-		return nil
-	}
-	// A reviewed chapter must stay approved and semantically fresh for any
-	// formal delivery; the flagship tier additionally requires the book-level
-	// digest index, which verifyBookContext checks separately.
-	binding, err := buildReviewBinding(docPath, record, true, []string{scope.lang}, "c01")
-	if err != nil {
-		return fmt.Errorf("verify --doc: %w", err)
-	}
-	scope.reviewBindings = append(scope.reviewBindings, binding)
 	return nil
+}
+
+// governingBookRaw reads the book.json that governs the first document, so the
+// input fingerprint can reproduce a book export exactly.
+func governingBookRaw(snaps []bundle.DocSnapshot) ([]byte, bool) {
+	if len(snaps) == 0 {
+		return nil, false
+	}
+	absolute, err := filepath.Abs(snaps[0].DocPath)
+	if err != nil {
+		absolute = snaps[0].DocPath
+	}
+	raw, err := os.ReadFile(filepath.Join(bookManifestDir(absolute), "book.json"))
+	if err != nil {
+		return nil, false
+	}
+	return raw, true
+}
+
+// resolveChapterPrefix binds one document to the chapter prefix it was exported
+// as. Provenance and book.json are authoritative; the rendered chapter
+// attributes are the fallback for a delivery verified without either.
+func resolveChapterPrefix(docPath string, snap bundle.DocSnapshot, scan *htmlScan, provenance *RunProvenance) string {
+	candidates := chapterIdentityCandidates(docPath, snap)
+	if provenance != nil {
+		for _, chapter := range provenance.Chapters {
+			if chapter.Prefix == "" {
+				continue
+			}
+			if identityMatches(candidates, chapter.Slug) || identityMatches(candidates, chapter.StableID) ||
+				identityMatches(candidates, chapter.BundleID) {
+				return chapter.Prefix
+			}
+		}
+	}
+	if scan == nil {
+		return ""
+	}
+	for _, chapter := range scan.chapters {
+		if identityMatches(candidates, chapter.slug) || identityMatches(candidates, chapter.stableID) {
+			return chapter.key
+		}
+	}
+	if len(scan.chapters) == 1 {
+		return scan.chapters[0].key
+	}
+	// Last resort for an aggregated delivery whose chapters carry no routing:
+	// bind the document to the one chapter that actually renders its prose.
+	best, bestScore, ambiguous := "", 0, false
+	for _, chapter := range scan.chapters {
+		score := chapterDocumentScore(chapter, snap)
+		switch {
+		case score > bestScore:
+			best, bestScore, ambiguous = chapter.key, score, false
+		case score > 0 && score == bestScore:
+			ambiguous = true
+		}
+	}
+	if ambiguous {
+		return ""
+	}
+	return best
+}
+
+// chapterDocumentScore counts the document blocks a rendered chapter actually
+// shows, in either the original or the delivered language.
+func chapterDocumentScore(chapter *scanChapter, snap bundle.DocSnapshot) int {
+	visible := normalizeVisibleText(chapter.text.String())
+	if visible == "" {
+		return 0
+	}
+	score := 0
+	for _, block := range bundle.ExtractBlocks(snap.DocBytes, snap.Manifest) {
+		texts := []string{block.Text}
+		if snap.Translation != nil {
+			if entry, ok := snap.Translation.Entries[block.ID]; ok && entry.SourceHash == block.SourceHash {
+				texts = append(texts, entry.Text)
+			}
+		}
+		for _, candidate := range texts {
+			normalized := normalizeVisibleText(candidate)
+			if len([]rune(normalized)) < 12 {
+				continue
+			}
+			if strings.Contains(visible, normalized) {
+				score++
+				break
+			}
+		}
+	}
+	return score
+}
+
+// chapterIdentityCandidates lists every identifier a document is known by: the
+// book.json routing entry, the manifest bundle id, and the path components.
+func chapterIdentityCandidates(docPath string, snap bundle.DocSnapshot) []string {
+	seen := map[string]bool{}
+	out := make([]string, 0, 6)
+	add := func(value string) {
+		value = strings.ToLower(strings.TrimSpace(value))
+		if value == "" || seen[value] {
+			return
+		}
+		seen[value] = true
+		out = append(out, value)
+	}
+	add(snap.Manifest.BundleID)
+	absolute, err := filepath.Abs(docPath)
+	if err != nil {
+		absolute = docPath
+	}
+	if metadata, ok := bookManifestFor(absolute); ok {
+		bookDir := bookManifestDir(absolute)
+		for _, chapter := range metadata.Chapters {
+			entry := chapter.DocPath
+			if !filepath.IsAbs(entry) {
+				entry = filepath.Join(bookDir, filepath.FromSlash(entry))
+			}
+			if samePath(entry, absolute) {
+				add(chapter.Slug)
+				add(chapter.StableID)
+			}
+		}
+	}
+	base := strings.TrimSuffix(filepath.Base(docPath), filepath.Ext(docPath))
+	add(base)
+	parent := filepath.Base(filepath.Dir(docPath))
+	add(parent)
+	if index := strings.Index(parent, "-"); index > 0 && index+1 < len(parent) {
+		if _, err := strconv.Atoi(parent[:index]); err == nil {
+			add(parent[index+1:])
+		}
+	}
+	return out
+}
+
+// bookManifestFor walks up from a document to the nearest book.json and returns
+// its parsed chapter routing. A document outside a book is not an error.
+func bookManifestFor(docPath string) (bookManifest, bool) {
+	dir := filepath.Dir(docPath)
+	for level := 0; level < 6; level++ {
+		raw, err := os.ReadFile(filepath.Join(dir, "book.json"))
+		if err == nil {
+			var metadata bookManifest
+			if json.Unmarshal(raw, &metadata) == nil {
+				return metadata, true
+			}
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	return bookManifest{}, false
+}
+
+// bookManifestDir returns the directory whose book.json governs docPath.
+func bookManifestDir(docPath string) string {
+	absolute, err := filepath.Abs(docPath)
+	if err != nil {
+		absolute = docPath
+	}
+	dir := filepath.Dir(absolute)
+	for level := 0; level < 6; level++ {
+		if _, err := os.Stat(filepath.Join(dir, "book.json")); err == nil {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	return filepath.Dir(absolute)
+}
+
+func identityMatches(candidates []string, key string) bool {
+	key = strings.ToLower(strings.TrimSpace(key))
+	if key == "" {
+		return false
+	}
+	for _, candidate := range candidates {
+		if candidate == key {
+			return true
+		}
+	}
+	return false
 }
 
 // buildReviewBinding validates one record against its live chapter and records
@@ -345,6 +614,7 @@ func buildReviewBinding(docPath string, record review.Record, requireApproved bo
 	report, err := review.Validate(record, review.ValidateOptions{
 		Input:           review.Input{DocBytes: docBytes, Manifest: manifest, Blocks: blocks, ChapterDir: filepath.Dir(docPath)},
 		RequireApproved: requireApproved,
+		Lang:            firstNonEmptyString(langs...),
 	})
 	if err != nil {
 		return ReviewBinding{}, err
@@ -396,43 +666,10 @@ func buildReviewBinding(docPath string, record review.Record, requireApproved bo
 	}, nil
 }
 
-// ReviewRecordPath is the book-level flagship review record (#34 hook).
-func ReviewRecordPath(bookDir string) string {
-	return filepath.Join(bookDir, ".deepread", "review-record.json")
-}
-
-// reviewRecord is the minimal #34 review-record contract the gate understands.
-type reviewRecord struct {
-	SchemaVersion int                               `json:"schemaVersion"`
-	Chapters      map[string]reviewRecordChapterRef `json:"chapters"`
-}
-
-type reviewRecordChapterRef struct {
-	Status string `json:"status,omitempty"`
-	Digest string `json:"digest,omitempty"`
-}
-
-func loadReviewRecord(bookDir string) (map[string]string, error) {
-	if strings.TrimSpace(bookDir) == "" {
-		return nil, nil
-	}
-	raw, err := os.ReadFile(ReviewRecordPath(bookDir))
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("read review record: %w", err)
-	}
-	var record reviewRecord
-	if err := json.Unmarshal(raw, &record); err != nil {
-		return nil, fmt.Errorf("parse review record: %w", err)
-	}
-	out := make(map[string]string, len(record.Chapters))
-	for key, chapter := range record.Chapters {
-		out[key] = strings.TrimSpace(chapter.Digest)
-	}
-	return out, nil
-}
+// verifyRenderedAbove is intentionally absent: the book-level review-record
+// placeholder protocol was removed in favor of the per-chapter
+// .deepread/review-record.json single source of truth, which
+// chapterReviewBindings loads for every chapter.
 
 // verifyRendered runs every final-output check against one rendered document.
 func verifyRendered(rendered []byte, scope verifyScope) (VerifyReport, error) {
@@ -440,6 +677,14 @@ func verifyRendered(rendered []byte, scope verifyScope) (VerifyReport, error) {
 	if err != nil {
 		return VerifyReport{}, fmt.Errorf("scan rendered HTML: %w", err)
 	}
+	scan.scope = scope
+	scan.finish()
+	return evaluateRendered(scan, rendered, scope)
+}
+
+// evaluateRendered turns one completed scan into the report and the structured
+// rejection the gate raises.
+func evaluateRendered(scan *htmlScan, rendered []byte, scope verifyScope) (VerifyReport, error) {
 	issues := scan.issues
 	if scope.provenance != nil {
 		actual := bundle.SHA256Hex(rendered)
@@ -474,7 +719,7 @@ func verifyRendered(rendered []byte, scope verifyScope) (VerifyReport, error) {
 		Target:       scope.outPath,
 		OK:           len(issues) == 0,
 		CompatMode:   compatMode,
-		Checks:       append([]string{}, FinalOutputChecks...),
+		Checks:       reportChecks(scope),
 		ChapterCount: len(scan.chapters),
 		Provenance:   "absent",
 		Issues:       issues,
@@ -483,14 +728,34 @@ func verifyRendered(rendered []byte, scope verifyScope) (VerifyReport, error) {
 		report.Provenance = "verified"
 	}
 	if len(issues) > 0 {
+		message := fmt.Sprintf("%d final-output check(s) failed", len(issues))
+		hint := "Repair each diagnostic and re-run `deepread verify`."
+		if scope.publishing {
+			message += "; the delivery was not published"
+			hint = "Repair each diagnostic and re-run `deepread export`."
+		}
 		return report, &VerificationError{
 			Code:    issues[0].Code,
-			Message: fmt.Sprintf("%d final-output check(s) failed; the delivery was not published", len(issues)),
-			Hint:    "Repair each diagnostic and re-run `deepread export` (or `deepread verify` after editing the bundle).",
+			Message: message,
+			Hint:    hint,
 			Issues:  issues,
 		}
 	}
 	return report, nil
+}
+
+// reportChecks reports exactly the check set the delivery claims. When run
+// provenance records the release scope the two lists must never disagree, and
+// clean-rule freshness is only reported when the run actually covers it.
+func reportChecks(scope verifyScope) []string {
+	if scope.provenance != nil && len(scope.provenance.ValidationScope.Checks) > 0 {
+		return append([]string{}, scope.provenance.ValidationScope.Checks...)
+	}
+	checks := append([]string{}, FinalOutputChecks...)
+	if scope.bookMode {
+		checks = append(checks, "clean-rules-version")
+	}
+	return checks
 }
 
 // ---------------------------------------------------------------------------
@@ -519,12 +784,14 @@ type scanImage struct {
 type scanTable struct {
 	chapter string
 	module  string
+	genui   bool
 	headers []string
 }
 
 type scanChapter struct {
 	key       string
 	slug      string
+	stableID  string
 	tier      string
 	role      string
 	modules   int
@@ -548,6 +815,8 @@ type openFrame struct {
 	module    string
 	hidden    bool
 	prose     bool
+	genui     bool
+	proseFace bool
 	inactive  bool
 	header    bool
 	deferred  bool
@@ -604,7 +873,6 @@ func scanRenderedHTML(rendered string, scope verifyScope) (*htmlScan, error) {
 			scan.text(string(tokenizer.Text()))
 		}
 	}
-	scan.finish()
 	return scan, nil
 }
 
@@ -701,6 +969,108 @@ func (s *htmlScan) deferred() bool {
 	return false
 }
 
+// inGenUISurface reports whether the cursor sits inside an editorial GenUI
+// surface (a `.dr-face-genui` panel or a `.dr-module` section). Only those
+// surfaces are subject to the banned generic key-value table rule.
+func (s *htmlScan) inGenUISurface() bool {
+	for i := len(s.frames) - 1; i >= 0; i-- {
+		if s.frames[i].genui {
+			return true
+		}
+	}
+	return false
+}
+
+// inProseSurface reports whether the cursor sits inside immutable original or
+// translated prose, which the editorial rules can never rewrite and therefore
+// must never reject.
+func (s *htmlScan) inProseSurface() bool {
+	for i := len(s.frames) - 1; i >= 0; i-- {
+		if s.frames[i].proseFace {
+			return true
+		}
+	}
+	return false
+}
+
+// proseSurfaceClass reports a container that renders immutable prose: the
+// reading face, its per-section prose wrapper, the original/translated prose
+// layers, and citation previews.
+func proseSurfaceClass(class string) bool {
+	for _, name := range strings.Fields(class) {
+		switch name {
+		case "dr-sec-prose", "dr-face-read", "dr-orig", "dr-translated", "dr-orig-full", "dr-orig-inline", "dr-preview", "dr-quote":
+			return true
+		}
+		if strings.HasPrefix(name, "dr-orig-") || strings.HasPrefix(name, "dr-translated-") {
+			return true
+		}
+	}
+	return false
+}
+
+// genuiSurfaceClass reports a container that renders the editorial GenUI face.
+func genuiSurfaceClass(class string) bool {
+	for _, name := range strings.Fields(class) {
+		switch name {
+		case "dr-face-genui", "dr-module", "dr-inline-module", "dr-module-body":
+			return true
+		}
+	}
+	return false
+}
+
+// hiddenClassNames are the utility classes the reader CSS renders invisible
+// (screen-reader text, the collapsed inline original, and empty placeholders).
+var hiddenClassNames = []string{
+	"sr-only", "visually-hidden", "dr-sr-only", "dr-visually-hidden",
+	"dr-orig-inline", "dr-inline-empty", "dr-hidden", "dr-synthetic-placeholder",
+}
+
+var (
+	hiddenStyleRE = regexp.MustCompile(`(?i)(?:display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(?:\.0*)?\s*(?:;|"|$)|font-size\s*:\s*0(?:\.0*)?(?:px|em|rem|%)?\s*(?:;|"|$)|clip-path\s*:\s*inset\(|text-indent\s*:\s*-999)`)
+	hiddenSizeRE  = regexp.MustCompile(`(?i)(?:width\s*:\s*0(?:\.0*)?(?:px|em|rem|%)?\s*(?:;|"|$)|height\s*:\s*0(?:\.0*)?(?:px|em|rem|%)?\s*(?:;|"|$))`)
+)
+
+// styleHidesContent reports an inline style that removes an element from the
+// rendered reading path.
+func styleHidesContent(style string) bool {
+	if strings.TrimSpace(style) == "" {
+		return false
+	}
+	if hiddenStyleRE.MatchString(style) {
+		return true
+	}
+	return len(hiddenSizeRE.FindAllString(style, -1)) >= 2
+}
+
+// hiddenByClassName reports the reader utility class that renders an element
+// invisible, if any.
+func hiddenByClassName(attrs map[string]string) string {
+	if strings.TrimSpace(attrs["class"]) == "" {
+		return ""
+	}
+	for _, name := range hiddenClassNames {
+		if hasClass(attrs, name) {
+			return name
+		}
+	}
+	return ""
+}
+
+// classHidesContent reports a utility class that is invisible in this reading
+// mode. The inline original gloss is display:none except in bilingual mode,
+// where it is the visible carrier of the original prose.
+func classHidesContent(className, mode string) bool {
+	if className == "" {
+		return false
+	}
+	if className == "dr-orig-inline" && mode == bundle.ReadModeBilingual {
+		return false
+	}
+	return true
+}
+
 func (s *htmlScan) addIssue(issue VerifyIssue) { s.issues = append(s.issues, issue) }
 
 func (s *htmlScan) startElement(token *xhtml.Token, selfClosing bool) {
@@ -733,11 +1103,12 @@ func (s *htmlScan) startElement(token *xhtml.Token, selfClosing bool) {
 	}
 	if tag == "article" && !inert && attrs["id"] != "" {
 		chapter := &scanChapter{
-			key:  attrs["id"],
-			slug: attrs["data-slug"],
-			tier: attrs["data-tier"],
-			role: attrs["data-role"],
-			alts: map[string]bool{},
+			key:      attrs["id"],
+			slug:     attrs["data-slug"],
+			stableID: firstNonEmptyString(attrs["data-stable-id"], attrs["data-stableid"]),
+			tier:     attrs["data-tier"],
+			role:     attrs["data-role"],
+			alts:     map[string]bool{},
 		}
 		s.chapters = append(s.chapters, chapter)
 		s.byPrefix[chapter.key] = chapter
@@ -758,7 +1129,21 @@ func (s *htmlScan) startElement(token *xhtml.Token, selfClosing bool) {
 	if strings.Contains(class, "dr-translated") && s.scope.mode == bundle.ReadModeOriginal {
 		frame.inactive = true
 	}
+	if genuiSurfaceClass(class) || strings.EqualFold(attrs["data-face-panel"], "genui") {
+		frame.genui = true
+	}
+	if proseSurfaceClass(class) {
+		frame.proseFace = true
+	}
 	if _, hidden := attrs["hidden"]; hidden || strings.EqualFold(attrs["aria-hidden"], "true") {
+		frame.hidden = true
+	}
+	if styleHidesContent(attrs["style"]) || classHidesContent(hiddenByClassName(attrs), s.scope.mode) {
+		frame.hidden = true
+	}
+	// A <noscript> fallback is hidden precisely when the constant runtime is
+	// enabled; only an explicit --no-js delivery reads it.
+	if tag == "noscript" && !s.scope.noJS {
 		frame.hidden = true
 	}
 	// Deferred content (a collapsed disclosure, a hover card, a preview pane)
@@ -779,7 +1164,16 @@ func (s *htmlScan) startElement(token *xhtml.Token, selfClosing bool) {
 		}
 	}
 	if tag == "table" && !inert {
-		s.tables = append(s.tables, scanTable{chapter: s.activeChapterKey(), module: s.activeModule()})
+		// The banned generic key-value rule is an editorial GenUI rule. A table
+		// inside the immutable original or translated prose can never be fixed
+		// by the author, so it is always exempt.
+		inGenUI := frame.genui || s.inGenUISurface()
+		inProse := frame.proseFace || s.inProseSurface() || s.deferred()
+		s.tables = append(s.tables, scanTable{
+			chapter: s.activeChapterKey(),
+			module:  s.activeModule(),
+			genui:   inGenUI && !inProse,
+		})
 	}
 	if tag == "img" && !inert {
 		s.images = append(s.images, scanImage{chapter: s.activeChapterKey(), src: attrs["src"], alt: attrs["alt"], labels: attrs})
@@ -1052,7 +1446,10 @@ func (s *htmlScan) finish() {
 			s.addIssue(VerifyIssue{Code: code, Chapter: jump.chapter, Module: jump.module, ID: jump.target, Message: message, Hint: hint})
 		}
 	}
-	// Empty reading faces and flagship review freshness.
+	// Empty reading faces and flagship review freshness. The per-chapter
+	// .deepread/review-record.json is the only review SSOT: a flagship chapter
+	// that carries a record must still be fresh, and a chapter without one stays
+	// a legacy bundle.
 	for _, chapter := range s.chapters {
 		tier := s.tierFor(chapter)
 		if tier == bundle.TierReadOnly || tier == bundle.TierExclude {
@@ -1067,27 +1464,24 @@ func (s *htmlScan) finish() {
 				Hint:    "Restore the chapter prose or compile the chapter out of scope; a formal delivery may not ship an empty reading face.",
 			})
 		}
-		if tier != bundle.TierFlagship || len(s.scope.reviews) == 0 {
+		if tier != bundle.TierFlagship {
+			continue
+		}
+		binding, ok := s.bindingForChapter(chapter)
+		if !ok {
 			continue
 		}
 		key := chapter.slug
 		if key == "" {
 			key = chapter.key
 		}
-		digest, recorded := s.scope.reviews[key]
-		if !recorded {
+		if binding.Status != review.StatusFresh {
 			s.addIssue(VerifyIssue{
-				Code: CodeStaleReviewRecord, Chapter: chapter.key, ID: key,
-				Message: fmt.Sprintf("flagship chapter %q has no review record entry", key),
-				Hint:    "Record the flagship review (status + digest) before publishing, or mark the chapter standard.",
-			})
-			continue
-		}
-		if expected := s.expectedContentHash(chapter.key); expected != "" && digest != "" && digest != expected {
-			s.addIssue(VerifyIssue{
-				Code: CodeStaleReviewRecord, Chapter: chapter.key, ID: key,
-				Message: fmt.Sprintf("flagship chapter %q changed after review (recorded digest %s, current %s)", key, digest, expected),
-				Hint:    "Re-run the flagship review and update .deepread/review-record.json before publishing.",
+				Code:    CodeStaleReviewRecord,
+				Chapter: chapter.key,
+				ID:      key,
+				Message: fmt.Sprintf("flagship chapter %q has a review record in status %q; a formal delivery requires a fresh approval", key, binding.Status),
+				Hint:    "Re-review the chapter (facts and wording) and re-sign .deepread/review-record.json before publishing.",
 			})
 		}
 	}
@@ -1097,11 +1491,13 @@ func (s *htmlScan) finish() {
 	for _, binding := range s.scope.reviewBindings {
 		s.checkReviewBinding(binding)
 	}
-	// Banned generic key-value tables, unless the delivery is an explicit
-	// upstream compatibility export.
+	// Banned generic key-value tables inside the editorial GenUI surface, unless
+	// the delivery is an explicit upstream compatibility export. Tables rendered
+	// from the immutable original or translated prose are never scanned: their
+	// wording cannot be edited by the author.
 	if !s.scope.compatUpstream {
 		for _, table := range s.tables {
-			if len(table.headers) != 2 {
+			if !table.genui || len(table.headers) != 2 {
 				continue
 			}
 			if view.GenericKVTablePair(table.headers[0], table.headers[1]) {
@@ -1121,16 +1517,16 @@ func (s *htmlScan) finish() {
 	}
 }
 
-func (s *htmlScan) expectedContentHash(prefix string) string {
-	if s.scope.provenance == nil {
-		return ""
-	}
-	for _, chapter := range s.scope.provenance.Chapters {
-		if chapter.Prefix == prefix {
-			return chapter.ContentHash
+// bindingForChapter returns the live review binding that describes a chapter.
+func (s *htmlScan) bindingForChapter(chapter *scanChapter) (ReviewBinding, bool) {
+	for _, binding := range s.scope.reviewBindings {
+		for _, key := range binding.Keys {
+			if key != "" && (key == chapter.key || key == chapter.slug || key == chapter.stableID) {
+				return binding, true
+			}
 		}
 	}
-	return ""
+	return ReviewBinding{}, false
 }
 
 func (s *htmlScan) imageIssue(image scanImage) *VerifyIssue {
@@ -1193,7 +1589,7 @@ func (s *htmlScan) chapterForBinding(binding ReviewBinding) *scanChapter {
 			if key == "" {
 				continue
 			}
-			if key == chapter.key || key == chapter.slug {
+			if key == chapter.key || key == chapter.slug || key == chapter.stableID {
 				return chapter
 			}
 		}
@@ -1226,7 +1622,9 @@ func (s *htmlScan) checkReviewBinding(binding ReviewBinding) {
 			langs = append(langs, lang)
 		}
 	}
-	sort.Strings(langs[1:])
+	if len(langs) > 1 {
+		sort.Strings(langs[1:])
+	}
 	visible := normalizeVisibleText(chapter.text.String())
 	var defaultIssues []VerifyIssue
 	for index, lang := range langs {

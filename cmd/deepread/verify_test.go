@@ -198,3 +198,52 @@ func TestCLIVerifyDocContext(t *testing.T) {
 		t.Fatalf("changed bundle code = %q, want %q", body.Error.Code, export.CodeProvenanceMismatch)
 	}
 }
+
+// TestCLIVerifyAcceptsRepeatableDocFlags pins the multi-document verify form:
+// `verify multi.html --doc a.md --doc b.md` proves both documents belong to the
+// delivery, and a repeated flag never collapses onto the last value.
+func TestCLIVerifyAcceptsRepeatableDocFlags(t *testing.T) {
+	fixture, err := testkit.BuildMiniBook(t.TempDir(), "Two Chapters", []testkit.ChapterSpec{
+		{
+			Index: 1, Slug: "quiet-rivers", Title: "The Ledger of Quiet Rivers", Role: testkit.RoleArticle,
+			Blocks: []testkit.Block{
+				{Kind: "h1", EN: "The Ledger of Quiet Rivers", ZH: "静河账簿"},
+				{Kind: "h2", EN: "Ledger", ZH: "账簿"},
+				{Kind: "p", EN: "The archivist catalogued a synthetic river ledger for five years.", ZH: "这位档案管理员用了五年整理一份合成的河流账簿。"},
+			},
+		},
+		{
+			Index: 2, Slug: "reviewed-funding", Title: "Reviewed Funding", Role: testkit.RoleArticle,
+			Blocks: []testkit.Block{
+				{Kind: "h1", EN: "Reviewed Funding", ZH: "受审阅的资金"},
+				{Kind: "h2", EN: "Amounts", ZH: "金额"},
+				{Kind: "p", EN: "The synthetic pledge total stayed flat across the reviewed period.", ZH: "在受审阅期间，合成承诺总额保持不变。"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("build multi-doc fixture: %v", err)
+	}
+	first, err := fixture.Chapter("quiet-rivers")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := fixture.Chapter("reviewed-funding")
+	if err != nil {
+		t.Fatal(err)
+	}
+	outPath := filepath.Join(t.TempDir(), "multi.html")
+	mustRun(t, "", "export", first.DocPath, second.DocPath, "-o", outPath, "--mode", "translated", "--lang", "zh-CN")
+	report := decode[export.VerifyReport](t, mustRun(t, "", "verify", outPath, "--doc", first.DocPath, "--doc", second.DocPath))
+	if !report.OK || report.ChapterCount != 2 || report.Provenance != "verified" {
+		t.Fatalf("repeatable --doc verify did not pass: %#v", report)
+	}
+	// Dropping the run provenance keeps the delivery verifiable per document.
+	if err := os.Remove(export.ProvenancePath(outPath)); err != nil {
+		t.Fatal(err)
+	}
+	standalone := decode[export.VerifyReport](t, mustRun(t, "", "verify", outPath, "--doc", second.DocPath))
+	if !standalone.OK || standalone.Provenance != "absent" {
+		t.Fatalf("single --doc without provenance did not pass: %#v", standalone)
+	}
+}

@@ -211,7 +211,7 @@ deepread patch     <doc.md> --replace <stmt> [--replace <stmt2>] --expect-hash <
 deepread export    <doc.md> -o <out.html> [flags]
 deepread export    <doc1.md> <doc2.md> ... -o <out.html> [--title <t>] [flags]
 deepread export    --book <book-dir> [--chapters <spec>|--all-chapters] [--scope <scope>] [--allow-stale-clean] [--compat-upstream] -o <out.html> [--title <t>] [flags]
-deepread verify    <out.html> [--json] [--book <book-dir>|--doc <doc.md>] [--provenance <path>] [--compat-upstream]
+deepread verify    <out.html> [--json] [--book <book-dir>|--doc <doc.md>]... [--provenance <path>] [--compat-upstream]
 deepread review    status|validate|compile <doc.md> [--lang <bcp47>] [--require-approved] [--no-citations] [--model <m>] [--request <r>]
 ```
 
@@ -409,15 +409,18 @@ for a preview of an unfinished translation.
 `export` is also the release gate. Formal delivery defaults to the strict editorial scope: banned
 generic two-column tables (`指标|数值`, `项目|数值`, `项目|事实`, `案例|事实`, `key|value`,
 `indicator|value`, …) are rejected with `GENERIC_KV_TABLE`, and one run reports **every** offending
-chapter/module/table in `error.issues` instead of stopping at the first. Subject-named comparison
-tables and chart accessibility tables stay valid. `read_only` chapters compile as prose-only reading
+chapter/module/table in `error.issues` instead of stopping at the first. The rule is editorial and
+only applies to the GenUI surface (`.dr-face-genui`, `section.dr-module`): a table that comes from the
+immutable original or its parallel translation is never edited by the author, so it is always exempt.
+Subject-named comparison tables and chart accessibility tables stay valid. `read_only` chapters compile as prose-only reading
 faces and skip editorial GenUI validation; `exclude` chapters leave the delivery; `standard` and
 `flagship` chapters pass the publication gate.
 
-The rendered bytes are first written to a staging file in the destination directory, the complete
-final-output gate runs against that staged document, and only then is it atomically renamed into
-place. If any check fails, the staging file is deleted, a pre-existing `<out>.html` stays untouched,
-and the command exits `3` with `error.issues` naming the chapter / module / block / id.
+The rendered bytes **and** their `.run-provenance.json` are first staged in the destination directory,
+the complete final-output gate runs against that staged document, and only then are both published as
+one atomic pair. If any check or rename fails, every staging file is deleted, a pre-existing
+`<out>.html` + provenance pair stays byte-for-byte untouched, and the command exits `3` with
+`error.issues` naming the chapter / module / block / id.
 
 `--compat-upstream` is the only way to relax the scope (for an unmodified upstream `Mark Go Go`
 bundle). It never falls back silently: run provenance records `"compatMode": "upstream"` plus the
@@ -437,8 +440,9 @@ input are byte-identical. The JSON records `schemaVersion`, `binaryVersion`/`bin
 
 ```bash
 deepread verify out.html                                 # auto-discovers out.run-provenance.json
-deepread verify out.html --book books/example            # + clean-rule version and flagship review digests
-deepread verify out.html --doc bundles/essay/essay.md     # + input fingerprint
+deepread verify out.html --book books/example            # + clean-rule version and every per-chapter review record
+deepread verify out.html --doc bundles/essay/essay.md     # + input fingerprint, bound to its real chapter prefix
+deepread verify multi.html --doc a.md --doc b.md          # multi-document delivery, in export order
 deepread verify out.html --json                          # machine-readable report
 ```
 
@@ -450,7 +454,10 @@ flagship review records. Success prints `ok`, `checks`, `compatMode`, `chapterCo
 and exits `0`; any failure exits `3` with per-issue `chapter`/`module`/`block`/`id` diagnostics.
 A file edited after export fails with `PROVENANCE_MISMATCH` because `htmlSha256` no longer matches,
 and an HTML exported before run provenance existed still verifies standalone from its own
-`data-tier` / `data-lang-mode` attributes.
+`data-tier` / `data-lang-mode` attributes. A repeatable `--doc` binds each document to the chapter it
+was exported as (`c01`, `c02`, …) using run provenance, `book.json`, or the rendered chapter
+attributes — never a hardcoded `c01` — so a multi-document delivery verifies without false
+`PROVENANCE_MISMATCH` / `REQUIRES_NOT_VISIBLE` / `PRIMARY_MEDIA_NOT_VISIBLE`.
 
 ### 13. `review` — the Reviewed Reading Record (claim SSOT)
 
@@ -477,13 +484,25 @@ missing baseline (`CALC_MISSING_BASELINE`), a reused assumption with an incompat
 (`CALC_DIVIDE_BY_ZERO`), a hand-typed display that disagrees with the recomputed value
 (`CALC_OUTPUT_MISMATCH`), a shared axis across mismatched dimensions (`INCOMPARABLE_AXIS`), an
 unaccounted original image (`UNACCOUNTED_MEDIA`), a demoted primary figure
-(`MEDIA_PRIMARY_NOT_ON_PATH`), a caveat that is not beside its claim (`REQUIRES_NOT_ON_PATH`), and a
-stale or unapproved review (`STALE_REVIEW_RECORD`).
+(`MEDIA_PRIMARY_NOT_ON_PATH`), a caveat that is not beside its claim (`REQUIRES_NOT_ON_PATH`), an expression that is missing the
+declared target language (`EXPRESSION_LANG_MISSING`, so a formal Chinese delivery can never fall back
+to English), hand-typed wording that prints a figure contradicting the reviewed value
+(`EXPRESSION_VALUE_MISMATCH`), and a stale or unapproved review (`STALE_REVIEW_RECORD`, with
+`STALE_PRESENTATION_REVIEW` for wording-only drift).
+
+A structured `meaning.value` may carry `unitLabels` keyed by language
+(`{"zh-CN": "百万合成信用单位"}`), so `{{value:<claim>}}` renders the reviewed unit in the delivered
+language instead of leaking an English unit into Chinese prose.
 
 `requires[]` is never optional prose: the compiler emits it as a visible node immediately beside the
 claim, so a reader can never see the figure without the qualification. Formal `export`/`verify`
 re-check the rendered path (`REQUIRES_NOT_VISIBLE`, `CALCULATION_NOT_VISIBLE`,
 `PRIMARY_MEDIA_NOT_VISIBLE`) and require the v3 sidecar to be the compiled output of the record.
+`stale_presentation` stays a distinct status in `review status` (wording or reading-path order
+changed, the facts did not), but `--require-approved`, `review compile --require-approved`, and every
+formal `export` refuse it exactly like `stale_semantic`: a figure or caveat the reviewer never
+approved may not ship.
+
 Bundles without `.deepread/review-record.json` (legacy `v3` and `margin`) keep working unchanged.
 
 ---
@@ -510,7 +529,16 @@ Stable exit-`3` codes: `DISALLOWED_COMPONENT`, `DISALLOWED_CHART_TYPE`, `PROSE_O
 
 Final-output (release-gate) codes: `DUPLICATE_DOM_ID`, `EMPTY_READING_FACE`, `DANGLING_JUMP`,
 `UNBOUND_CLAIM`, `INVISIBLE_CITATION`, `SYNTHETIC_HEADING_LEAK`, `DOWNLOADER_WATERMARK`,
-`BROKEN_ASSET`, `STALE_REVIEW_RECORD`, `PROVENANCE_MISMATCH`.
+`BROKEN_ASSET`, `GENERIC_KV_TABLE` (GenUI tables only), `STALE_REVIEW_RECORD`,
+`PROVENANCE_MISMATCH`, `REQUIRES_NOT_VISIBLE`, `CALCULATION_NOT_VISIBLE`,
+`PRIMARY_MEDIA_NOT_VISIBLE`, `CHAPTER_UNRESOLVED`.
+
+Reviewed-reading codes: `EVIDENCE_SOURCE_MISMATCH`, `TEMPORAL_EVIDENCE_CONFLICT`,
+`COMPUTED_MARKED_REPORTED`, `CALC_MISSING_BASELINE`, `CALC_ASSUMPTION_UNIT_CONFLICT`, `CALC_CYCLE`,
+`CALC_DIVIDE_BY_ZERO`, `CALC_OUTPUT_MISMATCH`, `INCOMPARABLE_AXIS`, `UNACCOUNTED_MEDIA`,
+`MEDIA_PRIMARY_NOT_ON_PATH`, `REQUIRES_NOT_ON_PATH`, `EXPRESSION_MISSING`, `EXPRESSION_EMPTY`,
+`EXPRESSION_UNRESOLVED_SLOT`, `EXPRESSION_LANG_MISSING`, `EXPRESSION_VALUE_MISMATCH`,
+`STALE_REVIEW_RECORD`, `STALE_PRESENTATION_REVIEW`.
 
 `TRANSLATION_INCOMPLETE` / `CONFLICT` / `INVALID_ARGS` 三类错误各有明确修复路径，逐条照做即可，
 不要放宽限制、不要手改 `.genui.json` 或翻译文件。
@@ -552,7 +580,7 @@ Final-output (release-gate) codes: `DUPLICATE_DOM_ID`, `EMPTY_READING_FACE`, `DA
 | `.deepread/history/r<rev>.genui.json` | revision snapshots | `write`, `patch` |
 | `<out>.html` | the deliverable (formal gate passed, atomically published) | `export` |
 | `<out>.run-provenance.json` | run provenance: digests, plan summary, validation scope, `htmlSha256` | `export` |
-| `<book-dir>/.deepread/review-record.json` | optional flagship review record (`status` + `digest`) checked by the gate | host (#34) |
+| `<chapter-dir>/.deepread/review-record.json` | the one Reviewed Reading Record per chapter (evidence, claims, path, expressions, reviews); it is the only review SSOT the gate reads | host |
 
 Never hand-edit these files, never copy them across bundles, and never commit a real article's
 bundle or HTML into the tool repository. When in doubt, `inspect` is authoritative.

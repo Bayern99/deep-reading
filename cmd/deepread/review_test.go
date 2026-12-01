@@ -132,3 +132,112 @@ func TestCLIReviewLegacyBundleWithoutRecord(t *testing.T) {
 		t.Fatalf("help exited %d: %s", code, errOut)
 	}
 }
+
+// TestCLIReviewRequiresEveryDeclaredTargetLanguage pins EXPRESSION_LANG_MISSING:
+// deleting one language variant may never silently ship English prose inside a
+// formal Chinese delivery.
+func TestCLIReviewRequiresEveryDeclaredTargetLanguage(t *testing.T) {
+	fixture := buildCLIReviewFixture(t)
+	record, found, err := review.Load(fixture.DocPath)
+	if err != nil || !found {
+		t.Fatalf("load record: %v %v", err, found)
+	}
+	for index := range record.Expressions {
+		if record.Expressions[index].ID == "claim:q-funding" {
+			delete(record.Expressions[index].Langs, "zh-CN")
+		}
+	}
+	if err := review.Save(fixture.DocPath, record); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, args := range [][]string{
+		{"review", "validate", fixture.DocPath, "--lang", "zh-CN", "--require-approved"},
+		{"review", "compile", fixture.DocPath, "--lang", "zh-CN", "--require-approved"},
+		{"export", fixture.DocPath, "-o", filepath.Join(t.TempDir(), "lang.html"), "--mode", "translated", "--lang", "zh-CN"},
+	} {
+		_, stderr, code := runCLI(t, "", args...)
+		if code != 3 {
+			t.Fatalf("%v exited %d, want 3 (stderr: %s)", args, code, stderr)
+		}
+		body := decode[errorEnvelope](t, stderr)
+		if body.Error.Code != "EXPRESSION_LANG_MISSING" {
+			t.Fatalf("%v code = %q, want EXPRESSION_LANG_MISSING (stderr: %s)", args, body.Error.Code, stderr)
+		}
+		if !strings.Contains(body.Error.Message, "claim:q-funding") || !strings.Contains(body.Error.Message, "zh-CN") {
+			t.Fatalf("%v diagnostic does not name the expression and language: %s", args, stderr)
+		}
+	}
+
+	// An ad-hoc language the record does not declare is not a formal target, so
+	// the documented fallback chain still applies.
+	adHoc := buildCLIReviewFixture(t)
+	adHocRecord, _, err := review.Load(adHoc.DocPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for index := range adHocRecord.Expressions {
+		if adHocRecord.Expressions[index].ID == "claim:q-funding" {
+			delete(adHocRecord.Expressions[index].Langs, "zh-CN")
+		}
+	}
+	if err := review.Save(adHoc.DocPath, adHocRecord); err != nil {
+		t.Fatal(err)
+	}
+	if _, stderr, code := runCLI(t, "", "review", "compile", adHoc.DocPath, "--lang", "ja"); code != 0 {
+		t.Fatalf("ad-hoc language compile exited %d: %s", code, stderr)
+	}
+}
+
+// TestCLIReviewedFigureCannotDriftInTheWording pins EXPRESSION_VALUE_MISMATCH:
+// retyping a reviewed percentage by hand is rejected even when the structured
+// value stays correct.
+func TestCLIReviewedFigureCannotDriftInTheWording(t *testing.T) {
+	fixture := buildCLIReviewFixture(t)
+	record, found, err := review.Load(fixture.DocPath)
+	if err != nil || !found {
+		t.Fatalf("load record: %v %v", err, found)
+	}
+	rewrite := func(zh string) {
+		for index := range record.Claims {
+			if record.Claims[index].ID == "c-funding" {
+				record.Claims[index].Meaning.Unit = "%"
+				record.Claims[index].Meaning.Value = &review.Number{Amount: "47", Unit: "%"}
+			}
+		}
+		for index := range record.Expressions {
+			if record.Expressions[index].ID == "claim:c-funding" {
+				record.Expressions[index].Langs["zh-CN"] = review.ExpressionText{Text: zh}
+			}
+		}
+		signed := review.Sign(record, "synthetic-reviewer", review.VerdictApproved, "approved figure", "2026-12-02T00:00:00Z")
+		if err := review.Save(fixture.DocPath, signed); err != nil {
+			t.Fatal(err)
+		}
+		record = signed
+	}
+
+	rewrite("新增资金中约 46% 来自强制会费。")
+	_, stderr, code := runCLI(t, "", "review", "validate", fixture.DocPath, "--lang", "zh-CN", "--require-approved")
+	if code != 3 {
+		t.Fatalf("drifting figure exited %d, want 3 (stderr: %s)", code, stderr)
+	}
+	if body := decode[errorEnvelope](t, stderr); body.Error.Code != "EXPRESSION_VALUE_MISMATCH" {
+		t.Fatalf("drifting figure code = %q, want EXPRESSION_VALUE_MISMATCH", body.Error.Code)
+	}
+
+	rewrite("新增资金中约 47% 来自强制会费。")
+	mustRun(t, "", "review", "validate", fixture.DocPath, "--lang", "zh-CN", "--require-approved")
+
+	// The slot form keeps the wording synchronized with the structured value.
+	for index := range record.Expressions {
+		if record.Expressions[index].ID == "claim:c-funding" {
+			record.Expressions[index].Langs["zh-CN"] = review.ExpressionText{Template: "新增资金中约 {{value:c-funding}} 来自强制会费。"}
+		}
+	}
+	signed := review.Sign(record, "synthetic-reviewer", review.VerdictApproved, "slot figure", "2026-12-03T00:00:00Z")
+	if err := review.Save(fixture.DocPath, signed); err != nil {
+		t.Fatal(err)
+	}
+	mustRun(t, "", "review", "validate", fixture.DocPath, "--lang", "zh-CN", "--require-approved")
+}

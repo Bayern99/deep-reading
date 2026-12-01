@@ -270,16 +270,20 @@ func computeOne(record Record, calculation Calculation, computed map[string]Comp
 			return Computed{}, err
 		}
 		// 1 − (1 − p) × (1 − r) expressed on a 100-point scale, i.e.
-		// p + (100 − p) × r / 100.
+		// p + (100 − p) × r / 100. The display keeps "%" on every operand so the
+		// reader never has to guess which numbers are percentages.
 		hundred := new(big.Rat).SetInt64(100)
 		remaining := new(big.Rat).Sub(hundred, values[0])
 		delta := new(big.Rat).Mul(remaining, values[1])
 		delta.Quo(delta, hundred)
 		result = new(big.Rat).Add(values[0], delta)
+		start, step := displays[0], displays[1]
+		if !strings.HasSuffix(start, "%") {
+			start += "%"
+		}
 		formula = fmt.Sprintf("%s + (100%% − %s) × %s = %s%%",
-			strings.TrimSuffix(displays[0], "%"),
-			strings.TrimSuffix(displays[0], "%"),
-			displays[1], formatRat(result, calculation.Precision, mode))
+			start, start,
+			step, formatRat(result, calculation.Precision, mode))
 		outUnit = "%"
 	case OpRatio:
 		if values[1].Sign() == 0 {

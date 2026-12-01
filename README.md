@@ -172,19 +172,19 @@ deepread translate <doc.md> --lang <bcp47> --input <file|-> [--mode translated|b
 deepread note add  <doc.md> (--node <stmt> [--source <srcId>] | --heading <h>) --text "<note>" [--rev <r>] [--msg-id <id>]
 deepread patch     <doc.md> --replace <stmt> --expect-hash <sha256> --statements <file|-> [--resolve-note <id>]
 deepread export    <doc.md> -o <out.html> [--compat-upstream]  # or: <doc1.md> <doc2.md> … / --book <dir> --chapters <spec>
-deepread verify    <out.html> [--json] [--book <book-dir>|--doc <doc.md>] [--provenance <path>]
+deepread verify    <out.html> [--json] [--book <book-dir>|--doc <doc.md>]... [--provenance <path>]
 deepread review    status|validate|compile <doc.md> [--lang <bcp47>] [--require-approved] [--no-citations]
 # Large books require a confirmed plan unless --chapters, --all-chapters, or --scope is explicit.
 ```
 
 ### Formal delivery gate, run provenance, and `deepread verify`
 
-`export` is a release gate, not a renderer. It defaults to the strict editorial scope, writes the
-rendered bytes to a staging file in the destination directory, re-runs every final-output check
-against that staged document, and only then atomically renames it into place and writes run
-provenance. When any check fails the staging file is removed, a pre-existing `<out>.html` stays
-byte-for-byte untouched, and the command exits `3` with the offending chapter / module / block / id
-in `error.issues`. The default scope has no silent fallback: `--compat-upstream` is an explicit opt-out
+`export` is a release gate, not a renderer. It defaults to the strict editorial scope, stages the
+rendered bytes and their run provenance in the destination directory, re-runs every final-output check
+against that staged document, and only then publishes both files as one atomic pair. When any check or
+rename fails the staging files are removed, a pre-existing `<out>.html` + `<out>.run-provenance.json`
+pair stays byte-for-byte untouched, and the command exits `3` with the offending chapter / module /
+block / id in `error.issues`. The default scope has no silent fallback: `--compat-upstream` is an explicit opt-out
 for unmodified upstream `Mark Go Go` bundles, and it records the narrower verified scope.
 
 Published deliveries are self-describing. The reader UI shows nothing, while `<head>` carries an
@@ -193,7 +193,7 @@ invisible `<meta name="deepread-provenance">` summary and the file beside it rec
 | Artifact | Naming | Contents |
 | --- | --- | --- |
 | HTML delivery | `/path/out.html` | one offline reader; no timestamp, no self-referential hash |
-| Run provenance | `/path/out.run-provenance.json` | `schemaVersion`, `binaryVersion`/`binaryCommit`, `skillSha256`, `inputFingerprint`, `cleanRulesVersion`, `readingPlanSummary`, `chapters[]` (slug/stableId/role/tier/revision/contentHash/reviewStatus), `exportOptions`, `validationScope`, `compatMode`, `generatedAt` (RFC3339 UTC), and `htmlSha256` |
+| Run provenance | `/path/out.run-provenance.json` | `schemaVersion`, `binaryVersion`/`binaryCommit`, `skillSha256`, `inputFingerprint`, `cleanRulesVersion`, `readingPlanSummary`, `chapters[]` (slug/stableId/prefix/docId/bundleId/role/tier/revision/contentHash/reviewStatus), `exportOptions`, `validationScope`, `compatMode`, `generatedAt` (RFC3339 UTC), and `htmlSha256` |
 
 The naming rule is deterministic: strip a trailing `.html`/`.htm` and append `.run-provenance.json`.
 Two exports of the same fixed input produce byte-identical HTML; only `generatedAt` differs in the
@@ -201,14 +201,21 @@ external JSON.
 
 ```bash
 deepread verify out.html                       # auto-discovers out.run-provenance.json
-deepread verify out.html --book books/example  # also re-checks clean rules and flagship review digests
+deepread verify out.html --book books/example  # also re-checks clean rules and every per-chapter review record
 deepread verify out.html --doc bundles/essay/essay.md   # also re-checks the input fingerprint
+deepread verify multi.html --doc a.md --doc b.md        # multi-document delivery, in export order
 deepread verify out.html --json                # machine-readable report
 ```
 
 `verify` exits `0` with a report (`ok`, `checks`, `compatMode`, `chapterCount`, `provenance`) or
 `3` with structured per-issue diagnostics. A delivery exported before run provenance existed still
 verifies standalone from the document's own `data-tier` / `data-lang-mode` attributes.
+
+`--doc` is repeatable and each document is bound to the chapter it was exported as (`c01`, `c02`, …)
+from run provenance, `book.json`, or the rendered chapter attributes — never a hardcoded `c01`. The
+reported `checks` list is exactly the `validationScope.checks` the delivery recorded, so
+`--book` verification also names `clean-rules-version`. Both the HTML and its `.run-provenance.json`
+publish as one atomic pair: if either rename fails, the pre-existing pair is restored byte-for-byte.
 
 ### Reviewed Reading Record: one claim SSOT per chapter
 
@@ -224,7 +231,7 @@ rich reader, so a corrected figure or a reworded caveat updates every face from 
 | `relations[]` | `qualification` · `causal` · `temporal` · `comparison`; a shared axis across mismatched geography, period, unit, or definition is rejected |
 | `calculations[]` | whitelisted exact `math/big.Rat` operators (`add` · `sub` · `mul` · `div` · `pct_point_add` · `pct_point_sub` · `relative_remaining_reduction` · `ratio` · `pct_change`) with inputs, unit, assumption, precision, and rounding |
 | `media[]` | every original chapter image: role, disposition, target, reason |
-| `expressions[]` | per-id multilingual wording with `{{claim:id}}`, `{{calc:id}}`, and `{{value:claim-id}}` slots resolved from Go-computed values |
+| `expressions[]` | per-id multilingual wording with `{{claim:id}}`, `{{calc:id}}`, and `{{value:claim-id}}` slots resolved from Go-computed values; a declared target language must exist on every expression, and `meaning.value.unitLabels` localizes the unit per language |
 | `reviews[]` | reviewer, verdict, and the semantic / presentation digests the verdict depends on |
 
 ```bash
@@ -239,13 +246,25 @@ from that single record. Rejections keep stable codes and exit `3`: `EVIDENCE_SO
 `TEMPORAL_EVIDENCE_CONFLICT`, `COMPUTED_MARKED_REPORTED`, `CALC_MISSING_BASELINE`,
 `CALC_ASSUMPTION_UNIT_CONFLICT`, `CALC_CYCLE`, `CALC_DIVIDE_BY_ZERO`, `CALC_OUTPUT_MISMATCH`,
 `INCOMPARABLE_AXIS`, `UNACCOUNTED_MEDIA`, `MEDIA_PRIMARY_NOT_ON_PATH`, `REQUIRES_NOT_ON_PATH`,
-`STALE_REVIEW_RECORD`. Wording-only drift reports `stale_presentation`; a semantic change is
-`stale_semantic` and blocks a formal delivery until the record is re-reviewed.
+`EXPRESSION_MISSING`, `EXPRESSION_LANG_MISSING`, `EXPRESSION_VALUE_MISMATCH`, `STALE_REVIEW_RECORD`,
+`STALE_PRESENTATION_REVIEW`. Wording-only drift stays a distinct `stale_presentation` status in
+`review status`, but it blocks a formal delivery exactly like `stale_semantic` until the record is
+re-approved: a hand-edited figure must never ship as if the reviewer had seen it.
+
+`EXPRESSION_LANG_MISSING` is what stops a silent language fallback: when `zh-CN` is declared (or is
+the requested formal target), every expression — claim, caveat, calculation, assumption, relation,
+title, and media caption — must carry that language. `EXPRESSION_VALUE_MISMATCH` is what stops a
+numeric edit: wording that prints a figure for a quantified claim without a `{{value:}}`/`{{calc:}}`
+slot must agree with the reviewed value.
 
 Formal `export` and `verify` re-run the record gate whenever the file exists: the v3 sidecar must be
 the compiled fallback of the record, every `requires[]` caveat, reported input, formula, assumption,
 and recomputed result must be visible on the default reading path (`REQUIRES_NOT_VISIBLE`,
 `CALCULATION_NOT_VISIBLE`, `PRIMARY_MEDIA_NOT_VISIBLE`), and every `primary_evidence` image must render.
+Hidden is hidden: inline `display:none` / `visibility:hidden` / `opacity:0` / `font-size:0` /
+zero-size boxes, screen-reader-only classes, and a `<noscript>` wrapper in a JS-enabled delivery all
+count as invisible. The banned generic key-value table rule is editorial and only scans the GenUI
+surface, so a table printed by the immutable original or its translation is always exempt.
 Bundles without a record — legacy `v3` and `margin` — keep reading, verifying, and exporting unchanged.
 
 ## Development & Verification

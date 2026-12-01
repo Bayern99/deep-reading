@@ -165,11 +165,14 @@ type Meaning struct {
 }
 
 // Number is a structured numeric value; Amount is an exact decimal or rational
-// literal so big.Rat can recompute it without floating point.
+// literal so big.Rat can recompute it without floating point. UnitLabels carries
+// the reviewed per-language unit wording, so a translated delivery never prints
+// an English unit inside Chinese prose.
 type Number struct {
-	Amount   string    `json:"amount"`
-	Unit     string    `json:"unit,omitempty"`
-	Baseline *Baseline `json:"baseline,omitempty"`
+	Amount     string            `json:"amount"`
+	Unit       string            `json:"unit,omitempty"`
+	Baseline   *Baseline         `json:"baseline,omitempty"`
+	UnitLabels map[string]string `json:"unitLabels,omitempty"`
 }
 
 // Baseline names the denominator a value is measured against.
@@ -321,24 +324,6 @@ func Save(docPath string, record Record) error {
 		return err
 	}
 	return bundle.WriteFileAtomic(RecordPath(docPath), append(raw, '\n'), 0o644)
-}
-
-// IsRecord reports whether raw parses as a per-chapter record rather than the
-// legacy book-level digest index ({schemaVersion, chapters:{...}}).
-func IsRecord(raw []byte) bool {
-	var probe struct {
-		SchemaVersion int             `json:"schemaVersion"`
-		Evidence      json.RawMessage `json:"evidence"`
-		Claims        json.RawMessage `json:"claims"`
-		Chapters      json.RawMessage `json:"chapters"`
-	}
-	if err := json.Unmarshal(raw, &probe); err != nil {
-		return false
-	}
-	if len(probe.Chapters) > 0 && len(probe.Claims) == 0 && len(probe.Evidence) == 0 {
-		return false
-	}
-	return len(probe.Claims) > 0 || len(probe.Evidence) > 0
 }
 
 // ClaimByID returns the claim with the given id.

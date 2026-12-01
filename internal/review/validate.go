@@ -2,6 +2,7 @@ package review
 
 import (
 	"fmt"
+	"math/big"
 	"regexp"
 	"sort"
 	"strconv"
@@ -22,12 +23,16 @@ type Input struct {
 // ValidateOptions configures one validation run.
 type ValidateOptions struct {
 	Input Input
+	// Lang is the delivery target language. When it is declared by the record,
+	// every expression must carry that language explicitly; the compiler never
+	// falls back to English inside a formal Chinese delivery.
+	Lang string
 	// Assets overrides the discovered image inventory (tests and non-disk
 	// callers may supply it explicitly).
 	Assets []Asset
-	// RequireApproved promotes a missing, unapproved, or semantically stale
-	// review into a blocking rejection. Formal export and `deepread verify`
-	// set it for a reviewed chapter; `review status` does not.
+	// RequireApproved promotes a missing, unapproved, semantically stale, or
+	// wording-stale review into a blocking rejection. Formal export and
+	// `deepread verify` set it for a reviewed chapter; `review status` does not.
 	RequireApproved bool
 }
 
@@ -111,6 +116,8 @@ func Validate(record Record, opts ValidateOptions) (*Report, error) {
 	checkCalculationClaims(record, findings)
 	checkPath(record, findings)
 	checkExpressions(record, opts.Input.Blocks, computed, findings)
+	checkExpressionLanguages(record, strings.TrimSpace(opts.Lang), findings)
+	checkExpressionValues(record, computed, findings)
 
 	assets := opts.Assets
 	if assets == nil {
@@ -146,7 +153,16 @@ func Validate(record Record, opts ValidateOptions) (*Report, error) {
 	}
 	if opts.RequireApproved {
 		switch report.Status {
-		case StatusFresh, StatusStalePresentation:
+		case StatusFresh:
+		case StatusStalePresentation:
+			// Wording-only drift is a distinct, editor-readable state, but a formal
+			// delivery may never publish wording a reviewer has not re-approved:
+			// a hand-edited figure could otherwise ship while the reviewed fact
+			// still reads differently.
+			findings.add("STALE_PRESENTATION_REVIEW", "reviews",
+				"the reviewed record changed wording or reading-path order after approval (stale_presentation), so a formal delivery may not publish it",
+				"Re-approve the record after reviewing the wording change; `deepread review status` still reports the distinct stale_presentation state.",
+				report.Status)
 		default:
 			findings.add("STALE_REVIEW_RECORD", "reviews",
 				fmt.Sprintf("the reviewed record is %s, so a formal delivery may not publish it", report.Status),
@@ -790,6 +806,158 @@ func checkExpressions(record Record, blocks []bundle.Block, computed []Computed,
 				"Point the slot at a claim, calculation, or evidence id that exists in this record.")
 		}
 	}
+}
+
+// languageEntry returns the expression text that satisfies lang: the exact tag,
+// then an entry for the base language (zh for zh-CN), then a case-insensitive
+// match. A record that declares a language must be complete in it.
+func languageEntry(expression Expression, lang string) (ExpressionText, bool) {
+	candidates := []string{lang}
+	if base := baseLang(lang); base != "" && base != lang {
+		candidates = append(candidates, base)
+	}
+	for _, candidate := range candidates {
+		for tag, entry := range expression.Langs {
+			if strings.EqualFold(tag, candidate) {
+				return entry, true
+			}
+		}
+	}
+	return ExpressionText{}, false
+}
+
+// recordDeclaresLang reports whether the record claims to deliver lang.
+func recordDeclaresLang(record Record, lang string) bool {
+	base := baseLang(lang)
+	for _, declared := range record.DeclaredLangs() {
+		if strings.EqualFold(declared, lang) {
+			return true
+		}
+		if base != "" && strings.EqualFold(baseLang(declared), base) {
+			return true
+		}
+	}
+	return false
+}
+
+// checkExpressionLanguages rejects a formal delivery that would silently fall
+// back to English because one expression is missing the target language.
+func checkExpressionLanguages(record Record, lang string, findings *collector) {
+	lang = strings.TrimSpace(lang)
+	if lang == "" || !recordDeclaresLang(record, lang) {
+		return
+	}
+	for _, expression := range record.Expressions {
+		if _, ok := languageEntry(expression, lang); ok {
+			continue
+		}
+		findings.add("EXPRESSION_LANG_MISSING", "expressions/"+expression.ID+"/"+lang,
+			fmt.Sprintf("expression %q has no %s variant, so a %s delivery would silently fall back to another language", expression.ID, lang, lang),
+			"Add the "+lang+" text for this expression; a `{{value:<claim>}}` or `{{calc:<id>}}` slot keeps the wording in sync with the reviewed figure.")
+	}
+}
+
+var percentLiteralRE = regexp.MustCompile(`(\d[\d,_]*(?:\.\d+)?)\s*[%％]`)
+
+// checkExpressionValues guards against numeric drift in hand-typed wording: a
+// claim that carries a structured value may not be re-typed as another number
+// without a slot, because only the slot keeps both faces in sync.
+func checkExpressionValues(record Record, computed []Computed, findings *collector) {
+	computedByClaim := make(map[string]Computed, len(computed))
+	for _, item := range computed {
+		computedByClaim[item.ClaimID] = item
+	}
+	for _, claim := range record.Claims {
+		canonical, percent, unit, ok := claimCanonicalValue(claim, computedByClaim)
+		if !ok {
+			continue
+		}
+		expression, found := record.ExpressionFor("claim:" + claim.ID)
+		if !found {
+			continue
+		}
+		for _, lang := range expression.DeclaredLangList() {
+			entry := expression.Langs[lang]
+			raw := firstNonEmpty(entry.Text, entry.Template)
+			if strings.TrimSpace(raw) == "" {
+				continue
+			}
+			// A slot resolves from the Go-computed value, so it cannot drift.
+			if strings.Contains(raw, "{{value:") || strings.Contains(raw, "{{calc:") {
+				continue
+			}
+			if !contradictsClaimValue(raw, canonical, percent, unit) {
+				continue
+			}
+			findings.add("EXPRESSION_VALUE_MISMATCH", "expressions/claim:"+claim.ID+"/"+lang,
+				fmt.Sprintf("claim %q carries the reviewed value %s but its %s wording prints a different figure", claim.ID, canonical.RatString(), lang),
+				"Quote the reviewed figure through a {{value:"+claim.ID+"}} slot so the wording can never diverge from the structured value.")
+		}
+	}
+}
+
+// claimCanonicalValue returns the exact number a claim's wording must agree
+// with: its structured value, or the recomputed result of its calculation.
+func claimCanonicalValue(claim Claim, computed map[string]Computed) (*big.Rat, bool, string, bool) {
+	if claim.Meaning.Value != nil && strings.TrimSpace(claim.Meaning.Value.Amount) != "" {
+		value, err := parseAmount(claim.Meaning.Value.Amount)
+		if err != nil {
+			return nil, false, "", false
+		}
+		unit := firstNonEmpty(claim.Meaning.Value.Unit, claim.Meaning.Unit)
+		return value, unitClass(unit) == "percent", unit, true
+	}
+	if computedValue, ok := computed[claim.ID]; ok && strings.TrimSpace(computedValue.Display) != "" {
+		value, err := parseAmount(computedValue.Display)
+		if err != nil {
+			return nil, false, "", false
+		}
+		unit := firstNonEmpty(computedValue.Unit, claim.Meaning.Unit)
+		return value, unitClass(unit) == "percent", unit, true
+	}
+	return nil, false, "", false
+}
+
+// contradictsClaimValue reports whether the wording prints a quantified figure
+// that disagrees with the canonical value. Wording that never prints a figure
+// for the claim is not a contradiction.
+func contradictsClaimValue(raw string, canonical *big.Rat, percent bool, unit string) bool {
+	if percent {
+		matches := percentLiteralRE.FindAllStringSubmatch(raw, -1)
+		if len(matches) == 0 {
+			return false
+		}
+		for _, match := range matches {
+			if value, err := parseAmount(match[1]); err == nil && value.Cmp(canonical) == 0 {
+				return false
+			}
+		}
+		return true
+	}
+	unit = strings.TrimSpace(unit)
+	if unit == "" || unitClass(unit) == "percent" {
+		return false
+	}
+	pattern := regexp.MustCompile(`(\d[\d,_]*(?:\.\d+)?)\s*` + unitPhrasePattern(unit))
+	matches := pattern.FindAllStringSubmatch(raw, -1)
+	if len(matches) == 0 {
+		return false
+	}
+	for _, match := range matches {
+		if value, err := parseAmount(match[1]); err == nil && value.Cmp(canonical) == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// unitPhrasePattern matches a printed unit while allowing flexible whitespace.
+func unitPhrasePattern(unit string) string {
+	words := strings.Fields(unit)
+	for index, word := range words {
+		words[index] = regexp.QuoteMeta(word)
+	}
+	return `(?i)` + strings.Join(words, `\s*`) + `\b`
 }
 
 func checkMedia(record Record, assets []Asset, findings *collector, report *Report) {

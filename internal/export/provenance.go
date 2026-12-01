@@ -40,9 +40,14 @@ type ReadingPlanSummary struct {
 
 // ProvenanceChapter records one compiled chapter and the digests it depends on.
 type ProvenanceChapter struct {
-	Slug         string `json:"slug,omitempty"`
-	StableID     string `json:"stableId,omitempty"`
-	Prefix       string `json:"prefix"`
+	Slug     string `json:"slug,omitempty"`
+	StableID string `json:"stableId,omitempty"`
+	Prefix   string `json:"prefix"`
+	// DocID and BundleID identify the chapter document itself, so a repeatable
+	// `deepread verify --doc` can bind a document to its chapter without a book
+	// context.
+	DocID        string `json:"docId,omitempty"`
+	BundleID     string `json:"bundleId,omitempty"`
 	Title        string `json:"title,omitempty"`
 	Role         string `json:"role,omitempty"`
 	Tier         string `json:"tier"`
@@ -304,7 +309,6 @@ func buildRunProvenance(chapters []*exportChapter, input docPathsWithTitle, opts
 		planSummary.Scope = input.plan.Scope
 	}
 	planSummary.ExportedChapters = len(chapters)
-	reviews, _ := loadReviewRecord(input.bookDir)
 	provenanceChapters := make([]ProvenanceChapter, 0, len(chapters))
 	tierSet := map[string]bool{}
 	for _, chapter := range chapters {
@@ -313,41 +317,19 @@ func buildRunProvenance(chapters []*exportChapter, input docPathsWithTitle, opts
 			tierSet[chapter.tier] = true
 		}
 		contentHash := chapterContentHash(chapter.stableID, chapter.snap.Manifest.Revision, chapter.snap.ViewBytes, bundle.SHA256Hex(chapter.snap.DocBytes))
+		// The per-chapter .deepread/review-record.json is the only review SSOT:
+		// a chapter without one is an unreviewed legacy bundle, never a book-level
+		// digest index entry.
 		reviewStatus := "unreviewed"
 		if chapter.review != nil && chapter.review.Report != nil {
 			reviewStatus = chapter.review.Report.Status
-		}
-		if chapter.review != nil && chapter.review.Report != nil {
-			provenanceChapters = append(provenanceChapters, ProvenanceChapter{
-				Slug:         chapter.slug,
-				StableID:     chapter.stableID,
-				Prefix:       chapter.prefix,
-				Title:        chapter.tocTitle,
-				Role:         chapter.role,
-				Tier:         chapter.tier,
-				Revision:     chapter.snap.Manifest.Revision,
-				ContentHash:  contentHash,
-				ReviewStatus: reviewStatus,
-			})
-			continue
-		}
-		for _, key := range []string{chapter.slug, chapter.stableID, chapter.prefix} {
-			if key == "" {
-				continue
-			}
-			if digest, ok := reviews[key]; ok {
-				if digest == "" || digest == contentHash {
-					reviewStatus = "recorded"
-				} else {
-					reviewStatus = "stale"
-				}
-				break
-			}
 		}
 		provenanceChapters = append(provenanceChapters, ProvenanceChapter{
 			Slug:         chapter.slug,
 			StableID:     chapter.stableID,
 			Prefix:       chapter.prefix,
+			DocID:        filepath.Base(chapter.docPath),
+			BundleID:     chapter.snap.Manifest.BundleID,
 			Title:        chapter.tocTitle,
 			Role:         chapter.role,
 			Tier:         chapter.tier,

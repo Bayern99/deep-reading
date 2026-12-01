@@ -562,7 +562,7 @@ var syntheticZH = map[string]string{
 	"Freight": "运费", "Storage": "仓储", "Insurance": "保险",
 	"Market": "市场", "Currency": "币种", "Close": "收盘",
 	"River bonds": "河流债券", "Delta futures": "三角洲期货", "Port leases": "港口租约",
-	"Indicator": "指标", "Provisional": "初步",
+	"Indicator": "指标", "Provisional": "初步", "Metric": "指标", "Value": "数值",
 	"Sediment load": "泥沙负荷", "Flow volume": "流量", "Rainfall": "降雨",
 
 	// Chapter 6 — generated headings.

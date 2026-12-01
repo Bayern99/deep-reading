@@ -890,32 +890,25 @@ func renderExportDocument(chapters []*exportChapter, input docPathsWithTitle, ou
 			return ExportResult{}, err
 		}
 	}
-	// Atomic release gate: stage the rendered bytes beside the destination,
-	// re-verify the staged document, and only then swap it in and write run
-	// provenance. Any failure leaves a pre-existing delivery untouched.
-	_, verifyReport, err := publishVerifiedHTML(outPath, []byte(rendered), verifyScope{
+	// Atomic paired release gate: stage the rendered HTML *and* its run
+	// provenance beside the destination, re-verify the staged document, and only
+	// then swap both into place. Any failure restores the pre-existing pair
+	// byte-for-byte.
+	provenancePath, verifyReport, err := publishVerifiedPair(outPath, []byte(rendered), provenance, verifyScope{
 		compatUpstream: opts.CompatUpstream,
+		publishing:     true,
+		noJS:           opts.NoJS,
 		mode:           chapters[0].mode,
 		lang:           lang,
 		outPath:        outPath,
 		externalAssets: opts.ExternalAssets,
 		chapters:       verifyChaptersFor(chapters),
-		reviews:        chapterReviews(chapters, input.bookDir),
 		reviewBindings: reviewBindingsForScope(chapters),
 		provenance:     &provenance,
 	})
 	if err != nil {
 		rollbackAssets()
 		return ExportResult{}, err
-	}
-	provenancePath := ProvenancePath(outPath)
-	provenanceBytes, marshalErr := provenanceToBytes(provenance)
-	if marshalErr == nil {
-		marshalErr = bundle.WriteFileAtomic(provenancePath, provenanceBytes, 0o644)
-	}
-	if marshalErr != nil {
-		rollbackAssets()
-		return ExportResult{}, fmt.Errorf("write run provenance: %w", marshalErr)
 	}
 	assetMode := "inline"
 	if opts.ExternalAssets {
@@ -924,55 +917,157 @@ func renderExportDocument(chapters []*exportChapter, input docPathsWithTitle, ou
 	return ExportResult{DocPath: input.docPath, OutPath: outPath, ProvenancePath: provenancePath, Verified: true, Checks: verifyReport.Checks, BundleID: chapters[0].snap.Manifest.BundleID, Revision: chapters[0].snap.Manifest.Revision, Bytes: len([]byte(rendered)), ModuleCount: moduleCount, ImageCount: store.uniqueCount(), AssetMode: assetMode, Warnings: warnings, Face: face, Lang: lang, Mode: chapters[0].mode, ChapterCount: len(chapters), IslandCount: islandCount, Chapters: chapterInfo}, nil
 }
 
-// publishVerifiedHTML stages rendered bytes in the destination directory, runs
-// the final-output gate against the staged file, and atomically renames it into
-// place. A verification failure removes the staging file and leaves any
-// pre-existing destination byte-for-byte untouched.
-func publishVerifiedHTML(outPath string, rendered []byte, scope verifyScope) (string, VerifyReport, error) {
+// publishVerifiedPair stages the rendered HTML and its run provenance in the
+// destination directory, runs the final-output gate against the staged bytes,
+// and atomically publishes both files. Either both land or neither does: every
+// failure removes the staging files and restores any pre-existing pair to its
+// exact prior bytes.
+func publishVerifiedPair(outPath string, rendered []byte, provenance RunProvenance, scope verifyScope) (string, VerifyReport, error) {
 	dir := filepath.Dir(outPath)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", VerifyReport{}, fmt.Errorf("create export destination directory: %w", err)
 	}
-	tmp, err := os.CreateTemp(dir, ".deepread-staging-*")
+	provenancePath := ProvenancePath(outPath)
+	provenanceBytes, err := provenanceToBytes(provenance)
 	if err != nil {
-		return "", VerifyReport{}, fmt.Errorf("create export staging file: %w", err)
+		return "", VerifyReport{}, fmt.Errorf("encode run provenance: %w", err)
 	}
-	stagedPath := tmp.Name()
-	discard := func() {
-		_ = tmp.Close()
-		_ = os.Remove(stagedPath)
+	// A path that is not a regular file (a directory, a symlink to elsewhere)
+	// cannot be atomically replaced, so refuse before touching the delivery.
+	for _, target := range []string{outPath, provenancePath} {
+		if info, statErr := os.Lstat(target); statErr == nil && !info.Mode().IsRegular() {
+			return "", VerifyReport{}, fmt.Errorf("refuse to publish over %q: it is not a regular file", target)
+		}
 	}
-	if _, err := tmp.Write(rendered); err != nil {
-		discard()
-		return "", VerifyReport{}, fmt.Errorf("write export staging file: %w", err)
-	}
-	if err := tmp.Sync(); err != nil {
-		discard()
-		return "", VerifyReport{}, fmt.Errorf("flush export staging file: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(stagedPath)
-		return "", VerifyReport{}, fmt.Errorf("close export staging file: %w", err)
-	}
-	stagedBytes, err := os.ReadFile(stagedPath)
+	htmlStaged, err := stageExportFile(dir, rendered)
 	if err != nil {
-		_ = os.Remove(stagedPath)
+		return "", VerifyReport{}, err
+	}
+	provenanceStaged, err := stageExportFile(dir, provenanceBytes)
+	if err != nil {
+		_ = os.Remove(htmlStaged)
+		return "", VerifyReport{}, err
+	}
+	cleanup := func() {
+		for _, path := range []string{htmlStaged, provenanceStaged} {
+			if path != "" {
+				_ = os.Remove(path)
+			}
+		}
+	}
+	stagedBytes, err := os.ReadFile(htmlStaged)
+	if err != nil {
+		cleanup()
 		return "", VerifyReport{}, fmt.Errorf("read export staging file: %w", err)
 	}
 	report, err := verifyRendered(stagedBytes, scope)
 	if err != nil {
-		_ = os.Remove(stagedPath)
+		cleanup()
 		return "", report, err
+	}
+	// Back up every existing file first so a failed second rename can restore
+	// the pair byte-for-byte.
+	htmlBackup, err := backupExistingFile(outPath, dir, "html")
+	if err != nil {
+		cleanup()
+		return "", report, err
+	}
+	provenanceBackup, err := backupExistingFile(provenancePath, dir, "provenance")
+	if err != nil {
+		_ = restoreBackup(htmlBackup, outPath)
+		cleanup()
+		return "", report, err
+	}
+	if err := os.Rename(provenanceStaged, provenancePath); err != nil {
+		_ = restoreBackup(provenanceBackup, provenancePath)
+		_ = restoreBackup(htmlBackup, outPath)
+		cleanup()
+		return "", report, fmt.Errorf("publish run provenance: %w", err)
+	}
+	provenanceStaged = ""
+	if err := os.Rename(htmlStaged, outPath); err != nil {
+		_ = restoreBackup(provenanceBackup, provenancePath)
+		_ = restoreBackup(htmlBackup, outPath)
+		cleanup()
+		return "", report, fmt.Errorf("publish export: %w", err)
+	}
+	htmlStaged = ""
+	cleanup()
+	for _, backup := range []string{htmlBackup, provenanceBackup} {
+		if backup != "" {
+			_ = os.Remove(backup)
+		}
+	}
+	return provenancePath, report, nil
+}
+
+// stageExportFile writes data into a synced temporary file beside the target.
+func stageExportFile(dir string, data []byte) (string, error) {
+	tmp, err := os.CreateTemp(dir, ".deepread-staging-*")
+	if err != nil {
+		return "", fmt.Errorf("create export staging file: %w", err)
+	}
+	stagedPath := tmp.Name()
+	fail := func(step string, cause error) (string, error) {
+		_ = tmp.Close()
+		_ = os.Remove(stagedPath)
+		return "", fmt.Errorf("%s export staging file: %w", step, cause)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		return fail("write", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		return fail("flush", err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(stagedPath)
+		return "", fmt.Errorf("close export staging file: %w", err)
 	}
 	if err := os.Chmod(stagedPath, 0o644); err != nil {
 		_ = os.Remove(stagedPath)
-		return "", report, fmt.Errorf("set export permissions: %w", err)
+		return "", fmt.Errorf("set export permissions: %w", err)
 	}
-	if err := os.Rename(stagedPath, outPath); err != nil {
-		_ = os.Remove(stagedPath)
-		return "", report, fmt.Errorf("publish export: %w", err)
+	return stagedPath, nil
+}
+
+// backupExistingFile renames an existing regular file to a sibling backup name
+// and returns that name, or "" when nothing existed.
+func backupExistingFile(target, dir, kind string) (string, error) {
+	info, err := os.Lstat(target)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", nil
+		}
+		return "", fmt.Errorf("inspect existing %s: %w", kind, err)
 	}
-	return outPath, report, nil
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("refuse to publish over %q: it is not a regular file", target)
+	}
+	backup, err := os.CreateTemp(dir, ".deepread-backup-*")
+	if err != nil {
+		return "", fmt.Errorf("create %s backup: %w", kind, err)
+	}
+	backupPath := backup.Name()
+	if err := backup.Close(); err != nil {
+		_ = os.Remove(backupPath)
+		return "", fmt.Errorf("close %s backup: %w", kind, err)
+	}
+	if err := os.Remove(backupPath); err != nil {
+		return "", fmt.Errorf("prepare %s backup: %w", kind, err)
+	}
+	if err := os.Rename(target, backupPath); err != nil {
+		return "", fmt.Errorf("back up existing %s: %w", kind, err)
+	}
+	return backupPath, nil
+}
+
+// restoreBackup puts a backed-up file back, or removes the target when nothing
+// existed before publication.
+func restoreBackup(backup, target string) error {
+	if backup == "" {
+		return os.Remove(target)
+	}
+	return os.Rename(backup, target)
 }
 
 // verifyChaptersFor exposes the exporter's routing to the gate so a diagnostic
@@ -992,33 +1087,6 @@ func verifyChaptersFor(chapters []*exportChapter) []VerifyChapter {
 			Tier:     chapter.tier,
 			Modules:  modules,
 		})
-	}
-	return out
-}
-
-// chapterReviews maps each chapter key to the review digest a #34 review record
-// pinned. A missing record is not an error before #34 lands.
-func chapterReviews(chapters []*exportChapter, bookDir string) map[string]string {
-	if strings.TrimSpace(bookDir) == "" {
-		return nil
-	}
-	reviews, err := loadReviewRecord(bookDir)
-	if err != nil || len(reviews) == 0 {
-		return nil
-	}
-	out := make(map[string]string, len(reviews))
-	for _, chapter := range chapters {
-		for _, key := range []string{chapter.slug, chapter.stableID, chapter.prefix} {
-			if key == "" {
-				continue
-			}
-			if digest, ok := reviews[key]; ok {
-				out[key] = digest
-			}
-		}
-	}
-	if len(out) == 0 {
-		return nil
 	}
 	return out
 }

@@ -126,7 +126,7 @@ func (c ResolveContext) expand(raw string, depth int) string {
 			}
 		case "value":
 			if claim, ok := c.Record.ClaimByID(ref); ok {
-				if value := ClaimValueDisplay(claim); value != "" {
+				if value := ClaimValueDisplay(claim, c.Lang); value != "" {
 					return value
 				}
 			}
@@ -163,7 +163,7 @@ func (c ResolveContext) UnresolvedSlots(id string) []string {
 			_, resolved = c.Record.EvidenceByID(ref)
 		case "value":
 			if claim, ok := c.Record.ClaimByID(ref); ok {
-				resolved = ClaimValueDisplay(claim) != ""
+				resolved = ClaimValueDisplay(claim, c.Lang) != ""
 			}
 		}
 		if !resolved {

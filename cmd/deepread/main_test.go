@@ -974,9 +974,23 @@ func TestCLITranslationWorkflow(t *testing.T) {
 	}
 
 	// 7. JSONL input translates the article + section headings in one batch.
+	// Every block carries a real Chinese rendering: a half-translated string such
+	// as "中译：Firm A reported ... 2024 cash capex" is rejected by the language
+	// purity gate, because the Latin prose would reach a Chinese delivery.
+	translations := map[string]string{
+		"Why the Grid Strains":                                 "电网为何吃紧",
+		"Interconnection queues":                               "并网排队",
+		"Queues rose from 750 GW in 2020 to 2,600 GW in 2024.": "并网排队容量从 2020 年的 750 GW 增至 2024 年的 2,600 GW。",
+		"Capital basis":                                        "资本口径",
+		"Firm A reported $18B in 2024 cash capex; Firm B announced a $42B three-year commitment through 2026.": "甲公司披露 2024 年现金资本支出 180 亿美元；乙公司公布到 2026 年的三年承诺 420 亿美元。",
+	}
 	var jsonl strings.Builder
 	for _, block := range blockReport.Blocks {
-		entry, err := json.Marshal(bundle.TranslationEntry{ID: block.ID, SourceHash: block.SourceHash, Text: "中译：" + block.Text})
+		translated, ok := translations[block.Text]
+		if !ok {
+			t.Fatalf("no synthetic zh-CN rendering for block %q", block.Text)
+		}
+		entry, err := json.Marshal(bundle.TranslationEntry{ID: block.ID, SourceHash: block.SourceHash, Text: translated})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1039,7 +1053,7 @@ func TestCLITranslationWorkflow(t *testing.T) {
 		`id="c01-` + queueBlock.ID + `"`,
 		`id="c01-` + capexBlock.ID + `"`,
 		"并网排队容量从 2020 年的 750 GW 增至 2024 年的 2,600 GW。",
-		"中译：Why the Grid Strains",
+		"电网为何吃紧",
 		"dr-module",
 		"<script>",
 	} {

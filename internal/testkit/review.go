@@ -207,3 +207,10 @@ func CompileStatements(docPath string, statements []string, sources map[string]v
 	_, err = view.ValidateForDelivery(docPath, docBytes, statements, sources, profile, "", "")
 	return err
 }
+
+// LocalizedNumber builds one structured reviewed amount with per-language unit
+// labels. Every fixture that quotes a unit must use it: a translated delivery
+// may never print an English unit inside Chinese prose.
+func LocalizedNumber(amount, unit string, labels map[string]string) *review.Number {
+	return &review.Number{Amount: amount, Unit: unit, UnitLabels: labels}
+}

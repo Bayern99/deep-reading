@@ -71,7 +71,7 @@ func Compile(record Record, input Input, opts CompileOptions) (*Compiled, error)
 			"Pass a BCP 47 language tag such as zh-CN, en, or ja.")
 	}
 	lang = canonical
-	report, err := Validate(record, ValidateOptions{Input: input, RequireApproved: opts.RequireApproved})
+	report, err := Validate(record, ValidateOptions{Input: input, Lang: lang, RequireApproved: opts.RequireApproved})
 	if err != nil {
 		return nil, err
 	}
@@ -304,7 +304,7 @@ func (b *builder) renderRelation(relation Relation) {
 				continue
 			}
 			subject := firstNonEmpty(claim.Meaning.Subject, b.context.TextOr("claim:"+id, id))
-			value := ClaimValueDisplay(claim)
+			value := ClaimValueDisplay(claim, b.lang)
 			if value == "" {
 				value = b.context.TextOr("claim:"+id, "")
 			}
@@ -404,8 +404,9 @@ func (b *builder) sourceFor(block bundle.Block) (string, error) {
 }
 
 // ClaimValueDisplay renders a claim's structured value exactly as the reader
-// sees it, so an expression slot can quote the reviewed figure.
-func ClaimValueDisplay(claim Claim) string {
+// sees it in lang, so an expression slot can quote the reviewed figure without
+// carrying an English unit into a translated delivery.
+func ClaimValueDisplay(claim Claim, lang string) string {
 	if claim.Meaning.Value == nil {
 		return ""
 	}
@@ -420,7 +421,40 @@ func ClaimValueDisplay(claim Claim) string {
 	if unitClass(unit) == "percent" {
 		return amount + "%"
 	}
-	return amount + " " + unit
+	return amount + " " + localizedUnit(claim.Meaning.Value, lang)
+}
+
+// localizedUnit resolves the reviewed unit wording for lang: an exact tag, its
+// base language, or the plain unit when the record carries no localized label.
+func localizedUnit(value *Number, lang string) string {
+	unit := strings.TrimSpace(value.Unit)
+	if len(value.UnitLabels) == 0 {
+		return unit
+	}
+	wanted := []string{strings.TrimSpace(lang)}
+	if base := baseLang(wanted[0]); base != "" && base != wanted[0] {
+		wanted = append(wanted, base)
+	}
+	for _, candidate := range wanted {
+		if candidate == "" {
+			continue
+		}
+		for tag, label := range value.UnitLabels {
+			if strings.EqualFold(tag, candidate) && strings.TrimSpace(label) != "" {
+				return label
+			}
+		}
+	}
+	// A label authored for one regional tag (zh-CN) still serves its base
+	// language (zh) and vice versa.
+	if base := baseLang(strings.TrimSpace(lang)); base != "" {
+		for tag, label := range value.UnitLabels {
+			if strings.EqualFold(baseLang(strings.TrimSpace(tag)), base) && strings.TrimSpace(label) != "" {
+				return label
+			}
+		}
+	}
+	return unit
 }
 
 func labelJoiner(lang string) string {

@@ -74,6 +74,11 @@ func TestWhitelistedOperatorsAreExact(t *testing.T) {
 			if computed.Formula == "" {
 				t.Fatalf("%s produced no formula", tc.op)
 			}
+			// The formula is reader-facing: every percentage operand keeps its
+			// unit, so the reader never has to infer which numbers are shares.
+			if tc.op == OpRelativeRemainingReduction && computed.Formula != "47% + (100% − 47%) × 2% = 48.06%" {
+				t.Fatalf("relative reduction formula = %q", computed.Formula)
+			}
 		})
 	}
 }

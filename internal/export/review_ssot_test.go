@@ -66,7 +66,8 @@ func buildReviewedExportFixture(t *testing.T) *testkit.ReviewedFixture {
 					Meaning: review.Meaning{Subject: "信息有限的限定"}},
 				{ID: "c-amount", Kind: review.KindReported, Evidence: []string{"e-amount"},
 					Meaning: review.Meaning{Subject: "承诺总额", Unit: "million credits",
-						Value: &review.Number{Amount: "20", Unit: "million credits"}}},
+						Value: testkit.LocalizedNumber("20", "million credits", map[string]string{
+							"zh-CN": "百万合成信用单位", "en": "million credits"})}},
 			},
 			Path: []review.PathItem{
 				{ID: "p-claim", Kind: review.PathClaim, Heading: "What the pledge covers", ClaimIDs: []string{"c-funding"}},
@@ -169,6 +170,15 @@ func TestReviewedRecordDualFaceTrialingualDelivery(t *testing.T) {
 		if !strings.Contains(module, `class="dr-source-chip"`) || !strings.Contains(doc, `class="dr-citation-reverse"`) {
 			t.Fatalf("%s delivery lost its bidirectional citation back-links", mode)
 		}
+		// The bilingual face renders the original through its inline glosses, so
+		// the reviewed caveat must stay visible there for both languages.
+		path := filepath.Join(t.TempDir(), "verify-"+mode+".html")
+		if err := os.WriteFile(path, []byte(doc), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if report, err := Verify(path, VerifyOptions{DocPath: fixture.DocPath}); err != nil || !report.OK {
+			t.Fatalf("%s delivery failed its own verification: %#v %v", mode, report, err)
+		}
 	}
 
 	// English original face: recompile the same record in English, then read it.
@@ -199,15 +209,18 @@ func TestReviewedRecordSingleSourceMutationUpdatesEveryFace(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := exportReviewed(t, fixture.DocPath, bundle.ReadModeBilingual, ExportOptions{})
-	if !strings.Contains(before, "20 million credits") {
-		t.Fatalf("baseline delivery does not show the reviewed amount")
+	// The Chinese delivery prints the reviewed per-language unit, never the raw
+	// English unit the record was authored in.
+	if !strings.Contains(before, "20 百万合成信用单位") || strings.Contains(before, "20 million credits") {
+		t.Fatalf("baseline delivery does not show the localized reviewed amount")
 	}
 
 	// One claim edit in the record: re-sign, recompile, re-export.
 	record := fixture.Record
 	for index := range record.Claims {
 		if record.Claims[index].ID == "c-amount" {
-			record.Claims[index].Meaning.Value = &review.Number{Amount: "24", Unit: "million credits"}
+			record.Claims[index].Meaning.Value = testkit.LocalizedNumber("24", "million credits", map[string]string{
+				"zh-CN": "百万合成信用单位", "en": "million credits"})
 		}
 	}
 	record = review.Sign(record, "synthetic-reviewer", review.VerdictApproved, "amount corrected", "2026-12-02T00:00:00Z")
@@ -220,17 +233,17 @@ func TestReviewedRecordSingleSourceMutationUpdatesEveryFace(t *testing.T) {
 		t.Fatalf("semantic digest did not move with the claim amount")
 	}
 	after := exportReviewed(t, fixture.DocPath, bundle.ReadModeBilingual, ExportOptions{})
-	if strings.Contains(after, "20 million credits") {
+	if strings.Contains(after, "20 百万合成信用单位") {
 		t.Fatalf("stale amount survived the recompile")
 	}
-	if !strings.Contains(after, "24 million credits") {
+	if !strings.Contains(after, "24 百万合成信用单位") {
 		t.Fatalf("corrected amount did not reach the bilingual delivery")
 	}
 	sidecar, err := os.ReadFile(bundle.ViewPath(fixture.DocPath))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(sidecar), "24 million credits") || strings.Contains(string(sidecar), "20 million credits") {
+	if !strings.Contains(string(sidecar), "24 百万合成信用单位") || strings.Contains(string(sidecar), "20 百万合成信用单位") {
 		t.Fatalf("v3 sidecar was not recompiled from the mutated record")
 	}
 	citationsAfter, err := bundle.LoadCitations(fixture.DocPath)

@@ -170,32 +170,35 @@ deepread translate <doc.md> --lang <bcp47> --input <file|-> [--mode translated|b
 deepread note add  <doc.md> (--node <stmt> [--source <srcId>] | --heading <h>) --text "<note>" [--rev <r>] [--msg-id <id>]
 deepread patch     <doc.md> --replace <stmt> --expect-hash <sha256> --statements <file|-> [--resolve-note <id>]
 deepread export    <doc.md> -o <out.html> [--compat-upstream] # 或：<doc1.md> <doc2.md> … / --book <dir> --chapters <spec>
-deepread verify    <out.html> [--json] [--book <book-dir>|--doc <doc.md>] [--provenance <path>]
+deepread verify    <out.html> [--json] [--book <book-dir>|--doc <doc.md>]... [--provenance <path>]
 deepread review    status|validate|compile <doc.md> [--lang <bcp47>] [--require-approved] [--no-citations]
 # 多章大书默认需要已确认计划；显式 --chapters、--all-chapters 或 --scope 可覆盖范围门禁。
 ```
 
 ### 正式门禁、运行溯源与 `deepread verify`
 
-`export` 是发布门禁而不是渲染器：默认严格编辑范围，先把渲染字节写入目标目录的暂存文件，对暂存文档重跑全部终检，通过后才原子改名发布并写运行溯源。任一项检查失败即删除暂存文件、既有 `<out>.html` 保持逐字节不变，并以退出码 `3` 在 `error.issues` 里逐条给出章节 / 模块 / 块 / id。默认范围没有静默降级：`--compat-upstream` 是面向未修改上游 `Mark Go Go` 包的显式开关，并把更窄的已验证范围记录进溯源。
+`export` 是发布门禁而不是渲染器：默认严格编辑范围，先把渲染字节与运行溯源一并写入目标目录的暂存文件，对暂存文档重跑全部终检，通过后才将两个文件作为一对原子发布。任一项检查或改名失败即删除全部暂存文件、既有的 `<out>.html` 与 `<out>.run-provenance.json` 这一对保持逐字节不变，并以退出码 `3` 在 `error.issues` 里逐条给出章节 / 模块 / 块 / id。默认范围没有静默降级：`--compat-upstream` 是面向未修改上游 `Mark Go Go` 包的显式开关，并把更窄的已验证范围记录进溯源。
 
 已发布交付自带说明：阅读器界面不显示任何工程信息，`<head>` 内嵌不可见的 `<meta name="deepread-provenance">` 摘要，其余信息写在同一目录的 JSON 中：
 
 | 产物 | 命名 | 内容 |
 | --- | --- | --- |
 | HTML 交付 | `/path/out.html` | 单文件离线阅读器；不含时间戳，也不含自引用哈希 |
-| 运行溯源 | `/path/out.run-provenance.json` | `schemaVersion`、`binaryVersion`/`binaryCommit`、`skillSha256`、`inputFingerprint`、`cleanRulesVersion`、`readingPlanSummary`、`chapters[]`（slug/stableId/role/tier/revision/contentHash/reviewStatus）、`exportOptions`、`validationScope`、`compatMode`、`generatedAt`（RFC3339 UTC）与 `htmlSha256` |
+| 运行溯源 | `/path/out.run-provenance.json` | `schemaVersion`、`binaryVersion`/`binaryCommit`、`skillSha256`、`inputFingerprint`、`cleanRulesVersion`、`readingPlanSummary`、`chapters[]`（slug/stableId/prefix/docId/bundleId/role/tier/revision/contentHash/reviewStatus）、`exportOptions`、`validationScope`、`compatMode`、`generatedAt`（RFC3339 UTC）与 `htmlSha256` |
 
 命名规则固定：去掉结尾 `.html`/`.htm` 后追加 `.run-provenance.json`。同一固定输入连续导出两次得到逐字节相同的 HTML，只有外部 JSON 的 `generatedAt` 不同。
 
 ```bash
 deepread verify out.html                       # 自动发现 out.run-provenance.json
-deepread verify out.html --book books/example  # 同时复核清洗规则版本与旗舰评审摘要
+deepread verify out.html --book books/example  # 同时复核清洗规则版本与每章审读记录
 deepread verify out.html --doc bundles/essay/essay.md   # 同时复核输入指纹
+deepread verify multi.html --doc a.md --doc b.md        # 多文档交付，按导出顺序传入
 deepread verify out.html --json                # 机器可读报告
 ```
 
 `verify` 成功时退出 `0` 并输出报告（`ok`、`checks`、`compatMode`、`chapterCount`、`provenance`），失败时退出 `3` 并给出结构化诊断。对没有运行溯源的旧交付，`verify` 仍能依据文档自身的 `data-tier` / `data-lang-mode` 独立复核。
+
+`--doc` 可重复传入，每份文档都按它真实的章节前缀（`c01`、`c02` …）绑定——来源依次为运行溯源、`book.json` 与渲染出的章节属性，绝不硬编码 `c01`。报告里的 `checks` 与交付记录的 `validationScope.checks` 完全一致，因此 `--book` 复核也会列出 `clean-rules-version`。HTML 与 `.run-provenance.json` 作为一对原子发布：任一改名失败都会把既有的一对文件逐字节还原。
 
 ### 审读记录：每章一份主张 SSOT
 
@@ -209,7 +212,7 @@ deepread verify out.html --json                # 机器可读报告
 | `relations[]` | `qualification` · `causal` · `temporal` · `comparison`；跨不同地理层级、观测期、单位或定义共用坐标轴会被拒绝 |
 | `calculations[]` | 白名单精确 `math/big.Rat` 算子（`add` · `sub` · `mul` · `div` · `pct_point_add` · `pct_point_sub` · `relative_remaining_reduction` · `ratio` · `pct_change`），含输入、单位、假设、精度与取整 |
 | `media[]` | 章内每张原图：角色、处置、目标、理由 |
-| `expressions[]` | 按 id 的多语言表述，支持 `{{claim:id}}`、`{{calc:id}}`、`{{value:claim-id}}` 槽位，由 Go 计算值填充 |
+| `expressions[]` | 按 id 的多语言表述，支持 `{{claim:id}}`、`{{calc:id}}`、`{{value:claim-id}}` 槽位，由 Go 计算值填充；记录声明的目标语言必须在每条表述里存在，`meaning.value.unitLabels` 按语言本地化单位 |
 | `reviews[]` | 审阅人、结论，以及结论所依赖的语义摘要与呈现摘要 |
 
 ```bash
@@ -218,9 +221,11 @@ deepread review validate <doc.md> [--require-approved]
 deepread review compile  <doc.md> --lang <bcp47> [--no-citations] [--require-approved] [--model <m>] [--request <r>]
 ```
 
-`review compile` 会先按当前章节校验记录、用精确有理数重算每个派生值，再从这份唯一记录写出 v3 侧车（保留 `.genui.prev.json` 与 `.deepread/history/`）和 `.deepread/citations.json`。拒绝项带稳定代码并以 `3` 退出：`EVIDENCE_SOURCE_MISMATCH`、`TEMPORAL_EVIDENCE_CONFLICT`、`COMPUTED_MARKED_REPORTED`、`CALC_MISSING_BASELINE`、`CALC_ASSUMPTION_UNIT_CONFLICT`、`CALC_CYCLE`、`CALC_DIVIDE_BY_ZERO`、`CALC_OUTPUT_MISMATCH`、`INCOMPARABLE_AXIS`、`UNACCOUNTED_MEDIA`、`MEDIA_PRIMARY_NOT_ON_PATH`、`REQUIRES_NOT_ON_PATH`、`STALE_REVIEW_RECORD`。仅措辞变化报告 `stale_presentation`；语义变化为 `stale_semantic`，在重新审阅前阻断正式交付。
+`review compile` 会先按当前章节校验记录、用精确有理数重算每个派生值，再从这份唯一记录写出 v3 侧车（保留 `.genui.prev.json` 与 `.deepread/history/`）和 `.deepread/citations.json`。拒绝项带稳定代码并以 `3` 退出：`EVIDENCE_SOURCE_MISMATCH`、`TEMPORAL_EVIDENCE_CONFLICT`、`COMPUTED_MARKED_REPORTED`、`CALC_MISSING_BASELINE`、`CALC_ASSUMPTION_UNIT_CONFLICT`、`CALC_CYCLE`、`CALC_DIVIDE_BY_ZERO`、`CALC_OUTPUT_MISMATCH`、`INCOMPARABLE_AXIS`、`UNACCOUNTED_MEDIA`、`MEDIA_PRIMARY_NOT_ON_PATH`、`REQUIRES_NOT_ON_PATH`、`EXPRESSION_MISSING`、`EXPRESSION_LANG_MISSING`、`EXPRESSION_VALUE_MISMATCH`、`STALE_REVIEW_RECORD`、`STALE_PRESENTATION_REVIEW`。仅措辞变化在 `review status` 里保持独立状态 `stale_presentation`，但它与 `stale_semantic` 一样阻断正式交付，直到记录被重新批准——手工改过的数字绝不能在“审阅者看过”的名义下发布。
 
-正式 `export` 与 `verify` 在记录存在时会重跑该门禁：v3 侧车必须正是这份记录编译出的回退；每条 `requires[]` 限定、报告输入、公式、假设与重算结果都必须出现在默认可见阅读路径上（`REQUIRES_NOT_VISIBLE`、`CALCULATION_NOT_VISIBLE`、`PRIMARY_MEDIA_NOT_VISIBLE`）；`primary_evidence` 原图必须渲染可见。没有记录的旧 `v3` 与 `margin` 包继续按原样读取、校验与导出。
+`EXPRESSION_LANG_MISSING` 拦住静默语言回退：当 `zh-CN` 已被声明（或就是请求的正式目标语言）时，每条表述——主张、限定、计算、假设、关系、标题与图注——都必须带该语言。`EXPRESSION_VALUE_MISMATCH` 拦住数字漂移：量化主张的表述若手写数字（没有 `{{value:}}`/`{{calc:}}` 槽位），必须与审阅值一致。
+
+正式 `export` 与 `verify` 在记录存在时会重跑该门禁：v3 侧车必须正是这份记录编译出的回退；每条 `requires[]` 限定、报告输入、公式、假设与重算结果都必须出现在默认可见阅读路径上（`REQUIRES_NOT_VISIBLE`、`CALCULATION_NOT_VISIBLE`、`PRIMARY_MEDIA_NOT_VISIBLE`）；`primary_evidence` 原图必须渲染可见。隐藏即不可见：行内 `display:none`、`visibility:hidden`、`opacity:0`、`font-size:0`、零尺寸盒子、仅供读屏的类名，以及启用脚本时被 `<noscript>` 包裹的内容，都按不可见处理。被禁用的通用键值表规则属于编辑规则，只扫描 GenUI 面，因此由不可变原文或其平行译文印出的表格始终豁免。没有记录的旧 `v3` 与 `margin` 包继续按原样读取、校验与导出。
 
 ## 开发与验证
 

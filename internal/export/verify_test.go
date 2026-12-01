@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"deepread/internal/bundle"
+	"deepread/internal/review"
 	"deepread/internal/testkit"
 )
 
@@ -253,9 +254,10 @@ func TestVerifyDetectsEveryFinalOutputFailure(t *testing.T) {
 			code: CodeInvisibleCitation,
 		},
 		{
-			name: "banned generic table", source: translated,
+			name: "banned generic table in a GenUI module", source: translated,
 			mutate: func(html string) string {
-				return strings.Replace(html, "</main>", `<table><thead><tr><th>指标</th><th>数值</th></tr></thead><tbody><tr><td>降水</td><td>820</td></tr></tbody></table></main>`, 1)
+				marker := `<section id="c01-g-t1" class="dr-module">`
+				return strings.Replace(html, marker, marker+`<table><thead><tr><th>指标</th><th>数值</th></tr></thead><tbody><tr><td>降水</td><td>820</td></tr></tbody></table>`, 1)
 			},
 			code: CodeGenericKVTable,
 		},
@@ -316,7 +318,9 @@ func TestVerifyDetectsEveryFinalOutputFailure(t *testing.T) {
 
 	// The same banned table is accepted inside an explicit compatibility scope.
 	compatTarget := filepath.Join(t.TempDir(), "compat.html")
-	if err := os.WriteFile(compatTarget, []byte(strings.Replace(translated, "</main>", `<table><thead><tr><th>指标</th><th>数值</th></tr></thead></table></main>`, 1)), 0o644); err != nil {
+	moduleMarker := `<section id="c01-g-t1" class="dr-module">`
+	compatHTML := strings.Replace(translated, moduleMarker, moduleMarker+`<table><thead><tr><th>指标</th><th>数值</th></tr></thead></table>`, 1)
+	if err := os.WriteFile(compatTarget, []byte(compatHTML), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if report, err := Verify(compatTarget, VerifyOptions{CompatUpstream: true}); err != nil || !report.OK || report.CompatMode != "upstream" {
@@ -417,65 +421,151 @@ func TestExportIsDeterministicAndProvenanceHashesFinalBytes(t *testing.T) {
 	}
 }
 
+const (
+	reviewedClaimEN  = "Baseline support was 47% among surveyed members."
+	reviewedClaimZH  = "基线支持率为 47%。"
+	reviewedCaveatEN = "The margin of error stays under two points."
+	reviewedCaveatZH = "误差范围保持在两个百分点以内。"
+)
+
+// reviewedProseChapter is a prose-only chapter: it carries no GenUI sidecar, so
+// the per-chapter review record is the only source of its reviewed reading path.
+func reviewedProseChapter() testkit.ChapterSpec {
+	return testkit.ChapterSpec{
+		Index: 1, Slug: "reviewed", Title: "Reviewed Prose", Role: testkit.RoleArticle,
+		Blocks: []testkit.Block{
+			{Kind: "h1", EN: "Reviewed Prose", ZH: "受审阅的正文"},
+			{Kind: "h2", EN: "Baseline", ZH: "基线"},
+			{Kind: "p", EN: reviewedClaimEN, ZH: reviewedClaimZH},
+			{Kind: "p", EN: reviewedCaveatEN, ZH: reviewedCaveatZH},
+		},
+	}
+}
+
+// reviewedProseRecord builds and signs the reviewed record of that chapter.
+func reviewedProseRecord(t *testing.T, chapter *testkit.Chapter) review.Record {
+	t.Helper()
+	blockFor := func(text string) bundle.Block {
+		want := bundle.NormalizeBlockText(text)
+		for _, block := range chapter.Blocks {
+			if bundle.NormalizeBlockText(block.Text) == want {
+				return block
+			}
+		}
+		t.Fatalf("chapter %s has no block %q", chapter.Slug, text)
+		return bundle.Block{}
+	}
+	claimBlock, caveatBlock := blockFor(reviewedClaimEN), blockFor(reviewedCaveatEN)
+	record := review.Record{
+		SchemaVersion: review.SchemaVersion,
+		ChapterID:     "reviewed",
+		Langs:         []string{"zh-CN", "en"},
+		Evidence: []review.Evidence{
+			{ID: "e-base", ChapterID: "reviewed", BlockID: claimBlock.ID, SourceHash: claimBlock.SourceHash, Excerpt: claimBlock.Text},
+			{ID: "e-caveat", ChapterID: "reviewed", BlockID: caveatBlock.ID, SourceHash: caveatBlock.SourceHash, Excerpt: caveatBlock.Text},
+		},
+		Claims: []review.Claim{
+			{ID: "c-base", Kind: review.KindReported, Evidence: []string{"e-base"},
+				Meaning:  review.Meaning{Subject: "基线支持率", Unit: "%", Value: &review.Number{Amount: "47", Unit: "%"}},
+				Requires: []string{"q-caveat"}},
+			{ID: "q-caveat", Kind: review.KindAttributed, Evidence: []string{"e-caveat"},
+				Meaning: review.Meaning{Subject: "误差限定"}},
+		},
+		Path: []review.PathItem{
+			{ID: "p-base", Kind: review.PathClaim, Heading: "Baseline", ClaimIDs: []string{"c-base"}},
+			{ID: "p-caveat", Kind: review.PathClaim, ClaimIDs: []string{"q-caveat"}},
+		},
+		Expressions: []review.Expression{
+			{ID: "claim:c-base", Langs: map[string]review.ExpressionText{
+				"zh-CN": {Template: "基线支持率为 {{value:c-base}}。"},
+				"en":    {Template: "Baseline support was {{value:c-base}} among surveyed members."},
+			}},
+			{ID: "claim:q-caveat", Langs: map[string]review.ExpressionText{
+				"zh-CN": {Text: reviewedCaveatZH}, "en": {Text: reviewedCaveatEN},
+			}},
+			{ID: "title:chapter", Langs: map[string]review.ExpressionText{
+				"zh-CN": {Text: "受审阅的正文"}, "en": {Text: "Reviewed Prose"},
+			}},
+		},
+	}
+	return review.Sign(record, "synthetic-reviewer", review.VerdictApproved, "approved", "2026-12-01T00:00:00Z")
+}
+
 func TestExportFlagshipReviewRecordFreshness(t *testing.T) {
-	spec := subjectTableChapter()
-	fixture := verifyMiniBook(t, "Flagship Review", []testkit.ChapterSpec{spec})
+	fixture := verifyMiniBook(t, "Flagship Review", []testkit.ChapterSpec{reviewedProseChapter()})
 	plan := testkit.ConfirmReadingPlan(fixture, func(string) string { return testkit.TierFull })
 	if err := testkit.WriteReadingPlan(fixture.BookDir, plan); err != nil {
 		t.Fatalf("write reading plan: %v", err)
 	}
+	chapter, err := fixture.Chapter("reviewed")
+	if err != nil {
+		t.Fatal(err)
+	}
 	outPath := filepath.Join(t.TempDir(), "flagship.html")
 	opts := ExportOptions{Mode: bundle.ReadModeTranslated, Lang: "zh-CN"}
 
-	// Before #34 lands a delivery without a review record stays publishable.
+	// A flagship chapter without a per-chapter record stays a legacy bundle.
 	if _, err := ExportBook(fixture.BookDir, nil, outPath, opts); err != nil {
 		t.Fatalf("flagship chapter without a review record was rejected: %v", err)
-	}
-
-	chapter, err := fixture.Chapter("comparable")
-	if err != nil {
-		t.Fatal(err)
-	}
-	snap, err := bundle.LoadDocSnapshot(chapter.DocPath, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	digest := chapterContentHash("comparable", snap.Manifest.Revision, snap.ViewBytes, snap.Manifest.SourceDigest)
-	if err := os.MkdirAll(filepath.Dir(ReviewRecordPath(fixture.BookDir)), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	writeRecord := func(value string) {
-		raw, marshalErr := json.Marshal(map[string]any{
-			"schemaVersion": 1,
-			"chapters":      map[string]any{"comparable": map[string]string{"status": "approved", "digest": value}},
-		})
-		if marshalErr != nil {
-			t.Fatal(marshalErr)
-		}
-		if err := os.WriteFile(ReviewRecordPath(fixture.BookDir), raw, 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	writeRecord(strings.Repeat("0", 64))
-	_, err = ExportBook(fixture.BookDir, nil, outPath, opts)
-	var verification *VerificationError
-	if !errors.As(err, &verification) || verification.Code != CodeStaleReviewRecord {
-		t.Fatalf("stale flagship review was not rejected: %v", err)
-	}
-
-	writeRecord(digest)
-	if _, err := ExportBook(fixture.BookDir, nil, outPath, opts); err != nil {
-		t.Fatalf("fresh flagship review was rejected: %v", err)
 	}
 	provenance, err := ReadProvenance(ProvenancePath(outPath))
 	if err != nil {
 		t.Fatal(err)
 	}
+	if provenance.Chapters[0].ReviewStatus != "unreviewed" {
+		t.Fatalf("legacy flagship review status = %q, want unreviewed", provenance.Chapters[0].ReviewStatus)
+	}
 	if len(provenance.ReadingPlanSummary.Tiers) == 0 || provenance.ReadingPlanSummary.Tiers[bundle.TierFlagship] != 1 {
 		t.Fatalf("plan summary does not record the flagship tier: %#v", provenance.ReadingPlanSummary)
 	}
-	if !provenance.ReadingPlanSummary.Confirmed || provenance.Chapters[0].ReviewStatus != "recorded" {
-		t.Fatalf("provenance did not record the confirmed plan/review: %#v", provenance)
+
+	// The per-chapter record is the one review SSOT: a fresh record publishes.
+	record := reviewedProseRecord(t, chapter)
+	if err := review.Save(chapter.DocPath, record); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ExportBook(fixture.BookDir, nil, outPath, opts); err != nil {
+		t.Fatalf("fresh flagship review was rejected: %v", err)
+	}
+	provenance, err = ReadProvenance(ProvenancePath(outPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if provenance.Chapters[0].ReviewStatus != review.StatusFresh {
+		t.Fatalf("flagship review status = %q, want %q", provenance.Chapters[0].ReviewStatus, review.StatusFresh)
+	}
+
+	// A wording-only edit after approval reports stale_presentation but must
+	// still block a formal delivery: the reviewer never approved this wording.
+	stale := record
+	for index := range stale.Expressions {
+		if stale.Expressions[index].ID != "claim:q-caveat" {
+			continue
+		}
+		stale.Expressions[index].Langs["zh-CN"] = review.ExpressionText{Text: reviewedCaveatZH + "（措辞微调）"}
+	}
+	if err := review.Save(chapter.DocPath, stale); err != nil {
+		t.Fatal(err)
+	}
+	_, err = ExportBook(fixture.BookDir, nil, outPath, opts)
+	var reviewErr *review.Error
+	if !errors.As(err, &reviewErr) || reviewErr.Code != "STALE_PRESENTATION_REVIEW" {
+		t.Fatalf("wording-stale flagship record was not rejected: %v", err)
+	}
+	// A standalone re-verification of the still-published delivery reports the
+	// same drift with the review code, without rewriting anything.
+	_, err = Verify(outPath, VerifyOptions{DocPath: chapter.DocPath})
+	if !errors.As(err, &reviewErr) || reviewErr.Code != "STALE_PRESENTATION_REVIEW" {
+		t.Fatalf("standalone verify did not report the wording drift: %v", err)
+	}
+	// The release gate itself still refuses a flagship chapter whose per-chapter
+	// record is not fresh, even on the relaxed compatibility path.
+	_, err = ExportBook(fixture.BookDir, nil, outPath, ExportOptions{
+		Mode: bundle.ReadModeTranslated, Lang: "zh-CN", CompatUpstream: true,
+	})
+	var verification *VerificationError
+	if !errors.As(err, &verification) || verification.Code != CodeStaleReviewRecord {
+		t.Fatalf("flagship gate accepted a stale per-chapter record: %v", err)
 	}
 }
 
@@ -546,5 +636,345 @@ func TestFormalValidationHonorsReadingPlanTier(t *testing.T) {
 	var delivery *DeliveryValidationError
 	if !errors.As(err, &delivery) || delivery.Code != CodeGenericKVTable {
 		t.Fatalf("standard chapter did not hit the formal gate: %v", err)
+	}
+}
+
+// proseTableChapter carries an immutable Markdown table whose headers are the
+// exact banned key-value pair. The author can never rewrite that prose, so the
+// editorial rule may not apply to it.
+func proseTableChapter() testkit.ChapterSpec {
+	return testkit.ChapterSpec{
+		Index: 1, Slug: "prose-table", Title: "Prose Table", Role: testkit.RoleArticle,
+		Blocks: []testkit.Block{
+			{Kind: "h1", EN: "Prose Table", ZH: "正文表格"},
+			{Kind: "h2", EN: "Reported", ZH: "报告"},
+			{Kind: "p", EN: "The synthetic source prints one plain two-column table.", ZH: "合成原文只印出一张朴素的两列表格。"},
+			{Kind: "table", Rows: [][]string{{"Metric", "Value"}, {"Sediment load", "820"}}},
+			{Kind: "p", EN: "No GenUI module restates that original table.", ZH: "没有任何 GenUI 模块复述那张原表。"},
+		},
+	}
+}
+
+// moduleKVChapter states the same banned pair inside an editorial GenUI module.
+func moduleKVChapter() testkit.ChapterSpec {
+	return testkit.ChapterSpec{
+		Index: 1, Slug: "module-table", Title: "Module Table", Role: testkit.RoleArticle, Lax: true,
+		Blocks: []testkit.Block{
+			{Kind: "h1", EN: "Module Table", ZH: "模块表格"},
+			{Kind: "h2", EN: "Tables", ZH: "表格"},
+			{Kind: "p", EN: "One GenUI module restates a banned key-value pair.", ZH: "一个 GenUI 模块复述了被禁用的键值对。"},
+		},
+		Modules: []testkit.Module{
+			{Name: "t1", Heading: "Tables", Children: `Title("01 指标表", "md"), Table(["指标", "数值"], [["泥沙负荷", "820"]])`},
+		},
+	}
+}
+
+// TestProseTablesStayExemptFromTheGenericKVGate pins the P1 regression: a
+// published delivery whose immutable original prose carries a two-column table
+// must verify, while the identical pair inside a GenUI module still fails.
+func TestProseTablesStayExemptFromTheGenericKVGate(t *testing.T) {
+	fixture := verifyMiniBook(t, "Prose Table", []testkit.ChapterSpec{proseTableChapter()})
+	outPath := filepath.Join(t.TempDir(), "prose-table.html")
+	if _, err := ExportBook(fixture.BookDir, nil, outPath, ExportOptions{Mode: bundle.ReadModeTranslated, Lang: "zh-CN"}); err != nil {
+		t.Fatalf("immutable prose table was rejected by the formal export gate: %v", err)
+	}
+	html := readExportFile(t, outPath)
+	proseStart := strings.Index(html, `<div class="dr-face dr-face-read"`)
+	if proseStart < 0 {
+		t.Fatalf("translated delivery has no prose surface")
+	}
+	prose := html[proseStart:]
+	for _, want := range []string{"<table>", "<th", "指标", "数值", `class="dr-translated"`} {
+		if !strings.Contains(prose, want) {
+			t.Fatalf("prose table is not rendered in the reading face (%q missing)", want)
+		}
+	}
+	for _, marker := range []string{`class="dr-module"`, `data-face-panel="genui"`} {
+		if strings.Contains(prose, marker) {
+			t.Fatalf("prose surface unexpectedly contains a GenUI module (%q)", marker)
+		}
+	}
+	report, err := Verify(outPath, VerifyOptions{})
+	if err != nil || !report.OK {
+		t.Fatalf("standalone verify rejected an immutable prose table: %#v %v", report, err)
+	}
+
+	// The same pair inside a GenUI module is still banned.
+	module := verifyMiniBook(t, "Module Table", []testkit.ChapterSpec{moduleKVChapter()})
+	_, err = ExportBook(module.BookDir, nil, filepath.Join(t.TempDir(), "module.html"), ExportOptions{Mode: bundle.ReadModeTranslated, Lang: "zh-CN"})
+	var delivery *DeliveryValidationError
+	if !errors.As(err, &delivery) || delivery.Code != CodeGenericKVTable {
+		t.Fatalf("GenUI module key-value table was not rejected: %v", err)
+	}
+}
+
+// TestVerifyCatchesEveryHiddenQualificationForm pins the P2-5 hardening: inline
+// hiding, a zero-size style, a screen-reader-only class, and a <noscript>
+// wrapper all make a required qualification invisible on the reading path.
+func TestVerifyCatchesEveryHiddenQualificationForm(t *testing.T) {
+	fixture := verifyMiniBook(t, "Hidden Caveat", []testkit.ChapterSpec{reviewedProseChapter()})
+	chapter, err := fixture.Chapter("reviewed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := review.Save(chapter.DocPath, reviewedProseRecord(t, chapter)); err != nil {
+		t.Fatal(err)
+	}
+	outPath := filepath.Join(t.TempDir(), "hidden.html")
+	if _, err := ExportBook(fixture.BookDir, nil, outPath, ExportOptions{Mode: bundle.ReadModeTranslated, Lang: "zh-CN"}); err != nil {
+		t.Fatalf("baseline reviewed export failed: %v", err)
+	}
+	base := readExportFile(t, outPath)
+	if !strings.Contains(base, reviewedCaveatZH) {
+		t.Fatalf("baseline delivery does not render the required caveat")
+	}
+	cases := []struct {
+		name   string
+		hidden string
+	}{
+		{"inline display none", `<span style="display:none">` + reviewedCaveatZH + `</span>`},
+		{"inline font size zero", `<span style="font-size:0">` + reviewedCaveatZH + `</span>`},
+		{"inline visibility hidden", `<span style="visibility:hidden;letter-spacing:normal">` + reviewedCaveatZH + `</span>`},
+		{"zero size box", `<span style="width:0;height:0;overflow:hidden">` + reviewedCaveatZH + `</span>`},
+		{"screen reader only class", `<span class="dr-sr-only">` + reviewedCaveatZH + `</span>`},
+		{"visually hidden class", `<span class="visually-hidden">` + reviewedCaveatZH + `</span>`},
+		{"noscript only", `<noscript>` + reviewedCaveatZH + `</noscript>`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			target := filepath.Join(t.TempDir(), "hidden.html")
+			mutated := strings.Replace(base, reviewedCaveatZH, tc.hidden, 1)
+			if err := os.WriteFile(target, []byte(mutated), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			_, err := Verify(target, VerifyOptions{DocPath: chapter.DocPath})
+			var verification *VerificationError
+			if !errors.As(err, &verification) {
+				t.Fatalf("hidden qualification was accepted: %v", err)
+			}
+			found := false
+			for _, issue := range verification.Issues {
+				if issue.Code == CodeRequiresNotVisible {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("verify did not report %s: %v", CodeRequiresNotVisible, verification.Issues)
+			}
+		})
+	}
+	// A --no-js delivery genuinely reads its <noscript> fallback, so the same
+	// wrapper stays a visible qualification there.
+	noJSPath := filepath.Join(t.TempDir(), "nojs.html")
+	if _, err := ExportBook(fixture.BookDir, nil, noJSPath, ExportOptions{Mode: bundle.ReadModeTranslated, Lang: "zh-CN", NoJS: true}); err != nil {
+		t.Fatalf("no-js reviewed export failed: %v", err)
+	}
+	noJS := strings.Replace(readExportFile(t, noJSPath), reviewedCaveatZH, `<noscript>`+reviewedCaveatZH+`</noscript>`, 1)
+	// Verify a copy without run provenance: the edited file no longer hashes to
+	// the recorded digest, and the no-JS reading path is derived from the
+	// document itself (no constant runtime present).
+	noJSCopy := filepath.Join(t.TempDir(), "nojs-copy.html")
+	if err := os.WriteFile(noJSCopy, []byte(noJS), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(noJS, "<script") {
+		t.Fatalf("--no-js export still emitted a script")
+	}
+	if _, err := Verify(noJSCopy, VerifyOptions{DocPath: chapter.DocPath}); err != nil {
+		t.Fatalf("a --no-js delivery must read its <noscript> fallback: %v", err)
+	}
+}
+
+func quietRiversChapter() testkit.ChapterSpec {
+	return testkit.ChapterSpec{
+		Index: 1, Slug: "quiet-rivers", Title: "The Ledger of Quiet Rivers", Role: testkit.RoleArticle,
+		Blocks: []testkit.Block{
+			{Kind: "h1", EN: "The Ledger of Quiet Rivers", ZH: "静河账簿"},
+			{Kind: "h2", EN: "Ledger", ZH: "账簿"},
+			{Kind: "p", EN: "The archivist catalogued a synthetic river ledger for five years.", ZH: "这位档案管理员用了五年整理一份合成的河流账簿。"},
+		},
+	}
+}
+
+func reviewedFundingChapter() testkit.ChapterSpec {
+	spec := reviewedProseChapter()
+	spec.Index = 2
+	spec.Slug = "reviewed-funding"
+	spec.Title = "Reviewed Funding"
+	spec.Blocks[0] = testkit.Block{Kind: "h1", EN: "Reviewed Funding", ZH: "受审阅的资金"}
+	return spec
+}
+
+// TestVerifyRepeatableDocFlagsResolveRealChapterPrefixes pins P2-2: a
+// multi-document delivery verifies with every --doc in export order, and a
+// single --doc still resolves to its real chapter prefix (c02, not c01).
+func TestVerifyRepeatableDocFlagsResolveRealChapterPrefixes(t *testing.T) {
+	fixture := verifyMiniBook(t, "Multi Doc", []testkit.ChapterSpec{quietRiversChapter(), reviewedFundingChapter()})
+	first, err := fixture.Chapter("quiet-rivers")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := fixture.Chapter("reviewed-funding")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := review.Save(second.DocPath, reviewedProseRecord(t, second)); err != nil {
+		t.Fatal(err)
+	}
+	outPath := filepath.Join(t.TempDir(), "multi.html")
+	docs := []string{first.DocPath, second.DocPath}
+	if _, err := ExportChapters(docs, "Multi Doc", outPath, ExportOptions{Mode: bundle.ReadModeTranslated, Lang: "zh-CN"}); err != nil {
+		t.Fatalf("multi-document export failed: %v", err)
+	}
+	report, err := Verify(outPath, VerifyOptions{DocPaths: docs})
+	if err != nil {
+		t.Fatalf("verify with every --doc failed: %v", err)
+	}
+	if !report.OK || report.ChapterCount != 2 {
+		t.Fatalf("unexpected multi-document report: %#v", report)
+	}
+	// Passing only one of the two recorded documents is an input mismatch, never
+	// a false success and never a hardcoded c01 binding.
+	_, err = Verify(outPath, VerifyOptions{DocPath: second.DocPath})
+	var verification *VerificationError
+	if !errors.As(err, &verification) || verification.Code != CodeProvenanceMismatch {
+		t.Fatalf("partial --doc set was not reported as an input mismatch: %v", err)
+	}
+
+	// Without run provenance the chapter prefix still resolves from the rendered
+	// chapter attributes/book routing rather than a hardcoded "c01".
+	if err := os.Remove(ProvenancePath(outPath)); err != nil {
+		t.Fatal(err)
+	}
+	standalone, err := Verify(outPath, VerifyOptions{DocPaths: []string{second.DocPath}})
+	if err != nil {
+		t.Fatalf("single --doc without provenance failed: %v", err)
+	}
+	if !standalone.OK || standalone.Provenance != "absent" {
+		t.Fatalf("unexpected standalone report: %#v", standalone)
+	}
+	// A single --doc that names both documents is still a fingerprint match.
+	if _, err := Verify(outPath, VerifyOptions{DocPaths: docs}); err != nil {
+		t.Fatalf("verify after provenance removal failed: %v", err)
+	}
+}
+
+// TestPublishKeepsTheExistingPairWhenProvenanceCannotBeWritten pins P2-3: the
+// HTML and its run provenance publish as one atomic pair.
+func TestPublishKeepsTheExistingPairWhenProvenanceCannotBeWritten(t *testing.T) {
+	good := verifyMiniBook(t, "Atomic", []testkit.ChapterSpec{subjectTableChapter()})
+	dir := t.TempDir()
+	outPath := filepath.Join(dir, "delivery.html")
+	if _, err := ExportBook(good.BookDir, nil, outPath, ExportOptions{Mode: bundle.ReadModeTranslated, Lang: "zh-CN"}); err != nil {
+		t.Fatalf("baseline export failed: %v", err)
+	}
+	htmlBefore, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provenanceBefore, err := os.ReadFile(ProvenancePath(outPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A directory at the provenance path cannot be replaced by a file, so the
+	// second half of the pair can never be published.
+	if err := os.Remove(ProvenancePath(outPath)); err != nil {
+		t.Fatal(err)
+	}
+	blocked := ProvenancePath(outPath)
+	if err := os.MkdirAll(filepath.Join(blocked, "kept"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_, err = ExportBook(good.BookDir, nil, outPath, ExportOptions{Mode: bundle.ReadModeTranslated, Lang: "zh-CN"})
+	if err == nil {
+		t.Fatalf("export published over a non-file provenance path")
+	}
+	htmlAfter, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(htmlAfter) != string(htmlBefore) {
+		t.Fatalf("a failed provenance publish rewrote the pre-existing HTML")
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".deepread-staging-") || strings.HasPrefix(entry.Name(), ".deepread-backup-") {
+			t.Fatalf("a failed paired publish left %q behind", entry.Name())
+		}
+	}
+	// Restoring the provenance path lets the same document republish as a pair.
+	if err := os.RemoveAll(blocked); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ExportBook(good.BookDir, nil, outPath, ExportOptions{Mode: bundle.ReadModeTranslated, Lang: "zh-CN"}); err != nil {
+		t.Fatalf("republish after cleanup failed: %v", err)
+	}
+	provenanceAfter, err := os.ReadFile(ProvenancePath(outPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(provenanceAfter) != string(provenanceBefore) {
+		t.Fatalf("the republished provenance is not the deterministic pair of the same input")
+	}
+}
+
+// TestVerifyReportsTheRecordedCheckSet pins Nit 3 and Nit 2: the reported check
+// list never disagrees with run provenance, and a standalone verification never
+// claims that a delivery was withheld.
+func TestVerifyReportsTheRecordedCheckSet(t *testing.T) {
+	fixture := verifyMiniBook(t, "Checks", []testkit.ChapterSpec{subjectTableChapter()})
+	outPath := filepath.Join(t.TempDir(), "checks.html")
+	if _, err := ExportBook(fixture.BookDir, nil, outPath, ExportOptions{Mode: bundle.ReadModeTranslated, Lang: "zh-CN"}); err != nil {
+		t.Fatalf("baseline export failed: %v", err)
+	}
+	provenance, err := ReadProvenance(ProvenancePath(outPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, err := Verify(outPath, VerifyOptions{})
+	if err != nil {
+		t.Fatalf("verify failed: %v", err)
+	}
+	if strings.Join(report.Checks, ",") != strings.Join(provenance.ValidationScope.Checks, ",") {
+		t.Fatalf("verify checks %v disagree with provenance %v", report.Checks, provenance.ValidationScope.Checks)
+	}
+	// A book context without provenance reports the clean-rules check it ran.
+	bookChecks := reportChecks(verifyScope{bookMode: true})
+	if bookChecks[len(bookChecks)-1] != "clean-rules-version" {
+		t.Fatalf("book-mode checks do not report clean-rules-version: %v", bookChecks)
+	}
+	for _, want := range FinalOutputChecks {
+		found := false
+		for _, check := range bookChecks {
+			if check == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("book-mode checks lost %q: %v", want, bookChecks)
+		}
+	}
+
+	// A defective standalone verification reports the counting message only.
+	defective := filepath.Join(t.TempDir(), "defective.html")
+	mutated := strings.Replace(readExportFile(t, outPath), "</main>", `<p>This article was downloaded by zlibrary from https://example.com/article</p></main>`, 1)
+	if err := os.WriteFile(defective, []byte(mutated), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err = Verify(defective, VerifyOptions{})
+	var verification *VerificationError
+	if !errors.As(err, &verification) {
+		t.Fatalf("defective delivery verified: %v", err)
+	}
+	if strings.Contains(verification.Message, "not published") {
+		t.Fatalf("standalone verify claims the delivery was not published: %q", verification.Message)
+	}
+	if !strings.Contains(verification.Hint, "deepread verify") {
+		t.Fatalf("standalone verify hint does not name the verify command: %q", verification.Hint)
 	}
 }

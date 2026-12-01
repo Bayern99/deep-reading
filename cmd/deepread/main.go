@@ -87,10 +87,12 @@ Commands (13) / 命令:
       读取或编译每章的审读记录（证据、主张、必需限定、关系、可审计计算、
       原图处置与审读结论），并生成 v3 回退与引用图。
 
-  verify   <html> [--json] [--book <book-dir>] [--doc <doc.md>]
+  verify   <html> [--json] [--book <book-dir>] [--doc <doc.md>]...
            [--provenance <path>] [--compat-upstream]
       Re-run the final-output release gate against a published HTML delivery.
+      Repeat --doc for a multi-document delivery, in export order.
       对已发布的 HTML 交付重新执行终检门禁。
+      多文档交付可重复传入 --doc（按导出顺序）。
 
   export   <doc.md> -o <out.html> [flags]
   export   <doc1.md> <doc2.md> ... -o <out.html> [--title <t>] [flags]
@@ -924,6 +926,7 @@ func runReview(stdin io.Reader, args []string, stdout io.Writer) error {
 			Blocks:     bundle.ExtractBlocks(docBytes, manifest),
 			ChapterDir: filepath.Dir(docPath),
 		},
+		Lang:            strings.TrimSpace(fl.str("lang")),
 		RequireApproved: fl.bool("require-approved"),
 	})
 	if err != nil {
@@ -954,12 +957,12 @@ func runVerify(args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if bookDir := strings.TrimSpace(fl.str("book")); bookDir != "" && strings.TrimSpace(fl.str("doc")) != "" {
+	if bookDir := strings.TrimSpace(fl.str("book")); bookDir != "" && len(fl.list("doc")) > 0 {
 		return &usageError{message: "verify accepts either --book <book-dir> or --doc <doc.md>, not both"}
 	}
 	report, err := export.Verify(target, export.VerifyOptions{
 		BookDir:        strings.TrimSpace(fl.str("book")),
-		DocPath:        strings.TrimSpace(fl.str("doc")),
+		DocPaths:       fl.list("doc"),
 		ProvenancePath: strings.TrimSpace(fl.str("provenance")),
 		CompatUpstream: fl.bool("compat-upstream"),
 	})
