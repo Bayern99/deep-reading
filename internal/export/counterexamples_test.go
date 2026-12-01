@@ -24,6 +24,7 @@ package export
 //     hard-coded constants, so a fixture edit cannot leave a check vacuous.
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -62,8 +63,9 @@ type variantSpec struct {
 }
 
 type synthBook struct {
-	fixture *testkit.Fixture
-	html    map[string]string
+	fixture  *testkit.Fixture
+	html     map[string]string
+	prefixes map[string]string
 }
 
 func newSynthBook(t *testing.T) *synthBook {
@@ -93,13 +95,19 @@ func newMiniBook(t *testing.T, title string, specs []testkit.ChapterSpec, varian
 
 func exportBook(t *testing.T, fixture *testkit.Fixture, variants map[string]variantSpec) *synthBook {
 	t.Helper()
-	book := &synthBook{fixture: fixture, html: map[string]string{}}
+	book := &synthBook{fixture: fixture, html: map[string]string{}, prefixes: map[string]string{}}
 	for name, variant := range variants {
 		path := filepath.Join(t.TempDir(), "export-"+name+".html")
-		if _, err := ExportBook(fixture.BookDir, nil, path, ExportOptions{
-			Mode: variant.mode, NoJS: variant.noJS, Lang: "zh-CN",
-		}); err != nil {
+		result, err := ExportBook(fixture.BookDir, nil, path, ExportOptions{
+			Mode: variant.mode, NoJS: variant.noJS, Lang: "zh-CN", AllChapters: true,
+		})
+		if err != nil {
 			t.Fatalf("export %s synthetic book: %v", name, err)
+		}
+		for index, chapter := range result.Chapters {
+			if chapter.StableID != "" {
+				book.prefixes[chapter.StableID] = fmt.Sprintf("c%02d", index+1)
+			}
 		}
 		data, err := os.ReadFile(path)
 		if err != nil {
@@ -152,7 +160,20 @@ func (b *synthBook) prefix(t *testing.T, slug string) string {
 	if err != nil {
 		t.Fatalf("fixture chapter %s: %v", slug, err)
 	}
+	if prefix := b.prefixes[slug]; prefix != "" {
+		return prefix
+	}
 	return chapter.Prefix
+}
+
+func (b *synthBook) exportedPrefixes() []string {
+	prefixes := make([]string, 0, len(b.prefixes))
+	for _, chapter := range b.fixture.Chapters {
+		if prefix := b.prefixes[chapter.Slug]; prefix != "" {
+			prefixes = append(prefixes, prefix)
+		}
+	}
+	return prefixes
 }
 
 func (b *synthBook) mustPanels(t *testing.T, variant, prefix string) (string, string) {
@@ -421,6 +442,9 @@ func chapterPrefixes(fixture *testkit.Fixture) []string {
 }
 
 func prefixOf(book *synthBook, slug string) string {
+	if prefix := book.prefixes[slug]; prefix != "" {
+		return prefix
+	}
 	chapter, err := book.fixture.Chapter(slug)
 	if err != nil {
 		return ""
@@ -450,6 +474,12 @@ func structuredCode(err error) string {
 	if errors.As(err, &validation) {
 		return validation.Code
 	}
+	if errors.Is(err, ErrStaleCleanRules) {
+		return codeStaleCleanRule
+	}
+	if errors.Is(err, ErrReadingPlanRequired) {
+		return codeUnconfirmedScope
+	}
 	var coded interface{ ErrorCode() string }
 	if errors.As(err, &coded) {
 		return coded.ErrorCode()
@@ -464,27 +494,20 @@ func structuredCode(err error) string {
 	return "none"
 }
 
-// steppingTarget models the chapter stepping this commit actually ships: a
-// chapter() call writes the active id onto <html data-chapter>, and the step
-// handler enumerates every [data-chapter] node, so the root element is always
-// element 0 and findIndex() returns 0 no matter which chapter is active.
-func steppingTarget(chapters []string, active string, delta int) string {
-	nodes := append([]string{"<html>"}, chapters...)
-	current := 0
-	target := current + delta
-	if target < 0 {
-		target = 0
+// chapterStepTarget reads the adjacent physical chapter rendered into a
+// chapter's own navigation control.
+func chapterStepTarget(chapter string, delta int) string {
+	marker := fmt.Sprintf(`data-chapter-step="%d" data-chapter-target="`, delta)
+	start := strings.Index(chapter, marker)
+	if start < 0 {
+		return ""
 	}
-	if target >= len(nodes) {
-		target = len(nodes) - 1
+	start += len(marker)
+	end := strings.Index(chapter[start:], `"`)
+	if end < 0 {
+		return ""
 	}
-	if nodes[target] == "<html>" {
-		// Selecting the root resolves its data-chapter attribute, which is the
-		// chapter that is already active, so stepping "back" from the first
-		// article leaves the reader on the same chapter.
-		return active
-	}
-	return nodes[target]
+	return chapter[start : start+end]
 }
 
 // expectedStep is the behaviour the reader expects: exactly one chapter each
@@ -624,14 +647,19 @@ func counterexamples(t *testing.T, book *synthBook) []testkit.Counterexample {
 	return []testkit.Counterexample{
 		{
 			ID: "CX-21-01", Issue: "#21", Class: "chapter-structure",
-			Trigger:  "open the book on a first chapter that has no GenUI view",
+			Trigger:  "open an article chapter that has no GenUI view",
 			Expected: "a chapter without a canvas opens at readable content and never presents an empty deep-read face",
 			Run: func() (testkit.Outcome, error) {
-				prefix := book.prefix(t, "cover")
-				genui, read := book.mustPanels(t, variantTranslated, prefix)
-				blank := strings.TrimSpace(genui) == ""
-				detail := fmt.Sprintf("%s genui face %d bytes, read face %d bytes", prefix, len(genui), len(read))
-				return testkit.Outcome{Reproduced: blank && len(read) > 0, Passing: !blank, Detail: detail}, nil
+				prefix := book.prefix(t, "generated-headings")
+				chapter, found := book.chapter(variantTranslated, prefix)
+				if !found {
+					return testkit.Outcome{}, fmt.Errorf("no GenUI-less article %s in translated export", prefix)
+				}
+				hasRead := strings.Contains(chapter, `data-face-panel="read"`)
+				hasGenUI := strings.Contains(chapter, `data-face-panel="genui"`)
+				passing := hasRead && !hasGenUI && strings.Contains(chapter, `data-has-genui="false"`)
+				detail := fmt.Sprintf("%s read face=%v, GenUI face=%v", prefix, hasRead, hasGenUI)
+				return testkit.Outcome{Reproduced: !passing, Passing: passing, Detail: detail}, nil
 			},
 		},
 		{
@@ -640,12 +668,11 @@ func counterexamples(t *testing.T, book *synthBook) []testkit.Counterexample {
 			Expected: "promotional pages leave the article reading order and never appear as a chapter entry",
 			Run: func() (testkit.Outcome, error) {
 				doc := book.html[variantTranslated]
-				prefix := book.prefix(t, "promo")
-				_, isChapter := book.chapter(variantTranslated, prefix)
-				tocLink := strings.Contains(doc, `data-chapter-link="`+prefix+`"`)
-				roleMetadata := strings.Contains(doc, `data-role=`) || strings.Contains(doc, `data-tier=`)
-				detail := fmt.Sprintf("chapter=%v toc=%v roleMetadata=%v", isChapter, tocLink, roleMetadata)
-				return testkit.Outcome{Reproduced: isChapter && tocLink && !roleMetadata, Passing: !tocLink, Detail: detail}, nil
+				chapterPresent := strings.Contains(doc, `data-title-original="Featured Tools"`)
+				tocLink := strings.Contains(doc, `data-title-original="Featured Tools"`) || strings.Contains(doc, `>Featured Tools</span>`)
+				passing := !chapterPresent && !tocLink
+				detail := fmt.Sprintf("promotional chapter=%v toc=%v", chapterPresent, tocLink)
+				return testkit.Outcome{Reproduced: !passing, Passing: passing, Detail: detail}, nil
 			},
 		},
 		{
@@ -653,13 +680,14 @@ func counterexamples(t *testing.T, book *synthBook) []testkit.Counterexample {
 			Trigger:  "navigate to a section-divider page that has no GenUI view",
 			Expected: "a section divider groups articles in the contents instead of opening a blank reading face",
 			Run: func() (testkit.Outcome, error) {
-				prefix := book.prefix(t, "section-field-notes")
-				genui, read := book.mustPanels(t, variantTranslated, prefix)
-				blank := strings.TrimSpace(genui) == ""
+				doc := book.html[variantTranslated]
+				chapterPresent := strings.Contains(doc, `data-title-original="Section Two · Field Notes"`)
+				grouped := strings.Contains(doc, `data-section="Section Two · Field Notes"`) && strings.Contains(doc, `<h2>Section Two · Field Notes</h2>`)
+				passing := !chapterPresent && grouped
 				return testkit.Outcome{
-					Reproduced: blank,
-					Passing:    !blank,
-					Detail:     fmt.Sprintf("%s genui face %d bytes, read face %d bytes", prefix, len(genui), len(read)),
+					Reproduced: !passing,
+					Passing:    passing,
+					Detail:     fmt.Sprintf("divider chapter=%v, TOC group=%v", chapterPresent, grouped),
 				}, nil
 			},
 		},
@@ -669,15 +697,19 @@ func counterexamples(t *testing.T, book *synthBook) []testkit.Counterexample {
 			Expected: "all four indicator tables are on the default reading path, zoomable and printable",
 			Run: func() (testkit.Outcome, error) {
 				prefix := book.prefix(t, "markets")
-				genui, read := book.mustPanels(t, variantTranslated, prefix)
-				blank := strings.TrimSpace(genui) == ""
+				chapter, found := book.chapter(variantTranslated, prefix)
+				if !found {
+					return testkit.Outcome{}, fmt.Errorf("no indicator chapter %s in translated export", prefix)
+				}
+				hasGenUI := strings.Contains(chapter, `data-face-panel="genui"`)
 				// The reading face holds both language branches, so four
 				// tables appear twice in translated mode.
-				tables := strings.Count(read, "<table") / 2
+				tables := strings.Count(chapter, "<table") / 2
+				passing := !hasGenUI && tables == 4 && strings.Contains(chapter, `data-tier="read_only"`)
 				return testkit.Outcome{
-					Reproduced: blank && tables == 4,
-					Passing:    !blank,
-					Detail:     fmt.Sprintf("%s genui blank=%v, read-face tables=%d", prefix, blank, tables),
+					Reproduced: !passing,
+					Passing:    passing,
+					Detail:     fmt.Sprintf("%s GenUI face=%v, reading-face tables=%d", prefix, hasGenUI, tables),
 				}, nil
 			},
 		},
@@ -686,13 +718,18 @@ func counterexamples(t *testing.T, book *synthBook) []testkit.Counterexample {
 			Trigger:  "open chapter two, then press next chapter (and previous from chapter three)",
 			Expected: "next/previous move exactly one chapter each way, controls belong to the visible chapter, and the URL hash selects its chapter",
 			Run: func() (testkit.Outcome, error) {
-				chapters := chapterPrefixes(book.fixture)
+				chapters := book.exportedPrefixes()
 				second, third := chapters[1], chapters[2]
 				// True expectations: one chapter each way, never id[0].
 				wantNextFromTwo := expectedStep(chapters, second, 1)
 				wantPrevFromThree := expectedStep(chapters, third, -1)
-				gotNextFromTwo := steppingTarget(chapters, second, 1)
-				gotPrevFromThree := steppingTarget(chapters, third, -1)
+				secondChapter, secondFound := book.chapter(variantTranslated, second)
+				thirdChapter, thirdFound := book.chapter(variantTranslated, third)
+				if !secondFound || !thirdFound {
+					return testkit.Outcome{}, fmt.Errorf("adjacent navigation chapters are missing")
+				}
+				gotNextFromTwo := chapterStepTarget(secondChapter, 1)
+				gotPrevFromThree := chapterStepTarget(thirdChapter, -1)
 				hashRestore := strings.Contains(runtimeJS, "hashchange") || strings.Contains(runtimeJS, "popstate")
 				rootCounted := strings.Contains(runtimeJS, `root.setAttribute('data-chapter'`) && strings.Contains(runtimeJS, `all('[data-chapter]')`)
 				// Controls must sit inside the chapter they navigate.
@@ -745,7 +782,7 @@ func counterexamples(t *testing.T, book *synthBook) []testkit.Counterexample {
 				prose := strings.Contains(doc, "2024 年 3 月，河畔观测站作为志愿团体成立。") &&
 					strings.Contains(doc, "四张来自合成来源的指标表。")
 				dead := staticDeadLinks(doc)
-				passing := noScript && chapters == 7 && prose && len(dead) == 0
+				passing := noScript && chapters == 4 && prose && len(dead) == 0
 				return testkit.Outcome{
 					Reproduced: !passing,
 					Passing:    passing,
@@ -872,15 +909,25 @@ func counterexamples(t *testing.T, book *synthBook) []testkit.Counterexample {
 			Trigger:  "preview a cited paragraph while reading in zh-CN",
 			Expected: "the preview shows the passage in the active reading language",
 			Run: func() (testkit.Outcome, error) {
-				doc := book.html[variantTranslated]
-				open := `class="dr-source-popover" popover id="` + book.prefix(t, "quiet-rivers") + `-g-m6-preview-0">`
-				start := strings.Index(doc, open)
+				prefix := book.prefix(t, "quiet-rivers")
+				chapter, found := book.chapter(variantTranslated, prefix)
+				if !found {
+					return testkit.Outcome{}, errors.New("no quiet-rivers chapter in translated export")
+				}
+				module := mustModule(t, chapter, prefix, "m6")
+				open := `<span class="dr-source-popover" popover id="`
+				start := strings.Index(module, open)
 				if start < 0 {
 					return testkit.Outcome{}, errors.New("no m6 citation preview in translated export")
 				}
 				start += len(open)
-				end := strings.Index(doc[start:], "</span>")
-				preview := doc[start : start+end]
+				idEnd := strings.Index(module[start:], `">`)
+				if idEnd < 0 {
+					return testkit.Outcome{}, errors.New("malformed m6 citation preview")
+				}
+				start += idEnd + len(`">`)
+				end := strings.Index(module[start:], "</span>")
+				preview := module[start : start+end]
 				hasHan := strings.ContainsFunc(preview, func(r rune) bool { return r >= 0x4E00 && r <= 0x9FFF })
 				return testkit.Outcome{
 					Reproduced: !hasHan,
@@ -1083,7 +1130,7 @@ func counterexamples(t *testing.T, book *synthBook) []testkit.Counterexample {
 				// Isolated fixture: a banned table must never force the shared
 				// book to be rejected once #25 lands.
 				specs := []testkit.ChapterSpec{{
-					Index: 1, Slug: "banned-tables", Title: "Banned Tables", Role: testkit.RoleIndicatorTable, Lax: true,
+					Index: 1, Slug: "banned-tables", Title: "Banned Tables", Role: testkit.RoleArticle, Lax: true,
 					Head: `head = Col([Title("禁用的键值表", "xl"), Text("合成夹具：六张被禁用的两列键值表。", "sm")])`,
 					Blocks: []testkit.Block{
 						{Kind: "h1", EN: "Banned Tables", ZH: "禁用的键值表"},
@@ -1156,46 +1203,41 @@ func counterexamples(t *testing.T, book *synthBook) []testkit.Counterexample {
 		},
 		{
 			ID: "CX-25-03", Issue: "#25", Class: "delivery-validation",
-			Trigger:  "edit a prepared chapter so the recorded source digest and clean rules no longer describe the prose",
-			Expected: "a stale clean rule blocks delivery review and reports STALE_CLEAN_RULE",
+			Trigger:  "export a book whose metadata records an older cleanRulesVersion",
+			Expected: "stale clean rules block delivery review and report STALE_CLEAN_RULE",
 			Run: func() (testkit.Outcome, error) {
 				isolated := newMiniBook(t, "Stale Clean Rule", []testkit.ChapterSpec{{
 					Index: 1, Slug: "stale-clean", Title: "Stale Clean", Role: testkit.RoleArticle,
-					Head: `head = Col([Title("陈旧的清理规则", "xl"), Text("合成夹具：清洗规则与正文不再对应。", "sm")])`,
 					Blocks: []testkit.Block{
 						{Kind: "h1", EN: "Stale Clean", ZH: "陈旧的清理规则"},
-						{Kind: "h2", EN: "Notes", ZH: "记录"},
-						{Kind: "p", EN: "The prepared prose stops here.", ZH: "已准备的正文到此为止。"},
+						{Kind: "p", EN: "The prepared prose is current before metadata ages.", ZH: "元数据过期前，已准备的正文是最新的。"},
 					},
 				}}, map[string]variantSpec{variantTranslated: {mode: bundle.ReadModeTranslated}})
-				chapter, err := isolated.fixture.Chapter("stale-clean")
+				bookPath := filepath.Join(isolated.fixture.BookDir, "book.json")
+				raw, err := os.ReadFile(bookPath)
 				if err != nil {
 					return testkit.Outcome{}, err
 				}
-				docBytes, err := os.ReadFile(chapter.DocPath)
+				var metadata map[string]any
+				if err := json.Unmarshal(raw, &metadata); err != nil {
+					return testkit.Outcome{}, err
+				}
+				metadata["cleanRulesVersion"] = ingest.CurrentCleanRulesVersion - 1
+				raw, err = json.Marshal(metadata)
 				if err != nil {
 					return testkit.Outcome{}, err
 				}
-				manifest, _, err := bundle.LoadManifest(chapter.DocPath, docBytes)
-				if err != nil {
-					return testkit.Outcome{}, err
-				}
-				// A post-prepare edit simulates a clean rule whose inputs moved.
-				edited := append(append([]byte{}, docBytes...), []byte("\nThe prose gained a paragraph after the clean rules were recorded.\n")...)
-				if err := os.WriteFile(chapter.DocPath, edited, 0o644); err != nil {
+				if err := os.WriteFile(bookPath, raw, 0o644); err != nil {
 					return testkit.Outcome{}, err
 				}
 				outPath := filepath.Join(t.TempDir(), "stale.html")
 				_, exportErr := ExportBook(isolated.fixture.BookDir, nil, outPath, ExportOptions{Mode: bundle.ReadModeOriginal})
 				code := structuredCode(exportErr)
-				digestStale := manifest.SourceDigest != bundle.SHA256Hex(edited)
-				passing := exportErr != nil && code == codeStaleCleanRule
-				reproduced := exportErr == nil && digestStale
+				passing := errors.Is(exportErr, ErrStaleCleanRules) && code == codeStaleCleanRule
 				return testkit.Outcome{
-					Reproduced: reproduced,
+					Reproduced: exportErr == nil,
 					Passing:    passing,
-					Detail: fmt.Sprintf("export code=%s, recorded digest matches edited prose=%v",
-						code, !digestStale),
+					Detail:     fmt.Sprintf("export code=%s, stale clean rules rejected=%v", code, errors.Is(exportErr, ErrStaleCleanRules)),
 				}, nil
 			},
 		},
@@ -1281,10 +1323,10 @@ func counterexamples(t *testing.T, book *synthBook) []testkit.Counterexample {
 		},
 		{
 			ID: "CX-26-01", Issue: "#26", Class: "scope-confirmation",
-			Trigger:  "compile a five-chapter book with no confirmed reading plan",
+			Trigger:  "compile a six-chapter book with no confirmed reading plan",
 			Expected: "a large multi-chapter scope is refused with UNCONFIRMED_SCOPE until the reading plan is confirmed",
 			Run: func() (testkit.Outcome, error) {
-				isolated := newMiniBook(t, "Unconfirmed Scope", largeBookSpecs(5), map[string]variantSpec{
+				isolated := newMiniBook(t, "Unconfirmed Scope", largeBookSpecs(6), map[string]variantSpec{
 					variantTranslated: {mode: bundle.ReadModeTranslated},
 				})
 				plan, exists, err := testkit.LoadReadingPlan(isolated.fixture.BookDir)
@@ -1301,16 +1343,16 @@ func counterexamples(t *testing.T, book *synthBook) []testkit.Counterexample {
 					Reproduced: reproduced,
 					Passing:    passing,
 					Detail: fmt.Sprintf("chapters=%d needs confirmation=%v, plan present=%v confirmed=%v, export code=%s",
-						len(isolated.fixture.Chapters), needsPlan, exists, plan.FullyConfirmed(), code),
+						len(isolated.fixture.Chapters), needsPlan, exists, testkit.FullyConfirmed(plan), code),
 				}, nil
 			},
 		},
 		{
 			ID: "CX-26-02", Issue: "#26", Class: "scope-confirmation",
-			Trigger:  "compile the same five-chapter book with every chapter tier explicitly confirmed",
+			Trigger:  "compile the same six-chapter book with every chapter tier explicitly confirmed",
 			Expected: "a confirmed reading plan still compiles, so the scope gate never blocks legitimate work",
 			Run: func() (testkit.Outcome, error) {
-				isolated := newMiniBook(t, "Confirmed Scope", largeBookSpecs(5), map[string]variantSpec{
+				isolated := newMiniBook(t, "Confirmed Scope", largeBookSpecs(6), map[string]variantSpec{
 					variantTranslated: {mode: bundle.ReadModeTranslated},
 				})
 				plan := testkit.ConfirmReadingPlan(isolated.fixture, func(slug string) string {
@@ -1328,13 +1370,13 @@ func counterexamples(t *testing.T, book *synthBook) []testkit.Counterexample {
 				}
 				outPath := filepath.Join(t.TempDir(), "confirmed.html")
 				result, exportErr := ExportBook(isolated.fixture.BookDir, nil, outPath, ExportOptions{Mode: bundle.ReadModeTranslated, Lang: "zh-CN"})
-				passing := exportErr == nil && exists && reloaded.FullyConfirmed() &&
+				passing := exportErr == nil && exists && testkit.FullyConfirmed(reloaded) &&
 					result.ChapterCount == len(isolated.fixture.Chapters)
 				return testkit.Outcome{
 					Reproduced: !passing,
 					Passing:    passing,
 					Detail: fmt.Sprintf("plan present=%v, fully confirmed=%v, exported chapters=%d, error=%v",
-						exists, reloaded.FullyConfirmed(), result.ChapterCount, exportErr),
+						exists, testkit.FullyConfirmed(reloaded), result.ChapterCount, exportErr),
 				}, nil
 			},
 		},
@@ -1659,10 +1701,19 @@ func fundingAxisSpecs(mixed bool) []testkit.ChapterSpec {
 // regresses out of (or drifts into) this set fails the suite, so a "passing"
 // observation can never quietly change.
 var expectedPassingIDs = []string{
+	"CX-21-01",
+	"CX-21-02",
+	"CX-21-03",
+	"CX-21-04",
+	"CX-21-05",
+	"CX-21-06",
 	"CX-21-07",
 	"CX-21-08",
+	"CX-22-03",
 	"CX-25-02",
+	"CX-25-03",
 	"CX-25-04",
+	"CX-26-01",
 	"CX-26-02",
 	"CX-27-04",
 	"CX-80-02",

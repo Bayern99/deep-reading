@@ -33,6 +33,7 @@ type genuiRenderer struct {
 	skipControls    bool
 	disableControls bool
 	popoverSeq      *int
+	popoverPrefix   string
 	sourceHandler   func(*openuilang.Element) (string, error)
 	seen            map[*openuilang.Element]bool
 }
@@ -721,13 +722,20 @@ func renderGenIcon(name, size, color string) string {
 	return `<svg class="dr-icon" width="` + strconv.Itoa(pixels) + `" height="` + strconv.Itoa(pixels) + `" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"` + style + `><path d="` + path + `"/></svg>`
 }
 
+func nextChapterPopoverID(prefix string, seq *int) string {
+	if prefix == "" {
+		prefix = "dr"
+	}
+	*seq = *seq + 1
+	return fmt.Sprintf("%s-popover-%d", prefix, *seq)
+}
+
 func (r *genuiRenderer) nextPopoverID() string {
 	if r.popoverSeq == nil {
 		n := 0
 		r.popoverSeq = &n
 	}
-	*r.popoverSeq = *r.popoverSeq + 1
-	return fmt.Sprintf("dr-popover-%d", *r.popoverSeq)
+	return nextChapterPopoverID(r.popoverPrefix, r.popoverSeq)
 }
 
 func (r *genuiRenderer) renderPopover(el *openuilang.Element) (string, error) {

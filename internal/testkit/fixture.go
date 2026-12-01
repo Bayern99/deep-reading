@@ -10,12 +10,13 @@ import (
 	"unicode"
 
 	"deepread/internal/bundle"
+	"deepread/internal/ingest"
 	"deepread/internal/view"
 )
 
-// Content roles mirror the taxonomy proposed in issue #26. The fixture assigns
-// them as metadata only: on the 3c63e9d baseline the compiler does not read
-// them yet, which is exactly what several counterexamples assert.
+// Content roles mirror the taxonomy consumed by reading-plan export gating.
+// The shared fixture deliberately includes excluded and read-only roles so the
+// counterexamples exercise the integrated #30 behavior.
 const (
 	RoleCover          = "cover"
 	RolePromo          = "promo"
@@ -137,11 +138,12 @@ func buildBook(root, title string, specs []ChapterSpec) (*Fixture, error) {
 		return nil, err
 	}
 	type bookEntry struct {
-		Index   int    `json:"index"`
-		Slug    string `json:"slug"`
-		Title   string `json:"title"`
-		Role    string `json:"role"`
-		DocPath string `json:"docPath"`
+		Index    int    `json:"index"`
+		StableID string `json:"stableId"`
+		Slug     string `json:"slug"`
+		Title    string `json:"title"`
+		Role     string `json:"role"`
+		DocPath  string `json:"docPath"`
 	}
 	entries := make([]bookEntry, 0, len(specs))
 	for _, spec := range specs {
@@ -206,14 +208,15 @@ func buildBook(root, title string, specs []ChapterSpec) (*Fixture, error) {
 			Prefix: fmt.Sprintf("c%02d", spec.Index), DocPath: docPath, Blocks: blocks,
 		})
 		entries = append(entries, bookEntry{
-			Index: spec.Index, Slug: spec.Slug, Title: spec.Title, Role: spec.Role,
+			Index: spec.Index, StableID: spec.Slug, Slug: spec.Slug, Title: spec.Title, Role: spec.Role,
 			DocPath: filepath.ToSlash(filepath.Join("chapters", dirName, "chapter.md")),
 		})
 	}
 	bookJSON, err := json.MarshalIndent(struct {
-		Title    string      `json:"title"`
-		Chapters []bookEntry `json:"chapters"`
-	}{Title: fixture.Title, Chapters: entries}, "", "  ")
+		Title             string      `json:"title"`
+		CleanRulesVersion int         `json:"cleanRulesVersion"`
+		Chapters          []bookEntry `json:"chapters"`
+	}{Title: fixture.Title, CleanRulesVersion: ingest.CurrentCleanRulesVersion, Chapters: entries}, "", "  ")
 	if err != nil {
 		return nil, err
 	}

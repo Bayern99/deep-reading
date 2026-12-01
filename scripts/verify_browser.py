@@ -711,7 +711,7 @@ MEASURE_JS = r"""
     counts: counts,
     findings: findings,
     chapters: Array.from(document.querySelectorAll('article[data-chapter]')).map((node) => node.getAttribute('data-chapter')),
-    active: document.documentElement.getAttribute('data-chapter'),
+    active: document.documentElement.getAttribute('data-active-chapter') || document.documentElement.getAttribute('data-chapter'),
     languageMode: document.documentElement.getAttribute('data-lang-mode'),
     face: document.documentElement.getAttribute('data-face'),
     prose: prose,
@@ -814,7 +814,7 @@ NAV_STATE_JS = r"""
   return {
     chapters: chapters.map((el) => el.getAttribute('data-chapter')),
     visible: shown,
-    root: document.documentElement.getAttribute('data-chapter'),
+    root: document.documentElement.getAttribute('data-active-chapter') || document.documentElement.getAttribute('data-chapter'),
     hash: location.hash,
     toc: Array.from(document.querySelectorAll('[data-chapter-link]'))
       .filter((link) => {
@@ -842,6 +842,7 @@ STEP_CENTER_JS = r"""
   if (!active) return {error: 'no visible chapter to step from'};
   const button = active.querySelector('[data-chapter-step="' + delta + '"]');
   if (!button) return {error: 'no [data-chapter-step="' + delta + '"] inside the active chapter ' + active.getAttribute('data-chapter')};
+  button.scrollIntoView({block: 'center', inline: 'nearest', behavior: 'instant'});
   const style = getComputedStyle(button);
   const rect = button.getBoundingClientRect();
   if (style.display === 'none' || style.visibility === 'hidden' || rect.width < 1 || rect.height < 1) {
@@ -908,7 +909,7 @@ FOCUS_PROBE_JS = r"""
 PRINT_PROBE_JS = r"""
 // Emulated print media: every indicator image must still be rendered there.
 (() => {
-  const images = Array.from(document.images);
+  const images = Array.from(document.images).filter((image) => !image.closest('.dr-image-lightbox'));
   return {
     total: images.length,
     visible: images.filter((image) => {
@@ -1306,7 +1307,7 @@ def verify_navigation(cdp: CDP, uri: str, html_path: Path, width: int, result: R
         after = state()
         nav["steps"].append({"delta": 1, "from": before.get("visible"), "to": after.get("visible")})
         if after.get("visible") != [want]:
-            finding({"step": "next", "from": before.get("visible"), "got": after.get("visible"), "want": [want]})
+            finding({"step": "next", "from": before.get("visible"), "got": after.get("visible"), "want": [want], "center": center})
         if want not in (after.get("toc") or []):
             finding({"step": "next", "tocActive": after.get("toc"), "want": want})
         if after.get("focusChapter") != want:
@@ -1375,6 +1376,97 @@ def verify_navigation(cdp: CDP, uri: str, html_path: Path, width: int, result: R
     if again.get("visible") != [third]:
         link_finding({"step": "forward", "hash": third, "visible": again.get("visible")})
     return nav
+
+
+def verify_wave1_integration(cdp: CDP, uri: str) -> list[dict[str, Any]]:
+    """Exercise the real #30 + #31 mixed-book contract in the same Chrome.
+
+    The Go integration test builds the EPUB and confirms its reading plan. This
+    browser pass adds the assertions that cannot be proved by HTML substring
+    checks: direct read-only rendering, native image dialog/zoom, print media,
+    adjacent mixed-face stepping, and browser history.
+    """
+    findings: list[dict[str, Any]] = []
+
+    def check(name: str, condition: bool, detail: Any = None) -> None:
+        if not condition:
+            findings.append({"integration": name, "observed": detail})
+
+    cdp.navigate(uri)
+    state = cdp.evaluate(r"""
+(() => {
+  const chapters = Array.from(document.querySelectorAll('article.dr-chapter[data-chapter]'));
+  const indicator = document.querySelector('#c01');
+  const readOnly = document.querySelector('#c02');
+  const flagship = document.querySelector('#c03');
+  const images = indicator ? Array.from(indicator.querySelectorAll('.dr-face-read img')) : [];
+  return {
+    chapters: chapters.map((chapter) => chapter.getAttribute('data-chapter')),
+    active: document.documentElement.getAttribute('data-active-chapter'),
+    face: document.documentElement.getAttribute('data-face'),
+    groups: Array.from(document.querySelectorAll('[data-toc-group] > h2')).map((node) => node.textContent),
+    promo: document.body.textContent.includes('Recommended apps'),
+    indicatorTier: indicator && indicator.getAttribute('data-tier'),
+    indicatorImages: images.length,
+    realImages: images.every((image) => image.tagName === 'IMG' && image.src.startsWith('data:image/png;base64,')),
+    readOnlyTier: readOnly && readOnly.getAttribute('data-tier'),
+    readOnlyGenUI: readOnly && readOnly.querySelector('[data-face-panel="genui"]'),
+    readOnlyProse: readOnly && readOnly.querySelector('[data-face-panel="read"]').textContent.trim().length,
+    flagshipTier: flagship && flagship.getAttribute('data-tier'),
+    flagshipGenUI: flagship && flagship.getAttribute('data-has-genui'),
+  };
+})()
+""") or {}
+    check("filtered physical chapters", state.get("chapters") == ["c01", "c02", "c03"], state.get("chapters"))
+    check("initial indicator opens directly to prose", state.get("active") == "c01" and state.get("face") == "read", state)
+    check("EPUB sections feed localized TOC groups", state.get("groups") == ["Business", "Culture"], state.get("groups"))
+    check("promo excluded", not state.get("promo"), state.get("promo"))
+    check("indicator remains read_only", state.get("indicatorTier") == "read_only", state.get("indicatorTier"))
+    check("four real inline PNG images", state.get("indicatorImages") == 4 and state.get("realImages"), state)
+    check("read-only chapter has no empty GenUI face", state.get("readOnlyTier") == "read_only" and not state.get("readOnlyGenUI") and (state.get("readOnlyProse") or 0) > 200, state)
+    check("flagship keeps GenUI and tier", state.get("flagshipTier") == "flagship" and state.get("flagshipGenUI") == "true", state)
+
+    cdp.evaluate("document.querySelector('#c01 .dr-face-read img').click()")
+    lightbox = cdp.evaluate(r"""
+(() => {
+  const source = document.querySelector('#c01 .dr-face-read img');
+  const dialog = document.querySelector('#dr-image-lightbox');
+  return {open: dialog.open, sameSource: dialog.querySelector('[data-lightbox-image]').src === source.src};
+})()
+""") or {}
+    check("native image lightbox reuses real source", lightbox.get("open") and lightbox.get("sameSource"), lightbox)
+    cdp.evaluate("document.querySelector('[data-lightbox-zoom]').click()")
+    zoom = cdp.evaluate("document.querySelector('#dr-image-lightbox').getAttribute('data-zoom')")
+    check("lightbox supports natural-size zoom", zoom == "natural", zoom)
+    cdp.evaluate("document.querySelector('[data-dialog-close]').click()")
+    cdp.call("Emulation.setEmulatedMedia", {"media": "print"})
+    printed = cdp.evaluate(r"""
+(() => {
+  const images = Array.from(document.querySelectorAll('#c01 .dr-face-read img'));
+  const dialog = document.querySelector('#dr-image-lightbox');
+  return {visible: images.filter((image) => image.getClientRects().length > 0 && image.getBoundingClientRect().width > 0).length,
+    dialogVisible: getComputedStyle(dialog).display !== 'none'};
+})()
+""") or {}
+    check("all four indicator images print", printed.get("visible") == 4 and not printed.get("dialogVisible"), printed)
+    cdp.call("Emulation.setEmulatedMedia", {"media": ""})
+
+    for delta, want, face in ((1, "c02", "read"), (1, "c03", "genui"), (-1, "c02", "read")):
+        cdp.evaluate(f"document.querySelector('article.dr-chapter:not([hidden]) [data-chapter-step=\"{delta}\"]').click()")
+        cdp.wait_for(NAV_SETTLE_JS % want, 1.5)
+        actual = cdp.evaluate("({chapter:document.documentElement.getAttribute('data-active-chapter'),face:document.documentElement.getAttribute('data-face')})") or {}
+        check(f"mixed chapter step {delta} to {want}", actual.get("chapter") == want and actual.get("face") == face, actual)
+    cdp.evaluate("location.hash='#c03'")
+    cdp.wait_for(NAV_SETTLE_JS % "c03", 1.5)
+    cdp.evaluate("history.back()")
+    cdp.wait_for(NAV_SETTLE_JS % "c02", 1.5)
+    back = cdp.evaluate("document.documentElement.getAttribute('data-active-chapter')")
+    check("browser Back restores mixed-book chapter", back == "c02", back)
+    cdp.evaluate("history.forward()")
+    cdp.wait_for(NAV_SETTLE_JS % "c03", 1.5)
+    forward = cdp.evaluate("document.documentElement.getAttribute('data-active-chapter')")
+    check("browser Forward restores mixed-book chapter", forward == "c03", forward)
+    return findings
 
 
 def finding_weight(finding: Finding) -> int:
@@ -1469,6 +1561,11 @@ def run_verification(args: argparse.Namespace) -> int:
                         status = f"{len(result.findings)} finding(s)" if result.findings else "clean"
                         skipped = f" (not measured: {', '.join(sorted(result.skipped))})" if result.skipped else ""
                         print(f"  {path.name} {width}px {result.mode} js={scripting}: {status}{skipped}", file=sys.stderr)
+            if args.wave1_integration:
+                integration_findings = verify_wave1_integration(chrome.cdp, path.as_uri())
+                for detail in integration_findings:
+                    results[0].findings.append(Finding("navigation", str(path), widths[0], "original", "on", detail))
+                print(f"  {path.name} Wave 1 integration: {len(integration_findings)} finding(s)", file=sys.stderr)
     total = group_counts(results)
     print(f"Browser harness: {len(files)} file(s) × {len(widths)} widths × {len(modes)} modes × {len(scripting_passes)} scripting pass(es) = {len(results)} run(s)")
     print(f"Findings: {describe(results)}")
@@ -1872,6 +1969,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", default="", help="write a machine-readable report")
     parser.add_argument("--chrome", default="", help="explicit Chrome/Chromium binary")
     parser.add_argument("--require-browser", action="store_true", help="exit 2 instead of skipping when no Chrome is installed")
+    parser.add_argument("--wave1-integration", action="store_true", help="verify the confirmed synthetic EPUB's mixed read-only/GenUI/lightbox contract")
     parser.add_argument("--self-check", action="store_true", help="validate harness internals; runs real Chrome controls when a browser is available")
     args = parser.parse_args(argv)
     if args.self_check:

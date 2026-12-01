@@ -186,7 +186,8 @@ self-contained offline HTML:
 
 ```bash
 deepread export --book books/example --chapters 1,2 -o example-deep-read.html
-deepread export --book books/example                       -o example-deep-read.html   # all chapters
+deepread export --book books/example                       -o example-deep-read.html   # confirmed reading plan
+deepread export --book books/example --all-chapters        -o example-deep-read.html   # explicit full-book export
 ```
 
 Never hand the user five separate `chapter.html` files, never ask which format they prefer.

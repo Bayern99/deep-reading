@@ -18,7 +18,6 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"unicode"
 
@@ -56,6 +55,7 @@ type imageAsset struct {
 
 type sharedImageStore struct {
 	external              bool
+	dedupeInline          bool
 	preserveExternalNames bool
 	assets                map[string]*imageAsset
 	order                 []string
@@ -455,43 +455,34 @@ func (s *sharedImageStore) resolve(t *imageTransformer, rel string, data []byte,
 
 func (s *sharedImageStore) uniqueCount() int { return len(s.assets) }
 
-func (s *sharedImageStore) inlineCSS() string {
-	if s == nil || s.external {
-		return ""
-	}
-	var out strings.Builder
-	for _, hash := range s.order {
-		asset := s.assets[hash]
-		if asset.refs < 2 {
-			continue
-		}
-		width, height := asset.width, asset.height
-		if width <= 0 || height <= 0 {
-			width, height = 16, 9
-		}
-		fmt.Fprintf(&out, ".dr-img-%s{display:block;width:100%%;max-width:100%%;aspect-ratio:%d / %d;background-image:url(\"%s\");background-size:contain;background-repeat:no-repeat;background-position:center;margin:1.5rem auto}", hash[:12], width, height, asset.inlineURI)
-	}
-	return out.String()
-}
-
-func (s *sharedImageStore) finalizeInlineHTML(rendered string) string {
-	if s == nil || s.external {
+// dedupeInlineImagePayloads keeps the first serialized data: URI as the shared
+// payload. The constant runtime synchronously hydrates later real <img>
+// elements from it; --no-js stores bypass this pass and retain direct URIs.
+func dedupeInlineImagePayloads(rendered string, store *sharedImageStore) string {
+	if store == nil || store.external || !store.dedupeInline {
 		return rendered
 	}
-	for _, hash := range s.order {
-		asset := s.assets[hash]
-		if asset.refs < 2 {
+	for _, hash := range store.order {
+		asset := store.assets[hash]
+		if asset == nil || asset.refs < 2 || asset.inlineURI == "" {
 			continue
 		}
-		uri := stdhtml.EscapeString(asset.inlineURI)
-		pattern := regexp.MustCompile(`<img\b[^>]*src="` + regexp.QuoteMeta(uri) + `"[^>]*>`)
-		rendered = pattern.ReplaceAllStringFunc(rendered, func(tag string) string {
-			alt := ""
-			if match := regexp.MustCompile(`alt="([^"]*)"`).FindStringSubmatch(tag); len(match) == 2 {
-				alt = match[1]
+		needle := `src="` + asset.inlineURI + `"`
+		parts := strings.Split(rendered, needle)
+		if len(parts) < 2 {
+			continue
+		}
+		var out strings.Builder
+		out.Grow(len(rendered) - (len(parts)-2)*len(needle) + (len(parts)-1)*(len(hash)+16))
+		out.WriteString(parts[0])
+		for i := 1; i < len(parts); i++ {
+			if i == 1 {
+				out.WriteString(needle)
 			}
-			return `<span class="dr-image dr-img-` + hash[:12] + `" role="img" aria-label="` + alt + `"></span>`
-		})
+			out.WriteString(` data-img-hash="` + hash + `"`)
+			out.WriteString(parts[i])
+		}
+		rendered = out.String()
 	}
 	return rendered
 }

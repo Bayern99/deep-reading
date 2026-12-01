@@ -305,7 +305,7 @@ func renderLegacyModule(source *openuilang.Element, module view.ValidatedModule,
 		revision = 1
 	}
 	shortCode := fmt.Sprintf("%s·%s@r%d", manifest.BundleID, module.Statement, revision)
-	renderer := &genuiRenderer{images: images, disableControls: true}
+	renderer := &genuiRenderer{images: images, disableControls: true, popoverPrefix: prefix}
 	children, err := renderer.renderNodeList(source.Props.Values["children"], false)
 	if err != nil {
 		return "", err

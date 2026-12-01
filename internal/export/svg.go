@@ -123,22 +123,33 @@ func safeSVGTransform(raw string) (string, bool) {
 
 func matchSeparator(s string) string { return s }
 
+func exportSVGViewBoxWidth(raw string) float64 {
+	parts := strings.FieldsFunc(raw, func(r rune) bool { return unicode.IsSpace(r) || r == ',' })
+	if len(parts) != 4 {
+		return 0
+	}
+	width, err := strconv.ParseFloat(parts[2], 64)
+	if err != nil || width <= 0 || width > 100000 {
+		return 0
+	}
+	return width
+}
+
 func (r *genuiRenderer) renderSVG(el *openuilang.Element) (string, error) {
 	viewBox := stringProperty(el.Props, "viewBox", "")
 	if !validExportViewBox(viewBox) {
 		return `<span class="dr-svg-invalid" role="img" aria-label="Invalid diagram"></span>`, nil
 	}
 	var out strings.Builder
-	out.WriteString(`<svg class="dr-svg" xmlns="http://www.w3.org/2000/svg" viewBox="` + html.EscapeString(viewBox) + `" role="img" aria-label="` + html.EscapeString(stringProperty(el.Props, "label", "Diagram")) + `">`)
-	if style := safeCSSLength("width", property(el.Props, "width")) + safeCSSLength("height", property(el.Props, "height")); style != "" {
-		out.WriteString(` style="` + strings.TrimPrefix(style, ";") + `"`)
-	}
+	out.WriteString(`<div class="dr-svg-frame"><svg class="dr-svg" xmlns="http://www.w3.org/2000/svg" viewBox="` + html.EscapeString(viewBox) + `" role="img" aria-label="` + html.EscapeString(stringProperty(el.Props, "label", "Diagram")) + `"`)
+	style := "--dr-svg-min-width:" + formatFloat(exportSVGViewBoxWidth(viewBox)) + "px" + safeCSSLength("width", property(el.Props, "width")) + safeCSSLength("height", property(el.Props, "height"))
+	out.WriteString(` style="` + strings.TrimPrefix(style, ";") + `">`)
 	children, err := r.renderNodeList(property(el.Props, "children"), false)
 	if err != nil {
 		return "", err
 	}
 	out.WriteString(children)
-	out.WriteString(`</svg>`)
+	out.WriteString(`</svg></div>`)
 	return out.String(), nil
 }
 

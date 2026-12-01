@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"html"
+	"io"
 	"os"
 	"path"
 	"path/filepath"
@@ -21,6 +22,8 @@ import (
 	"deepread/internal/markdown"
 	"deepread/internal/openuilang"
 	"deepread/internal/view"
+
+	xhtml "golang.org/x/net/html"
 
 	"github.com/yuin/goldmark"
 	"github.com/yuin/goldmark/ast"
@@ -38,6 +41,9 @@ type exportChapter struct {
 	section   string
 	role      string
 	tier      string
+	tocTitle  string
+	group     string
+	number    int
 	snap      bundle.DocSnapshot
 	parsed    *view.ParsedView
 	validated view.ValidationResult
@@ -51,19 +57,56 @@ type exportChapter struct {
 
 const MultiChapterPlanThreshold = 5
 
+// sectionPath accepts both the legacy string representation and the array
+// representation emitted by book ingestion. Its string value is the clean,
+// display-ready TOC group label.
+type sectionPath string
+
+func (p *sectionPath) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "null" {
+		*p = ""
+		return nil
+	}
+	if strings.HasPrefix(trimmed, `"`) {
+		var legacy string
+		if err := json.Unmarshal(data, &legacy); err != nil {
+			return err
+		}
+		*p = sectionPath(strings.TrimSpace(legacy))
+		return nil
+	}
+	var segments []string
+	if err := json.Unmarshal(data, &segments); err != nil {
+		return fmt.Errorf("sectionPath must be a string or an array of strings: %w", err)
+	}
+	clean := make([]string, 0, len(segments))
+	for _, segment := range segments {
+		if segment = strings.TrimSpace(segment); segment != "" {
+			clean = append(clean, segment)
+		}
+	}
+	*p = sectionPath(strings.Join(clean, " / "))
+	return nil
+}
+
+type bookChapterManifest struct {
+	Index       int         `json:"index"`
+	StableID    string      `json:"stableId"`
+	Slug        string      `json:"slug"`
+	Title       string      `json:"title"`
+	DocPath     string      `json:"docPath"`
+	Section     string      `json:"section,omitempty"`
+	SectionPath sectionPath `json:"sectionPath,omitempty"`
+	Role        string      `json:"role"`
+	Topic       string      `json:"topic,omitempty"`
+	Group       string      `json:"group,omitempty"`
+}
+
 type bookManifest struct {
-	Title             string `json:"title"`
-	CleanRulesVersion *int   `json:"cleanRulesVersion"`
-	Chapters          []struct {
-		Index       int      `json:"index"`
-		StableID    string   `json:"stableId"`
-		Slug        string   `json:"slug"`
-		Title       string   `json:"title"`
-		Section     string   `json:"section"`
-		SectionPath []string `json:"sectionPath"`
-		Role        string   `json:"role"`
-		DocPath     string   `json:"docPath"`
-	} `json:"chapters"`
+	Title             string                `json:"title"`
+	CleanRulesVersion *int                  `json:"cleanRulesVersion"`
+	Chapters          []bookChapterManifest `json:"chapters"`
 }
 
 type bookChapterRouting struct {
@@ -84,13 +127,14 @@ func exportDocument(docPath, outPath string, opts ExportOptions) (ExportResult, 
 }
 
 type docPathsWithTitle struct {
-	paths     []string
-	relPaths  []string
-	routing   []bookChapterRouting
-	bookRoot  *os.Root
-	title     string
-	docPath   string
-	aggregate bool
+	paths       []string
+	relPaths    []string
+	routing     []bookChapterRouting
+	chapterInfo []bookChapterManifest
+	bookRoot    *os.Root
+	title       string
+	docPath     string
+	aggregate   bool
 }
 
 // ExportChapters aggregates independently bundled chapters in the supplied order.
@@ -205,7 +249,7 @@ func ExportBook(bookDir string, chapterSelectors []string, outPath string, opts 
 	// sectionPath denotes a root-level chapter and must terminate the group.
 	hasStructuredSections := false
 	for _, chapter := range metadata.Chapters {
-		if chapter.Section != "" || len(chapter.SectionPath) > 0 {
+		if chapter.Section != "" || chapter.SectionPath != "" {
 			hasStructuredSections = true
 			break
 		}
@@ -215,8 +259,9 @@ func ExportBook(bookDir string, chapterSelectors []string, outPath string, opts 
 	applyPlan := hasPlan && (plan.ConfirmedByUser || !explicitScope)
 	for i, chapter := range metadata.Chapters {
 		section := chapter.Section
-		if section == "" && len(chapter.SectionPath) > 0 {
-			section = chapter.SectionPath[len(chapter.SectionPath)-1]
+		if section == "" && chapter.SectionPath != "" {
+			segments := strings.Split(string(chapter.SectionPath), " / ")
+			section = segments[len(segments)-1]
 		}
 		if chapter.Role == "section_divider" {
 			currentDivider = chapter.Title
@@ -241,6 +286,7 @@ func ExportBook(bookDir string, chapterSelectors []string, outPath string, opts 
 	selected := make([]string, 0, len(selectedIdx))
 	selectedRels := make([]string, 0, len(selectedIdx))
 	selectedRouting := make([]bookChapterRouting, 0, len(selectedIdx))
+	selectedInfo := make([]bookChapterManifest, 0, len(selectedIdx))
 	for _, idx := range selectedIdx {
 		route := routing[idx]
 		if route.tier == bundle.TierExclude || route.role == "promo" || route.role == "section_divider" {
@@ -249,6 +295,7 @@ func ExportBook(bookDir string, chapterSelectors []string, outPath string, opts 
 		selected = append(selected, allPaths[idx])
 		selectedRels = append(selectedRels, allRels[idx])
 		selectedRouting = append(selectedRouting, route)
+		selectedInfo = append(selectedInfo, metadata.Chapters[idx])
 	}
 	if len(selected) == 0 {
 		return ExportResult{}, fmt.Errorf("%w: the selected chapters are empty after applying roles and tiers", ErrChapterSelection)
@@ -257,7 +304,7 @@ func ExportBook(bookDir string, chapterSelectors []string, outPath string, opts 
 		opts.Title = metadata.Title
 	}
 	extraProtected := []string{filepath.Join(bookDir, "book.json"), filepath.Join(bookDir, "index.md"), bookMetaDir}
-	return exportChapters(docPathsWithTitle{paths: selected, relPaths: selectedRels, routing: selectedRouting, bookRoot: root, title: opts.Title, docPath: filepath.Join(bookDir, "book.json"), aggregate: true}, outPath, opts, extraProtected, allPaths)
+	return exportChapters(docPathsWithTitle{paths: selected, relPaths: selectedRels, routing: selectedRouting, chapterInfo: selectedInfo, bookRoot: root, title: opts.Title, docPath: filepath.Join(bookDir, "book.json"), aggregate: true}, outPath, opts, extraProtected, allPaths)
 }
 
 func readBookRegularFile(root *os.Root, name string, limit int64) ([]byte, error) {
@@ -366,22 +413,12 @@ func normalizeScope(scope string) string {
 	return strings.ToLower(strings.Join(strings.Fields(strings.TrimSpace(scope)), " "))
 }
 
-func bookChapterMatchesScope(chapter struct {
-	Index       int      `json:"index"`
-	StableID    string   `json:"stableId"`
-	Slug        string   `json:"slug"`
-	Title       string   `json:"title"`
-	Section     string   `json:"section"`
-	SectionPath []string `json:"sectionPath"`
-	Role        string   `json:"role"`
-	DocPath     string   `json:"docPath"`
-}, scope string) bool {
+func bookChapterMatchesScope(chapter bookChapterManifest, scope string) bool {
 	scope = normalizeScope(scope)
 	if scope == "" {
 		return false
 	}
-	candidates := []string{chapter.StableID, chapter.Slug, chapter.Title, chapter.Section, chapter.Role}
-	candidates = append(candidates, chapter.SectionPath...)
+	candidates := []string{chapter.StableID, chapter.Slug, chapter.Title, chapter.Section, string(chapter.SectionPath), chapter.Role}
 	for _, candidate := range candidates {
 		normalized := normalizeScope(candidate)
 		if normalized != "" && (normalized == scope || strings.Contains(normalized, scope)) {
@@ -446,6 +483,20 @@ func exportChapters(input docPathsWithTitle, outPath string, opts ExportOptions,
 		if err != nil {
 			return ExportResult{}, err
 		}
+		if i < len(input.chapterInfo) {
+			info := input.chapterInfo[i]
+			chapter.tocTitle = strings.TrimSpace(info.Title)
+			chapter.group = firstNonEmptyString(string(info.SectionPath), info.Section, info.Topic, info.Group, route.section)
+			chapter.number = info.Index
+		} else {
+			chapter.group = route.section
+		}
+		if chapter.tocTitle == "" {
+			chapter.tocTitle = chapter.title
+		}
+		if chapter.number < 1 {
+			chapter.number = i + 1
+		}
 		chapters[i] = chapter
 	}
 	face := strings.TrimSpace(opts.Face)
@@ -475,8 +526,9 @@ func exportChapters(input docPathsWithTitle, outPath string, opts ExportOptions,
 			}
 		}
 	}
-	store := &sharedImageStore{external: opts.ExternalAssets, assets: map[string]*imageAsset{}}
-	store.preserveExternalNames = !input.aggregate && face == "read" && len(chapters) == 1 && chapters[0].mode == bundle.ReadModeOriginal && chapters[0].parsed == nil
+	plainStaticRead := face == "read" && len(chapters) == 1 && chapters[0].mode == bundle.ReadModeOriginal && chapters[0].parsed == nil
+	store := &sharedImageStore{external: opts.ExternalAssets, dedupeInline: !opts.NoJS && face != "margin", assets: map[string]*imageAsset{}}
+	store.preserveExternalNames = plainStaticRead && !input.aggregate
 	for _, chapter := range chapters {
 		chapter.images = newImageTransformer(imageOptions{docPath: chapter.docPath, docDir: filepath.Dir(chapter.docPath), external: opts.ExternalAssets, maxImageBytes: opts.MaxImageBytes, shared: store, protectedDocs: protectedDocs, protectedPaths: extraProtected})
 	}
@@ -625,7 +677,9 @@ func renderExportDocument(chapters []*exportChapter, input docPathsWithTitle, ou
 		if chapter.tier == bundle.TierReadOnly && chapterFace != "margin" {
 			chapterFace = "read"
 		}
-		body.WriteString(`<article class="dr-chapter" id="` + chapter.prefix + `" data-chapter="` + chapter.prefix + `" data-role="` + html.EscapeString(chapter.role) + `" data-tier="` + html.EscapeString(chapter.tier) + `">`)
+		hasGenUI := len(chapter.validated.Modules) > 0
+		translatedTitle := localizedChapterTitle(chapter)
+		body.WriteString(`<article class="dr-chapter" id="` + chapter.prefix + `" data-chapter="` + chapter.prefix + `" data-has-genui="` + strconv.FormatBool(hasGenUI) + `" data-title-original="` + html.EscapeString(chapter.tocTitle) + `" data-title-translated="` + html.EscapeString(translatedTitle) + `" data-role="` + html.EscapeString(chapter.role) + `" data-tier="` + html.EscapeString(chapter.tier) + `">`)
 		switch chapterFace {
 		case "margin":
 			margin, _, err := renderLegacyBody(string(chapter.snap.DocBytes), chapter.snap.Manifest, chapter.parsed, chapter.title, chapter.images, true, chapter.prefix, chapter.root)
@@ -643,8 +697,8 @@ func renderExportDocument(chapters []*exportChapter, input docPathsWithTitle, ou
 			warnings = append(warnings, chapterWarnings...)
 		default:
 			if chapterFace == "dual" || chapterFace == "genui" {
-				body.WriteString(`<div class="dr-face dr-face-genui" data-face-panel="genui">`)
-				if chapter.parsed != nil {
+				if hasGenUI {
+					body.WriteString(`<div class="dr-face dr-face-genui" data-face-panel="genui">`)
 					rendered, islands, chapterWarnings, err := renderChapterGenUI(chapter, opts)
 					if err != nil {
 						return ExportResult{}, fmt.Errorf("render chapter %s: %w", chapter.prefix, err)
@@ -652,10 +706,10 @@ func renderExportDocument(chapters []*exportChapter, input docPathsWithTitle, ou
 					body.WriteString(rendered)
 					islandCount += islands
 					warnings = append(warnings, chapterWarnings...)
+					body.WriteString(`</div>`)
 				}
-				body.WriteString(`</div>`)
 			}
-			if chapterFace == "dual" || chapterFace == "read" || chapter.parsed == nil {
+			if chapterFace == "dual" || chapterFace == "genui" || chapterFace == "read" || chapter.parsed == nil {
 				reading, err := renderChapterReading(chapter)
 				if err != nil {
 					return ExportResult{}, fmt.Errorf("render reading face %s: %w", chapter.prefix, err)
@@ -664,7 +718,7 @@ func renderExportDocument(chapters []*exportChapter, input docPathsWithTitle, ou
 			}
 		}
 		if len(chapters) > 1 {
-			body.WriteString(`<nav class="dr-chapter-nav" aria-label="Chapter navigation"><button type="button" data-chapter-step="-1">← 上一章</button><button type="button" data-chapter-step="1">下一章 →</button></nav>`)
+			body.WriteString(renderChapterNavigation(chapters, chapter))
 		}
 		body.WriteString(`</article>`)
 	}
@@ -673,15 +727,30 @@ func renderExportDocument(chapters []*exportChapter, input docPathsWithTitle, ou
 		backLabel = "← 返回图解"
 	}
 	body.WriteString(`<button type="button" class="dr-back-genui" data-back-genui hidden>` + backLabel + `</button>`)
-	bodyString := store.finalizeInlineHTML(body.String())
 	lang := chapters[0].lang
 	if lang == "" {
 		lang = "en"
 	}
 	plainStaticRead := face == "read" && len(chapters) == 1 && chapters[0].mode == bundle.ReadModeOriginal && chapters[0].parsed == nil
-	runtimeEnabled := !opts.NoJS && face != "margin" && !plainStaticRead
+	repeatedStaticReadImages := false
+	if plainStaticRead && !opts.NoJS && !opts.ExternalAssets {
+		for _, asset := range store.assets {
+			if asset.refs > 1 && asset.inlineURI != "" {
+				repeatedStaticReadImages = true
+				break
+			}
+		}
+	}
+	runtimeEnabled := !opts.NoJS && face != "margin" && (!plainStaticRead || repeatedStaticReadImages)
+	if runtimeEnabled && strings.Contains(body.String(), "<img") {
+		body.WriteString(`<dialog class="dr-image-lightbox" id="dr-image-lightbox" data-zoom="fit" aria-label="图片放大预览"><button type="button" class="dr-dialog-zoom" data-lightbox-zoom aria-pressed="false">1:1 原尺寸</button><button type="button" class="dr-dialog-close" data-dialog-close aria-label="关闭图片预览">关闭 ×</button><figure><div class="dr-image-viewport" data-lightbox-viewport><img data-lightbox-image alt=""></div><figcaption data-lightbox-caption></figcaption></figure></dialog>`)
+	}
+	bodyString := dedupeInlineImagePayloads(body.String(), store)
+	if err := validateUniqueDOMIDs(bodyString); err != nil {
+		return ExportResult{}, err
+	}
 	csp := exportContentSecurityPolicy(opts.ExternalAssets, !runtimeEnabled)
-	if plainStaticRead && !opts.NoJS {
+	if plainStaticRead && !opts.NoJS && !runtimeEnabled {
 		csp = contentSecurityPolicy
 		if opts.ExternalAssets {
 			csp = externalContentSecurityPolicy
@@ -689,7 +758,7 @@ func renderExportDocument(chapters []*exportChapter, input docPathsWithTitle, ou
 	}
 	budget := &budgetWriter{limit: opts.MaxHTMLBytes, enforce: !opts.ExternalAssets || explicitMaxHTML}
 	write := func(s string) error { return budget.WriteString(s) }
-	if err := write("<!doctype html>\n<html lang=\"" + html.EscapeString(lang) + "\" data-lang-mode=\"" + html.EscapeString(chapters[0].mode) + "\" data-face=\"" + html.EscapeString(face) + "\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<meta http-equiv=\"Content-Security-Policy\" content=\"" + csp + "\">\n<title>" + html.EscapeString(title) + "</title>\n<style>" + documentCSS + store.inlineCSS() + "</style>\n</head>\n<body>\n"); err != nil {
+	if err := write("<!doctype html>\n<html lang=\"" + html.EscapeString(lang) + "\" data-lang-mode=\"" + html.EscapeString(chapters[0].mode) + "\" data-face=\"" + html.EscapeString(face) + "\" data-face-mode=\"" + html.EscapeString(face) + "\" data-active-chapter=\"" + chapters[0].prefix + "\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<meta http-equiv=\"Content-Security-Policy\" content=\"" + csp + "\">\n<title>" + html.EscapeString(title) + "</title>\n<style>" + documentCSS + "</style>\n</head>\n<body>\n"); err != nil {
 		return ExportResult{}, err
 	}
 	if err := write(`<main class="dr-document"><header class="dr-book-header"><h1>` + html.EscapeString(title) + `</h1></header>` + bodyString + `</main>` + "\n"); err != nil {
@@ -723,39 +792,221 @@ func renderExportDocument(chapters []*exportChapter, input docPathsWithTitle, ou
 	return ExportResult{DocPath: input.docPath, OutPath: outPath, BundleID: chapters[0].snap.Manifest.BundleID, Revision: chapters[0].snap.Manifest.Revision, Bytes: len([]byte(rendered)), ModuleCount: moduleCount, ImageCount: store.uniqueCount(), AssetMode: assetMode, Warnings: warnings, Face: face, Lang: lang, Mode: chapters[0].mode, ChapterCount: len(chapters), IslandCount: islandCount, Chapters: chapterInfo}, nil
 }
 
+func firstNonEmptyString(values ...string) string {
+	for _, value := range values {
+		if trimmed := strings.TrimSpace(value); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+func localizedChapterTitle(chapter *exportChapter) string {
+	if chapter.snap.Translation == nil {
+		return ""
+	}
+	for _, block := range bundle.ExtractBlocks(chapter.snap.DocBytes, chapter.snap.Manifest) {
+		if block.Kind != bundle.BlockKindHeading || block.HeadingLevel != 1 {
+			continue
+		}
+		entry, ok := chapter.snap.Translation.Entries[block.ID]
+		if !ok || entry.SourceHash != block.SourceHash {
+			return ""
+		}
+		title := strings.TrimSpace(entry.Text)
+		if _, text, ok := markdown.ATXHeading(title); ok {
+			title = strings.TrimSpace(text)
+		}
+		return title
+	}
+	return ""
+}
+
+func displayChapterTitle(chapter *exportChapter, mode string) string {
+	original := firstNonEmptyString(chapter.tocTitle, chapter.title, chapter.prefix)
+	translated := localizedChapterTitle(chapter)
+	if mode == bundle.ReadModeOriginal || translated == "" {
+		return original
+	}
+	if mode == bundle.ReadModeBilingual && translated != original {
+		return translated + " / " + original
+	}
+	return translated
+}
+
+func renderChapterNavigation(chapters []*exportChapter, current *exportChapter) string {
+	index := 0
+	for i, chapter := range chapters {
+		if chapter == current {
+			index = i
+			break
+		}
+	}
+	var previous, next *exportChapter
+	if index > 0 {
+		previous = chapters[index-1]
+	}
+	if index+1 < len(chapters) {
+		next = chapters[index+1]
+	}
+	renderButton := func(step int, adjacent *exportChapter) string {
+		target, label := "", "← 上一章"
+		if step > 0 {
+			label = "下一章 →"
+		}
+		if adjacent != nil {
+			target = adjacent.prefix
+			if step < 0 {
+				label = "← 上一章：" + displayChapterTitle(adjacent, current.mode)
+			} else {
+				label = "下一章：" + displayChapterTitle(adjacent, current.mode) + " →"
+			}
+		}
+		disabled := ""
+		if adjacent == nil {
+			disabled = ` disabled aria-disabled="true"`
+		}
+		return `<button type="button" data-chapter-step="` + strconv.Itoa(step) + `" data-chapter-target="` + target + `"` + disabled + `><span data-chapter-step-label>` + html.EscapeString(label) + `</span></button>`
+	}
+	return `<nav class="dr-chapter-nav" aria-label="Chapter navigation">` + renderButton(-1, previous) + renderButton(1, next) + `</nav>`
+}
+
+func readerLanguageLabel(lang string) string {
+	lang = strings.TrimSpace(strings.ReplaceAll(lang, "_", "-"))
+	base := strings.ToLower(strings.SplitN(lang, "-", 2)[0])
+	switch base {
+	case "zh":
+		return "中文"
+	case "en":
+		return "EN"
+	case "fr":
+		return "FR"
+	case "de":
+		return "DE"
+	case "es":
+		return "ES"
+	case "it":
+		return "IT"
+	case "ja":
+		return "日本語"
+	case "ko":
+		return "한국어"
+	case "pt":
+		return "PT"
+	case "ru":
+		return "RU"
+	case "":
+		return "原文"
+	default:
+		return strings.ToUpper(base)
+	}
+}
+
 func renderReaderChrome(chapters []*exportChapter, face string, totalModules int) string {
 	var out strings.Builder
 	out.WriteString(`<nav class="dr-topbar" aria-label="Reader controls">`)
 	if (face == "inline" || face == "hybrid") && totalModules > 0 {
 		out.WriteString(`<div class="dr-face-switch"><button type="button" data-inline-view-target="mixed" aria-pressed="true">精读</button><button type="button" data-inline-view-target="genui" aria-pressed="false">图解</button><button type="button" data-inline-view-target="prose" aria-pressed="false">纯文</button></div>`)
-	} else if face == "dual" {
-		out.WriteString(`<div class="dr-face-switch"><button type="button" data-face-target="genui" aria-pressed="true">深读</button><button type="button" data-face-target="read" aria-pressed="false">原文</button></div>`)
+	} else if face == "dual" || face == "genui" {
+		hasGenUI := len(chapters[0].validated.Modules) > 0
+		out.WriteString(`<div class="dr-face-switch"><button type="button" data-face-target="genui" aria-pressed="` + strconv.FormatBool(hasGenUI) + `">深读</button><button type="button" data-face-target="read" aria-pressed="` + strconv.FormatBool(!hasGenUI) + `">原文</button></div>`)
 	}
 	if len(chapters) > 1 {
-		out.WriteString(`<details class="dr-toc" id="dr-toc"><summary>目录</summary><div class="dr-toc-drawer">`)
-		currentSection := ""
-		for _, chapter := range chapters {
-			if chapter.section != currentSection {
-				if currentSection != "" {
-					out.WriteString(`</div>`)
+		out.WriteString(`<details class="dr-toc" id="dr-toc"><summary>目录</summary><div class="dr-toc-drawer"><label class="dr-toc-search" data-toc-search-wrap><span class="dr-sr-only">搜索目录</span><input type="search" data-toc-search placeholder="搜索目录…" autocomplete="off"></label><span class="dr-toc-count" data-toc-count role="status">` + strconv.Itoa(len(chapters)) + ` / ` + strconv.Itoa(len(chapters)) + `</span>`)
+		currentGroup := ""
+		groupOpen := false
+		for i, chapter := range chapters {
+			if i == 0 || chapter.group != currentGroup {
+				if groupOpen {
+					out.WriteString(`</section>`)
 				}
-				if chapter.section != "" {
-					out.WriteString(`<div class="dr-toc-section" data-section="` + html.EscapeString(chapter.section) + `"><h2>` + html.EscapeString(chapter.section) + `</h2>`)
+				currentGroup = chapter.group
+				groupOpen = true
+				out.WriteString(`<section class="dr-toc-group dr-toc-section" data-toc-group data-section="` + html.EscapeString(currentGroup) + `">`)
+				if currentGroup != "" {
+					out.WriteString(`<h2>` + html.EscapeString(currentGroup) + `</h2>`)
 				}
-				currentSection = chapter.section
 			}
-			out.WriteString(`<a href="#` + chapter.prefix + `" data-chapter-link="` + chapter.prefix + `" data-tier="` + html.EscapeString(chapter.tier) + `">` + html.EscapeString(chapter.title) + `</a>`)
+			original := firstNonEmptyString(chapter.tocTitle, chapter.title)
+			translated := localizedChapterTitle(chapter)
+			searchText := strings.Join([]string{original, translated, chapter.group, chapter.prefix}, " ")
+			out.WriteString(`<a href="#` + chapter.prefix + `" data-chapter-link="` + chapter.prefix + `" data-tier="` + html.EscapeString(chapter.tier) + `" data-search-text="` + html.EscapeString(searchText) + `"><span class="dr-toc-index">` + fmt.Sprintf("%02d", chapter.number) + `</span><span data-toc-title>` + html.EscapeString(displayChapterTitle(chapter, chapters[0].mode)) + `</span></a>`)
 		}
-		if currentSection != "" {
-			out.WriteString(`</div>`)
+		if groupOpen {
+			out.WriteString(`</section>`)
 		}
 		out.WriteString(`</div></details>`)
 	}
 	if chapters[0].mode != bundle.ReadModeOriginal {
-		out.WriteString(`<div class="dr-language-switch"><button type="button" data-language="translated">中文</button><button type="button" data-language="original">EN</button><button type="button" data-language="bilingual">双语</button></div>`)
+		sourceLabel := readerLanguageLabel(chapterSourceLang(chapters[0]))
+		targetLabel := readerLanguageLabel(chapters[0].lang)
+		bilingualLabel := targetLabel + " / " + sourceLabel
+		out.WriteString(`<div class="dr-language-switch"><button type="button" data-language="translated">` + html.EscapeString(targetLabel) + `</button><button type="button" data-language="original">` + html.EscapeString(sourceLabel) + `</button><button type="button" data-language="bilingual">` + html.EscapeString(bilingualLabel) + `</button></div><span class="dr-language-status" data-language-status data-label-translated="` + html.EscapeString(targetLabel) + `" data-label-original="` + html.EscapeString(sourceLabel) + `" data-label-bilingual="` + html.EscapeString(bilingualLabel) + `" role="status" aria-live="polite">预览语言：` + html.EscapeString(displayLanguageLabel(chapters[0].mode, sourceLabel, targetLabel, bilingualLabel)) + `</span>`)
 	}
 	out.WriteString(`</nav>`)
 	return out.String()
+}
+
+func displayLanguageLabel(mode, source, target, bilingual string) string {
+	switch mode {
+	case bundle.ReadModeOriginal:
+		return source
+	case bundle.ReadModeBilingual:
+		return bilingual
+	default:
+		return target
+	}
+}
+
+func activeDOMIDs(rendered string) ([]string, error) {
+	// The HTML tokenizer sees actual start-tag attributes, not id= text inside
+	// links, scripts, or escaped prose. Template descendants remain inert until
+	// cloned, so their state-specific ids do not collide in the live document.
+	tokenizer := xhtml.NewTokenizer(strings.NewReader(rendered))
+	templateDepth := 0
+	var ids []string
+	for {
+		tokenType := tokenizer.Next()
+		switch tokenType {
+		case xhtml.ErrorToken:
+			if err := tokenizer.Err(); err != nil && err != io.EOF {
+				return nil, err
+			}
+			return ids, nil
+		case xhtml.StartTagToken, xhtml.SelfClosingTagToken:
+			token := tokenizer.Token()
+			if templateDepth == 0 {
+				for _, attr := range token.Attr {
+					if attr.Key == "id" {
+						ids = append(ids, attr.Val)
+					}
+				}
+			}
+			if tokenType == xhtml.StartTagToken && token.Data == "template" {
+				templateDepth++
+			}
+		case xhtml.EndTagToken:
+			token := tokenizer.Token()
+			if token.Data == "template" && templateDepth > 0 {
+				templateDepth--
+			}
+		}
+	}
+}
+
+func validateUniqueDOMIDs(rendered string) error {
+	ids, err := activeDOMIDs(rendered)
+	if err != nil {
+		return fmt.Errorf("tokenize export HTML: %w", err)
+	}
+	seen := map[string]struct{}{}
+	for _, id := range ids {
+		if _, exists := seen[id]; exists {
+			return fmt.Errorf("export contains duplicate DOM id %q", id)
+		}
+		seen[id] = struct{}{}
+	}
+	return nil
 }
 
 func findSourceStatement(value any, statement string) *openuilang.Element {
@@ -803,14 +1054,14 @@ func renderSourceElement(chapter *exportChapter, source *openuilang.Element, mod
 		}
 	}
 	if content == "" {
-		staticRenderer := &genuiRenderer{images: chapter.images, session: chapter.session, disableControls: true, popoverSeq: popoverSeq}
+		staticRenderer := &genuiRenderer{images: chapter.images, session: chapter.session, disableControls: true, popoverSeq: popoverSeq, popoverPrefix: chapter.prefix}
 		children, err := staticRenderer.renderNodeList(property(source.Props, "children"), false)
 		if err != nil {
 			return "", err
 		}
 		content = children
 	}
-	return renderDualModule(chapter, module, content), nil
+	return renderDualModule(chapter, module, content, popoverSeq), nil
 }
 
 func renderChapterGenUI(chapter *exportChapter, opts ExportOptions) (string, int, []string, error) {
@@ -821,7 +1072,7 @@ func renderChapterGenUI(chapter *exportChapter, opts ExportOptions) (string, int
 	for _, module := range chapter.validated.Modules {
 		moduleByStatement[module.Statement] = module
 	}
-	renderer := &genuiRenderer{images: chapter.images, session: chapter.session, disableControls: opts.NoJS, popoverSeq: &popoverSeq}
+	renderer := &genuiRenderer{images: chapter.images, session: chapter.session, disableControls: opts.NoJS, popoverSeq: &popoverSeq, popoverPrefix: chapter.prefix}
 	renderer.sourceHandler = func(source *openuilang.Element) (string, error) {
 		return renderSourceElement(chapter, source, moduleByStatement, opts, &islands, &warnings, &popoverSeq)
 	}
@@ -1116,7 +1367,7 @@ func reactiveSource(source *openuilang.Element) bool {
 	return reactive
 }
 
-func renderDualModule(chapter *exportChapter, module view.ValidatedModule, content string) string {
+func renderDualModule(chapter *exportChapter, module view.ValidatedModule, content string, popoverSeq *int) string {
 	revision := chapter.snap.Manifest.Revision
 	if revision < 1 {
 		revision = 1
@@ -1127,21 +1378,44 @@ func renderDualModule(chapter *exportChapter, module view.ValidatedModule, conte
 	out.WriteString(`<section id="` + moduleAnchor + `" class="dr-module">`)
 	out.WriteString(content)
 	out.WriteString(`<footer class="dr-module-footer"><div class="dr-source-chips">`)
-	for i, source := range module.Sections {
-		target, excerpt := chapterCitationTarget(chapter, module.Statement, source)
-		popoverID := moduleAnchor + "-preview-" + strconv.Itoa(i)
-		out.WriteString(`<span class="dr-source-chip-wrap"><a class="dr-source-chip" href="#` + target + `" data-jump-target="#` + target + `" data-origin="#` + moduleAnchor + `">查看原文 ↗</a><button type="button" class="dr-preview-button" popovertarget="` + popoverID + `" aria-label="预览原文">预览</button><span class="dr-source-popover" popover id="` + popoverID + `">` + html.EscapeString(excerpt) + `</span></span>`)
+	for _, source := range module.Sections {
+		target, excerpt, translatedExcerpt := chapterCitationTarget(chapter, module.Statement, source)
+		popoverID := nextChapterPopoverID(chapter.prefix, popoverSeq)
+		preview := `<span class="dr-preview-text">` + html.EscapeString(excerpt) + `</span>`
+		if translatedExcerpt != "" {
+			preview = `<span class="dr-preview-text dr-translated" lang="` + html.EscapeString(chapter.lang) + `">` + html.EscapeString(translatedExcerpt) + `</span><span class="dr-preview-text dr-orig" lang="` + html.EscapeString(chapterSourceLang(chapter)) + `">` + html.EscapeString(excerpt) + `</span>`
+		}
+		out.WriteString(`<span class="dr-source-chip-wrap"><a class="dr-source-chip" href="#` + target + `" data-jump-target="#` + target + `" data-origin="#` + moduleAnchor + `">查看原文 ↗</a><button type="button" class="dr-preview-button" popovertarget="` + popoverID + `" aria-label="预览原文">预览</button><span class="dr-source-popover" popover id="` + popoverID + `">` + preview + `</span></span>`)
 	}
-	out.WriteString(`</div><details class="dr-feedback"><summary>反馈码</summary><button type="button" data-copy-code="` + html.EscapeString(shortCode) + `"><code class="dr-shortcode">` + html.EscapeString(shortCode) + `</code></button></details></footer></section>` + "\n")
+	out.WriteString(`</div><details class="dr-feedback"><summary>反馈码</summary><button type="button" data-copy-code="` + html.EscapeString(shortCode) + `"><code class="dr-shortcode">` + html.EscapeString(shortCode) + `</code><span class="dr-copy-status" data-copy-status aria-live="polite"></span></button></details></footer></section>` + "\n")
 	return out.String()
 }
 
-func chapterCitationTarget(chapter *exportChapter, statement string, source view.ValidatedSourceRef) (string, string) {
+func chapterSourceLang(chapter *exportChapter) string {
+	if chapter.snap.Manifest.Reader != nil && chapter.snap.Manifest.Reader.SourceLang != "" {
+		return chapter.snap.Manifest.Reader.SourceLang
+	}
+	return "en"
+}
+
+func translatedBlockExcerpt(chapter *exportChapter, block bundle.Block) string {
+	if chapter.snap.Translation == nil {
+		return ""
+	}
+	entry, ok := chapter.snap.Translation.Entries[block.ID]
+	if !ok || entry.SourceHash != block.SourceHash {
+		return ""
+	}
+	return strings.TrimSpace(entry.Text)
+}
+
+func chapterCitationTarget(chapter *exportChapter, statement string, source view.ValidatedSourceRef) (string, string, string) {
+	blocks := bundle.ExtractBlocks(chapter.snap.DocBytes, chapter.snap.Manifest)
 	if citations := chapter.snap.Citations[statement]; citations != nil {
 		if ids := citations[source.SourceID]; len(ids) > 0 {
-			for _, block := range bundle.ExtractBlocks(chapter.snap.DocBytes, chapter.snap.Manifest) {
+			for _, block := range blocks {
 				if block.ID == ids[0] {
-					return chapter.prefix + "-" + block.ID, block.Text
+					return chapter.prefix + "-" + block.ID, block.Text, translatedBlockExcerpt(chapter, block)
 				}
 			}
 		}
@@ -1151,19 +1425,21 @@ func chapterCitationTarget(chapter *exportChapter, statement string, source view
 	for i, section := range sections {
 		if (sectionKey{markdown.NormalizeHeadingText(section.Heading), section.Occurrence}) == key {
 			excerpt := ""
-			for _, block := range bundle.ExtractBlocks(chapter.snap.DocBytes, chapter.snap.Manifest) {
+			translated := ""
+			for _, block := range blocks {
 				if markdown.NormalizeHeadingText(block.SectionHeading) == key.heading && block.SectionOccurrence == key.occurrence && block.Kind != bundle.BlockKindHeading {
 					excerpt = block.Text
+					translated = translatedBlockExcerpt(chapter, block)
 					break
 				}
 			}
 			if excerpt == "" {
 				excerpt = section.Heading
 			}
-			return fmt.Sprintf("%s-s%02d", chapter.prefix, i+1), excerpt
+			return fmt.Sprintf("%s-s%02d", chapter.prefix, i+1), excerpt, translated
 		}
 	}
-	return chapter.prefix, source.Section.Heading
+	return chapter.prefix, source.Section.Heading, ""
 }
 
 var proseOpeningTagRE = regexp.MustCompile(`<(/?)(h[1-6]|p|li|t[dh])(?:\s[^>]*)?>`)

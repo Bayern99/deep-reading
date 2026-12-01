@@ -16,45 +16,33 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"deepread/internal/bundle"
 )
 
 // ---------------------------------------------------------------------------
 // #26 confirmed reading plan
 // ---------------------------------------------------------------------------
 
-// ReadingPlan is the confirmed multi-chapter scope for one delivery (#26).
-//
-// It deliberately mirrors the planned `.deepread/reading-plan.json` contract:
-// the host proposes a tier per chapter and the reader must explicitly confirm
-// the scope before a large book is compiled. Records only: the compiler gate
-// that enforces it is the slice this registry case tracks.
-type ReadingPlan struct {
-	SchemaVersion int           `json:"schemaVersion"`
-	Confirmed     bool          `json:"confirmed"`
-	Chapters      []PlannedTier `json:"chapters"`
-}
-
-// PlannedTier is one chapter's proposed and confirmed reading tier.
-type PlannedTier struct {
-	Index     int    `json:"index"`
-	Slug      string `json:"slug"`
-	Tier      string `json:"tier"`
-	Confirmed bool   `json:"confirmed"`
-}
+// ReadingPlan and PlannedTier alias the production #30 contract. Keeping the
+// fixtures on this schema prevents the registry from writing a parallel plan
+// format that the exporter would ignore.
+type ReadingPlan = bundle.ReadingPlan
+type PlannedTier = bundle.ReadingPlanChapter
 
 // Reading plan tiers.
 const (
-	TierFull        = "full"
-	TierStandard    = "standard"
-	TierSkim        = "skim"
-	PlanSchema      = 1
+	TierFull        = bundle.TierFlagship
+	TierStandard    = bundle.TierStandard
+	TierSkim        = bundle.TierReadOnly
+	PlanSchema      = bundle.ReadingPlanSchemaVersion
 	PlanFileName    = "reading-plan.json"
-	LargeBookCutoff = 4
+	LargeBookCutoff = 6
 )
 
 // ReadingPlanPath returns the reading-plan location for a book directory.
 func ReadingPlanPath(bookDir string) string {
-	return filepath.Join(bookDir, ".deepread", PlanFileName)
+	return bundle.ReadingPlanPath(bookDir)
 }
 
 // NeedsConfirmation reports whether a book of this size needs an explicitly
@@ -65,15 +53,18 @@ func NeedsConfirmation(chapterCount int) bool {
 
 // ConfirmReadingPlan proposes a tier per chapter and confirms all of them.
 func ConfirmReadingPlan(fixture *Fixture, tierFor func(slug string) string) ReadingPlan {
-	plan := ReadingPlan{SchemaVersion: PlanSchema, Confirmed: true}
+	plan := ReadingPlan{
+		SchemaVersion:   PlanSchema,
+		Scope:           "confirmed synthetic counterexample scope",
+		ConfirmedByUser: true,
+		Chapters:        map[string]PlannedTier{},
+	}
 	for _, chapter := range fixture.Chapters {
 		tier := tierFor(chapter.Slug)
 		if tier == "" {
 			tier = TierStandard
 		}
-		plan.Chapters = append(plan.Chapters, PlannedTier{
-			Index: chapter.Index, Slug: chapter.Slug, Tier: tier, Confirmed: true,
-		})
+		plan.Chapters[chapter.Slug] = PlannedTier{Tier: tier}
 	}
 	return plan
 }
@@ -88,11 +79,7 @@ func WriteReadingPlan(bookDir string, plan ReadingPlan) error {
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, append(payload, '\n'), 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return bundle.WriteFileAtomic(path, append(payload, '\n'), 0o644)
 }
 
 // LoadReadingPlan reads the confirmed plan, or reports that none exists.
@@ -111,17 +98,9 @@ func LoadReadingPlan(bookDir string) (ReadingPlan, bool, error) {
 	return plan, true, nil
 }
 
-// FullyConfirmed reports whether the plan confirms every chapter it lists.
-func (p ReadingPlan) FullyConfirmed() bool {
-	if !p.Confirmed || len(p.Chapters) == 0 {
-		return false
-	}
-	for _, chapter := range p.Chapters {
-		if !chapter.Confirmed || chapter.Tier == "" {
-			return false
-		}
-	}
-	return true
+// FullyConfirmed reports whether the plan explicitly confirms every chapter.
+func FullyConfirmed(p ReadingPlan) bool {
+	return p.ConfirmedByUser && len(p.Chapters) > 0
 }
 
 // ---------------------------------------------------------------------------

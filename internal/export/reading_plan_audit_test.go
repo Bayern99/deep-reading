@@ -119,9 +119,9 @@ func TestExportBookStructuredRootChapterClosesTOCGroup(t *testing.T) {
 		t.Fatal(err)
 	}
 	html := string(raw)
-	rootLink := `</div><a href="#c03" data-chapter-link="c03" data-tier="read_only">Straight report</a>`
-	if !strings.Contains(html, rootLink) {
-		t.Fatalf("root-level chapter remained inside Business TOC group; missing %q", rootLink)
+	rootGroup := `</section><section class="dr-toc-group dr-toc-section" data-toc-group data-section=""><a href="#c03" data-chapter-link="c03" data-tier="read_only"`
+	if !strings.Contains(html, rootGroup) {
+		t.Fatalf("root-level chapter remained inside Business TOC group; missing %q", rootGroup)
 	}
 }
 

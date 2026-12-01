@@ -135,9 +135,17 @@ func TestExportBookRequiresConfirmationAndRoutesTiers(t *testing.T) {
 			t.Fatalf("routed HTML missing %q", wanted)
 		}
 	}
-	readStart := strings.Index(html, `<article class="dr-chapter" id="c03" data-chapter="c03" data-role="article" data-tier="read_only"`)
+	readStart := strings.Index(html, `<article class="dr-chapter" id="c03" data-chapter="c03"`)
 	if readStart < 0 {
 		t.Fatal("read_only article missing")
+	}
+	readOpenEnd := strings.Index(html[readStart:], ">")
+	if readOpenEnd < 0 {
+		t.Fatal("read_only article start tag is not closed")
+	}
+	readOpen := html[readStart : readStart+readOpenEnd]
+	if !strings.Contains(readOpen, `data-role="article"`) || !strings.Contains(readOpen, `data-tier="read_only"`) || !strings.Contains(readOpen, `data-has-genui="false"`) {
+		t.Fatalf("read_only article metadata is incomplete: %s", readOpen)
 	}
 	readEndRelative := strings.Index(html[readStart:], "</article>")
 	if readEndRelative < 0 {
