@@ -89,9 +89,9 @@
 
 ### 12. 发布、范围确认与运行溯源
 
-- **分层阅读计划门槛（#26）。** 每一章在 `.deepread/reading-plan.json` 中带有 `full`／`standard`／`skim` 阅读档位。四章及以上的书在计划被显式确认前不得编译：编译器把计划与 `book.json` 对照，缺失、残缺或未确认的计划一律以 `UNCONFIRMED_SCOPE` 拒绝。确认是宿主的决定，绝不是编译器的默认值，因此大规模多章范围既不会悄悄扩张也不会悄悄收缩。已确认的计划照常编译——这正是 `CX-26-02` 钉住的阳性对照。
+- **分层阅读计划门槛（#26）。** 每一章在 `.deepread/reading-plan.json` 中带有 `flagship`／`standard`／`read_only`／`exclude` 阅读档位。超过五个内容章节的书（`MultiChapterPlanThreshold = 5`）在计划被显式确认（或传入显式 `--chapters`／`--scope`／`--all-chapters` 覆盖参数）前不得编译：编译器把计划与 `book.json` 对照，缺失、残缺、含无关章或未确认的计划一律以 `READING_PLAN_REQUIRED` 拒绝。确认是宿主的决定，绝不是编译器的默认值，因此大规模多章范围既不会悄悄扩张也不会悄悄收缩。已确认的计划照常编译——这正是 `CX-26-02` 钉住的阳性对照。
 - **逐代快照的原子发布与回滚。** 一次编译产出 `.deepread/snapshots/<generation>/` 下一份不可变的代（记录、简报、表达、译文、`v3` 边车、渲染后的 HTML，以及各关卡实际观测到的摘要）。交付通过一次性原子指针切换（`.deepread/current`）成为当前版本，读者看到的要么是完整的上一代，要么是完整的新一代，绝不会是半发布文件。任一关卡失败即丢弃该代并保持原指针不变；回滚用同一次原子切换重新发布更早的代并记录原因。因此运行溯源指向一个具体的代，而不是一个可变的目录。
-- **正式的 `deepread verify` 与溯源关卡（#25）。** `deepread verify` 重新打开已发布的交付，针对该代记录的摘要重跑结构、编辑、几何、翻译覆盖率与溯源检查：原文摘要、清理规则输入、判断记录与边车哈希。每种失败都有稳定的错误码（`STALE_CLEAN_RULE`、`PROVENANCE_MISMATCH`、`GENERIC_KV_TABLE`、`UNTRANSLATED_GENUI`、`UNCONFIRMED_SCOPE` 等）；`verify` 未通过、或兼容导出落在已验证范围之外时，`export` 不得把交付标注为受审交付。登记册用例 `CX-25-01`、`CX-25-03`、`CX-25-04` 分别钉住禁用表、陈旧清理规则与溯源通过这三种形态。
+- **正式的 `deepread verify` 与溯源关卡（#25）。** `deepread verify` 重新打开已发布的交付，针对该代记录的摘要重跑结构、编辑、几何、翻译覆盖率与溯源检查：原文摘要、清理规则输入、判断记录与边车哈希。每种失败都有稳定的错误码（`STALE_CLEAN_RULES`、`PROVENANCE_MISMATCH`、`GENERIC_KV_TABLE`、`UNTRANSLATED_GENUI`、`READING_PLAN_REQUIRED` 等）；`verify` 未通过、或兼容导出落在已验证范围之外时，`export` 不得把交付标注为受审交付。登记册用例 `CX-25-01`、`CX-25-03`、`CX-25-04` 分别钉住禁用表、陈旧清理规则与溯源通过这三种形态。
 
 ## 后果
 

@@ -418,7 +418,10 @@ func bookChapterMatchesScope(chapter bookChapterManifest, scope string) bool {
 	if scope == "" {
 		return false
 	}
-	candidates := []string{chapter.StableID, chapter.Slug, chapter.Title, chapter.Section, string(chapter.SectionPath), chapter.Role}
+	if role := normalizeScope(chapter.Role); role != "" && role == scope {
+		return true
+	}
+	candidates := []string{chapter.StableID, chapter.Slug, chapter.Title, chapter.Section, string(chapter.SectionPath)}
 	for _, candidate := range candidates {
 		normalized := normalizeScope(candidate)
 		if normalized != "" && (normalized == scope || strings.Contains(normalized, scope)) {

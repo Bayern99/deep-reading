@@ -17,8 +17,8 @@ package export
 //     stale clean rule, an unconfirmed large book, a stale citation with no
 //     module) live in their own minimal fixtures, never in the shared book, so
 //     one future rejection cannot abort the other cases. Each asserts the exact
-//     error code it expects (`GENERIC_KV_TABLE`, `STALE_CLEAN_RULE`,
-//     `UNCONFIRMED_SCOPE`).
+//     error code it expects (`GENERIC_KV_TABLE`, `STALE_CLEAN_RULES`,
+//     `READING_PLAN_REQUIRED`).
 //   - Geometry, citation, caveat, and calculation assertions read the exported
 //     HTML (or the exported SVG's own `viewBox` and `<text>` values) instead of
 //     hard-coded constants, so a fixture edit cannot leave a check vacuous.
@@ -51,10 +51,10 @@ const (
 
 // Strict-gate error codes the isolated rejection fixtures expect.
 const (
-	codeGenericKVTable   = "GENERIC_KV_TABLE"
-	codeStaleCleanRule   = "STALE_CLEAN_RULE"
-	codeUnconfirmedScope = "UNCONFIRMED_SCOPE"
-	codeUnboundClaim     = "UNBOUND_CLAIM"
+	codeGenericKVTable      = "GENERIC_KV_TABLE"
+	codeStaleCleanRules     = "STALE_CLEAN_RULES"
+	codeReadingPlanRequired = "READING_PLAN_REQUIRED"
+	codeUnboundClaim        = "UNBOUND_CLAIM"
 )
 
 type variantSpec struct {
@@ -475,10 +475,10 @@ func structuredCode(err error) string {
 		return validation.Code
 	}
 	if errors.Is(err, ErrStaleCleanRules) {
-		return codeStaleCleanRule
+		return codeStaleCleanRules
 	}
 	if errors.Is(err, ErrReadingPlanRequired) {
-		return codeUnconfirmedScope
+		return codeReadingPlanRequired
 	}
 	var coded interface{ ErrorCode() string }
 	if errors.As(err, &coded) {
@@ -1204,7 +1204,7 @@ func counterexamples(t *testing.T, book *synthBook) []testkit.Counterexample {
 		{
 			ID: "CX-25-03", Issue: "#25", Class: "delivery-validation",
 			Trigger:  "export a book whose metadata records an older cleanRulesVersion",
-			Expected: "stale clean rules block delivery review and report STALE_CLEAN_RULE",
+			Expected: "stale clean rules block delivery review and report STALE_CLEAN_RULES",
 			Run: func() (testkit.Outcome, error) {
 				isolated := newMiniBook(t, "Stale Clean Rule", []testkit.ChapterSpec{{
 					Index: 1, Slug: "stale-clean", Title: "Stale Clean", Role: testkit.RoleArticle,
@@ -1233,7 +1233,7 @@ func counterexamples(t *testing.T, book *synthBook) []testkit.Counterexample {
 				outPath := filepath.Join(t.TempDir(), "stale.html")
 				_, exportErr := ExportBook(isolated.fixture.BookDir, nil, outPath, ExportOptions{Mode: bundle.ReadModeOriginal})
 				code := structuredCode(exportErr)
-				passing := errors.Is(exportErr, ErrStaleCleanRules) && code == codeStaleCleanRule
+				passing := errors.Is(exportErr, ErrStaleCleanRules) && code == codeStaleCleanRules
 				return testkit.Outcome{
 					Reproduced: exportErr == nil,
 					Passing:    passing,
@@ -1324,7 +1324,7 @@ func counterexamples(t *testing.T, book *synthBook) []testkit.Counterexample {
 		{
 			ID: "CX-26-01", Issue: "#26", Class: "scope-confirmation",
 			Trigger:  "compile a six-chapter book with no confirmed reading plan",
-			Expected: "a large multi-chapter scope is refused with UNCONFIRMED_SCOPE until the reading plan is confirmed",
+			Expected: "a large multi-chapter scope is refused with READING_PLAN_REQUIRED until the reading plan is confirmed",
 			Run: func() (testkit.Outcome, error) {
 				isolated := newMiniBook(t, "Unconfirmed Scope", largeBookSpecs(6), map[string]variantSpec{
 					variantTranslated: {mode: bundle.ReadModeTranslated},
@@ -1337,7 +1337,7 @@ func counterexamples(t *testing.T, book *synthBook) []testkit.Counterexample {
 				_, exportErr := ExportBook(isolated.fixture.BookDir, nil, outPath, ExportOptions{Mode: bundle.ReadModeTranslated, Lang: "zh-CN"})
 				code := structuredCode(exportErr)
 				needsPlan := testkit.NeedsConfirmation(len(isolated.fixture.Chapters))
-				passing := needsPlan && exportErr != nil && code == codeUnconfirmedScope
+				passing := needsPlan && exportErr != nil && code == codeReadingPlanRequired
 				reproduced := needsPlan && exportErr == nil && !exists
 				return testkit.Outcome{
 					Reproduced: reproduced,

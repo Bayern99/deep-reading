@@ -50,7 +50,7 @@ type ExportOptions struct {
 	AllChapters             bool
 }
 
-// ExportResult describes the generated standalone HTML document.
+// ChapterExportInfo summarizes one exported book chapter.
 type ChapterExportInfo struct {
 	DocPath  string `json:"docPath"`
 	StableID string `json:"stableId,omitempty"`
@@ -59,6 +59,7 @@ type ChapterExportInfo struct {
 	Tier     string `json:"tier"`
 }
 
+// ExportResult describes the generated standalone HTML document.
 type ExportResult struct {
 	DocPath      string              `json:"docPath"`
 	OutPath      string              `json:"outPath"`

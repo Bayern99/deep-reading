@@ -159,7 +159,7 @@ func configureReadingPlanLocked(root, metaRoot *os.Root, opts ReadingPlanOptions
 	}
 	if !planExists {
 		if !opts.Init && !opts.Confirm {
-			return ReadingPlan{}, fs.ErrNotExist
+			return ReadingPlan{}, fmt.Errorf("%w: reading-plan.json not found (run `deepread plan <book-dir> --init` first)", fs.ErrNotExist)
 		}
 		plan = proposedReadingPlan(book)
 	}

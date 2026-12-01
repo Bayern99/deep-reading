@@ -868,6 +868,9 @@ func runExport(args []string, stdout io.Writer) error {
 		Scope:                   strings.TrimSpace(fl.str("scope")),
 		AllChapters:             fl.bool("all-chapters"),
 	}
+	if opts.Scope != "" && (len(chapters) > 0 || opts.AllChapters) {
+		return &usageError{message: "--scope cannot be combined with --chapters or --all-chapters"}
+	}
 	if opts.AllChapters && len(chapters) == 0 {
 		chapters = []string{"all"}
 	}
