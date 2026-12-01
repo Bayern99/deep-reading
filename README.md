@@ -164,6 +164,7 @@ Read [SKILL.md](SKILL.md) in full before running your first real deep-reading ta
 deepread ingest    <article.md|book.epub> -o <bundle-dir> [--lang <bcp47>] [--source-lang <bcp47>] [--mode original|translated|bilingual]
 deepread inspect   <doc.md> [--heading <h> [--occurrence <n>] | --lines <a:b>]
 deepread plan      <book-dir> [--init|--show|--confirm] [--scope <scope>] [--flagship <spec>] [--standard <spec>] [--read-only <spec>] [--exclude <spec>]
+deepread design-context --book <book-dir> [--json]
 deepread prepare   <doc.md> --breaks <file|->
 deepread catalog   [--profile canvas|margin]
 deepread blocks    <doc.md>
@@ -172,6 +173,7 @@ deepread translate <doc.md> --lang <bcp47> --input <file|-> [--mode translated|b
 deepread note add  <doc.md> (--node <stmt> [--source <srcId>] | --heading <h>) --text "<note>" [--rev <r>] [--msg-id <id>]
 deepread patch     <doc.md> --replace <stmt> --expect-hash <sha256> --statements <file|-> [--resolve-note <id>]
 deepread export    <doc.md> -o <out.html> [--compat-upstream]  # or: <doc1.md> <doc2.md> … / --book <dir> --chapters <spec>
+deepread export    --review-sheet <book-dir> -o <review-sheet.html>  # or --book <dir> --review-sheet
 deepread verify    <out.html> [--json] [--book <book-dir>|--doc <doc.md>]... [--provenance <path>]
 deepread review    status|validate|compile <doc.md> [--lang <bcp47>] [--require-approved] [--no-citations]
 # Large books require a confirmed plan unless --chapters, --all-chapters, or --scope is explicit.
@@ -266,6 +268,50 @@ zero-size boxes, screen-reader-only classes, and a `<noscript>` wrapper in a JS-
 count as invisible. The banned generic key-value table rule is editorial and only scans the GenUI
 surface, so a table printed by the immutable original or its translation is always exempt.
 Bundles without a record — legacy `v3` and `margin` — keep reading, verifying, and exporting unchanged.
+
+### Editorial design layer: briefs, chapter themes, and the offline review sheet
+
+A flagship chapter is designed before it is composed. `.deepread/design-brief.json` (`schemaVersion: 1`)
+records seven editorial decisions, validated deterministically in Go (exit `3`, exact field path):
+
+| Field | Decision | Rejection |
+| --- | --- | --- |
+| `readerQuestions` | the questions this chapter answers | `DESIGN_BRIEF_INCOMPLETE` |
+| `genre` | `investigative_dossier` · `policy_analysis` · `science_explainer` · `profile_obituary` · `field_report` · `data_brief` | `DESIGN_BRIEF_INCOMPLETE` |
+| `spine` | the narrative argument shape (string or summary/beats) + fingerprint | `DESIGN_BRIEF_INCOMPLETE` |
+| `signature` | `kind` + **live `boundClaimIds`** (mandatory when a review record exists) | `SIGNATURE_UNBOUND_CLAIM` |
+| `rhythm` | section pacing / cadence plan | `DESIGN_BRIEF_INCOMPLETE` |
+| `artDirection` | bounded chapter tokens: `paper` · `surface` · `ink` · `muted` · `accent` · `accentSoft` · `density` · `voice` · `headerStyle` | `THEME_CONTRAST_TOO_LOW`, `INVALID_THEME_TOKEN` |
+| `avoid` | the anti-patterns this piece rejects | `DESIGN_BRIEF_INCOMPLETE` |
+
+Contrast is measured in pure Go: **≥ 4.5:1** for `ink` on `paper`/`surface` and `muted` on `paper`,
+**≥ 3.0:1** for `accent` on `paper`/`surface`. The validated tokens are injected as CSS custom
+properties scoped strictly to that chapter's container (`#c01`, `#c02`, …), so each genre can have its
+own voice while the book frame — navigation, TOC, typography legibility baseline, reader controls —
+stays immutable.
+
+The canvas catalog is organized by **reader cognitive task** (mechanism, comparison, chronology,
+calculation, bounded scenario, voice, provenance, artwork) and **six genre design-decision contrasts**;
+it contains no fixed act count and no copyable pill-`ListItem` + `Quote` recipe. Repeating one
+multi-medium module recipe three times is rejected with `MONOTONE_VIEW` (registry `CX-27-02`).
+
+```bash
+deepread design-context --book books/example --json      # tiers, genres, spines, themes, skeletons, collisions[]
+deepread export --review-sheet books/example -o review-sheet.html
+deepread export --book books/example --review-sheet -o review-sheet.html
+```
+
+`design-context` reports a `SKELETON_COLLISION` (and an explicit review prompt) when two flagship
+chapters share the same narrative spine or module skeleton fingerprint. The **review sheet** is one
+single-file offline HTML with zero external URLs and no browser: a full-book thumbnail grid (title,
+genre, spine, theme swatches, signature preview, collision badges) plus side-by-side **390px and
+1440px** framed previews of each flagship chapter's opener and signature graphic.
+
+`.deepread/review-record.json` accepts up to **three** presentation-only `visualReviews[]` rounds
+(`round`, `verdict`, `presentationDigest`); a fourth is rejected (`VISUAL_REVIEW_ROUNDS_EXCEEDED`).
+A theme or `artDirection` edit moves only the **presentation digest** — the reviewed facts
+(`semanticDigest`) stay byte-identical, and a formal delivery still needs the presentation
+re-approved (`STALE_PRESENTATION_REVIEW`).
 
 ## Development & Verification
 

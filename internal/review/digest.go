@@ -26,6 +26,14 @@ type Digests struct {
 // file never matters: every collection is sorted by id first, and every value
 // is written into a canonical `key=value` stream.
 func ComputeDigests(record Record) Digests {
+	return ComputeDigestsWithSurface(record, "")
+}
+
+// ComputeDigestsWithSurface folds an optional presentation surface (the chapter
+// design brief's art direction and presentation settings) into the presentation
+// digest only. Restyling a chapter can therefore never invalidate the reviewed
+// facts, while a visual review can still record exactly which look it approved.
+func ComputeDigestsWithSurface(record Record, surface string) Digests {
 	h := sha256.New()
 	fmt.Fprintf(h, "record.schema=%d\n", record.SchemaVersion)
 	fmt.Fprintf(h, "record.chapter=%s\n", record.ChapterID)
@@ -118,6 +126,9 @@ func ComputeDigests(record Record) Digests {
 	for _, item := range media {
 		fmt.Fprintf(p, "media-reason=%s|%s\n", item.ID, item.Reason)
 	}
+	if trimmed := strings.TrimSpace(surface); trimmed != "" {
+		fmt.Fprintf(p, "presentation-surface=%s\n", trimmed)
+	}
 	return Digests{Semantic: semantic, Presentation: hex.EncodeToString(p.Sum(nil))}
 }
 
@@ -187,10 +198,16 @@ func assumptionKey(a Assumption) string {
 // compiler and the delivery gate will recompute, so a hand-typed digest can
 // never drift from the reviewed content.
 func Sign(record Record, reviewer, verdict, note, reviewedAt string) Record {
+	return SignWithSurface(record, reviewer, verdict, note, reviewedAt, "")
+}
+
+// SignWithSurface records a verdict over the record's current digests including
+// the chapter presentation surface.
+func SignWithSurface(record Record, reviewer, verdict, note, reviewedAt, surface string) Record {
 	if verdict == "" {
 		verdict = VerdictApproved
 	}
-	digests := ComputeDigests(record)
+	digests := ComputeDigestsWithSurface(record, surface)
 	record.Reviews = append(record.Reviews, Review{
 		Reviewer:           reviewer,
 		Verdict:            verdict,

@@ -19,6 +19,9 @@ type CompileOptions struct {
 	Module string
 	// RequireApproved promotes a stale review into a blocking rejection.
 	RequireApproved bool
+	// PresentationSurface is the chapter design surface that participates in the
+	// presentation digest only.
+	PresentationSurface string
 }
 
 // Compiled is the deterministic output of one record: the v3 statement set, the
@@ -71,7 +74,7 @@ func Compile(record Record, input Input, opts CompileOptions) (*Compiled, error)
 			"Pass a BCP 47 language tag such as zh-CN, en, or ja.")
 	}
 	lang = canonical
-	report, err := Validate(record, ValidateOptions{Input: input, Lang: lang, RequireApproved: opts.RequireApproved})
+	report, err := Validate(record, ValidateOptions{Input: input, Lang: lang, RequireApproved: opts.RequireApproved, PresentationSurface: opts.PresentationSurface})
 	if err != nil {
 		return nil, err
 	}

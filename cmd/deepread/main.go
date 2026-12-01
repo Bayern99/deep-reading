@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	"deepread/internal/bundle"
+	"deepread/internal/design"
 	"deepread/internal/export"
 	"deepread/internal/ingest"
 	"deepread/internal/review"
@@ -30,7 +31,7 @@ deepread — 为一篇 Markdown 文章或一本 EPUB 电子书生成原文保真
 Usage / 用法:
   deepread <command> [flags] <doc.md>
 
-Commands (13) / 命令:
+Commands (14) / 命令:
   ingest   <src.md|book.epub> -o <out-dir>
            [--lang <bcp47>] [--source-lang <bcp47>] [--mode original|translated|bilingual]
       Import a Markdown file or EPUB into a new document bundle directory.
@@ -39,6 +40,12 @@ Commands (13) / 命令:
   inspect  <doc.md> [--heading <text> [--occurrence <n>]] [--lines <start>:<end>]
       Report bundle state (revision, viewHash, reader contract, translation
       coverage, sections, open notes) and an optional excerpt.
+
+  design-context --book <book-dir> [--json]
+      Aggregate the confirmed reading-plan tiers and every chapter's design
+      brief, theme tokens, and module skeleton; report cross-chapter spine and
+      skeleton collisions with explicit review prompts.
+      汇总整书的设计简报、主题令牌与模块骨架，并报告跨章撞形。
 
   plan     <book-dir> [--init|--show|--confirm] [--scope <scope>]
            [--flagship <chapters>] [--standard <chapters>]
@@ -98,12 +105,18 @@ Commands (13) / 命令:
   export   <doc1.md> <doc2.md> ... -o <out.html> [--title <t>] [flags]
   export   --book <book-dir> [--chapters <spec>] [--all-chapters] [--scope <scope>]
            [--allow-stale-clean] -o <out.html> [--title <t>] [flags]
+  export   --review-sheet <book-dir> -o <out.html> [--book <book-dir> --review-sheet]
       Render one unified offline reader page (single doc, chapter list, or book).
+      --review-sheet instead writes one single-file offline visual review sheet:
+      a full-book thumbnail grid plus 390px and 1440px framed previews of every
+      flagship chapter's opener and signature graphic. It never launches a
+      browser and contains no external URL.
       Flags: --face inline|dual|genui|read|margin  --lang auto|original|<bcp47>
              --mode auto|original|translated|bilingual  --no-js
              --allow-partial-translation  --external-assets
              --allow-stale-clean  --compat-upstream
              --max-bytes <n>  --max-image-bytes <n>
+             --review-sheet <book-dir>   (visual review sheet instead of the reader)
       Formal export defaults to the strict editorial gate and the final-output
       release gate; --compat-upstream is the explicit upstream-compatibility
       opt-out and is recorded in run provenance.
@@ -178,6 +191,8 @@ func execute(stdin io.Reader, argv []string, stdout io.Writer) error {
 		return runInspect(args, stdout)
 	case "plan":
 		return runPlan(args, stdout)
+	case "design-context":
+		return runDesignContext(args, stdout)
 	case "catalog":
 		return runCatalog(args, stdout)
 	case "blocks":
@@ -421,6 +436,82 @@ func runPlan(args []string, stdout io.Writer) error {
 		return err
 	}
 	return writeJSON(stdout, plan)
+}
+
+// runDesignContext reports the whole book's editorial design surface and every
+// cross-chapter spine or skeleton collision. Invalid briefs exit 3 with the
+// structured issue list; collisions are a review report, not a rejection.
+func runDesignContext(args []string, stdout io.Writer) error {
+	fl, err := parseFlags(args, map[string]flagKind{
+		"book": flagString,
+		"json": flagBool,
+		"help": flagBool,
+	})
+	if err != nil {
+		return err
+	}
+	if fl.bool("help") {
+		fmt.Fprint(stdout, usageText)
+		return nil
+	}
+	bookDir := strings.TrimSpace(fl.str("book"))
+	if bookDir == "" {
+		if len(fl.pos) == 1 {
+			bookDir = fl.pos[0]
+		} else {
+			return &usageError{message: "design-context requires --book <book-dir>"}
+		}
+	}
+	context, err := design.CollectBook(bookDir)
+	if err != nil {
+		return err
+	}
+	if len(context.Issues) > 0 {
+		return &design.Issues{Issues: context.Issues}
+	}
+	if fl.bool("json") {
+		return writeJSON(stdout, context)
+	}
+	fmt.Fprint(stdout, renderDesignContextText(context))
+	return nil
+}
+
+// renderDesignContextText renders a compact, editor-readable summary.
+func renderDesignContextText(context design.BookContext) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Book: %s (%s)\n", context.Title, context.Status)
+	if len(context.Collisions) > 0 {
+		fmt.Fprintf(&b, "Collisions: %d\n", len(context.Collisions))
+		for _, collision := range context.Collisions {
+			fmt.Fprintf(&b, "  [%s:%s] %s — %s\n    %s\n", collision.Code, collision.Kind, strings.Join(collision.Chapters, " + "), collision.Message, collision.Prompt)
+		}
+	} else {
+		b.WriteString("Collisions: none\n")
+	}
+	b.WriteString("Chapters:\n")
+	for _, chapter := range context.Chapters {
+		genre, spine, theme := "-", "-", "-"
+		if chapter.HasBrief {
+			genre = chapter.Genre
+		}
+		if chapter.Spine != nil && strings.TrimSpace(chapter.Spine.Summary) != "" {
+			spine = chapter.Spine.Summary
+		}
+		if chapter.Theme != nil {
+			theme = fmt.Sprintf("paper=%s ink=%s accent=%s density=%s voice=%s", chapter.Theme.Paper, chapter.Theme.Ink, chapter.Theme.Accent, chapter.Theme.Density, chapter.Theme.Voice)
+		}
+		fmt.Fprintf(&b, "  %s %-11s %s\n    genre: %s\n    spine: %s\n    signature: %s\n    theme: %s\n    skeleton: %s\n",
+			chapter.Prefix, chapter.Tier, chapter.Title, genre, spine,
+			signatureSummary(chapter.Signature), theme, design.DescribeSkeleton(chapter.Skeleton))
+	}
+	return b.String()
+}
+
+func signatureSummary(signature *design.Signature) string {
+	if signature == nil {
+		return "-"
+	}
+	return fmt.Sprintf("%s (%s)", signature.Kind, strings.Join(signature.BoundClaimIDs, ", "))
 }
 
 func runCatalog(args []string, stdout io.Writer) error {
@@ -878,14 +969,16 @@ func runReview(stdin io.Reader, args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
+	presentationSurface := designPresentationSurface(docPath)
 	switch action {
 	case "compile":
 		result, err := review.Commit(docPath, review.CommitOptions{
-			Lang:            strings.TrimSpace(fl.str("lang")),
-			Model:           strings.TrimSpace(fl.str("model")),
-			Request:         strings.TrimSpace(fl.str("request")),
-			RequireApproved: fl.bool("require-approved"),
-			WriteCitations:  fl.bool("write-citations") || !fl.bool("no-citations"),
+			Lang:                strings.TrimSpace(fl.str("lang")),
+			Model:               strings.TrimSpace(fl.str("model")),
+			Request:             strings.TrimSpace(fl.str("request")),
+			RequireApproved:     fl.bool("require-approved"),
+			WriteCitations:      fl.bool("write-citations") || !fl.bool("no-citations"),
+			PresentationSurface: presentationSurface,
 		})
 		if err != nil {
 			return err
@@ -926,8 +1019,9 @@ func runReview(stdin io.Reader, args []string, stdout io.Writer) error {
 			Blocks:     bundle.ExtractBlocks(docBytes, manifest),
 			ChapterDir: filepath.Dir(docPath),
 		},
-		Lang:            strings.TrimSpace(fl.str("lang")),
-		RequireApproved: fl.bool("require-approved"),
+		Lang:                strings.TrimSpace(fl.str("lang")),
+		RequireApproved:     fl.bool("require-approved"),
+		PresentationSurface: presentationSurface,
 	})
 	if err != nil {
 		return err
@@ -935,6 +1029,17 @@ func runReview(stdin io.Reader, args []string, stdout io.Writer) error {
 	return writeJSON(stdout, reviewStatusReport{
 		DocPath: docPath, RecordPath: review.RecordPath(docPath), Present: true, Report: report,
 	})
+}
+
+// designPresentationSurface loads the chapter design surface for review
+// digests. An absent brief contributes nothing, so a legacy chapter's review
+// digests stay byte-identical to the pre-design contract.
+func designPresentationSurface(docPath string) string {
+	brief, found, err := design.Load(docPath)
+	if err != nil || !found {
+		return ""
+	}
+	return brief.PresentationSurface()
 }
 
 func runVerify(args []string, stdout io.Writer) error {
@@ -973,6 +1078,10 @@ func runVerify(args []string, stdout io.Writer) error {
 }
 
 func runExport(args []string, stdout io.Writer) error {
+	args, err := normalizeReviewSheetArgs(args)
+	if err != nil {
+		return err
+	}
 	fl, err := parseFlags(args, map[string]flagKind{
 		"out":                       flagString,
 		"title":                     flagString,
@@ -980,6 +1089,7 @@ func runExport(args []string, stdout io.Writer) error {
 		"lang":                      flagString,
 		"mode":                      flagString,
 		"book":                      flagString,
+		"review-sheet":              flagString,
 		"chapters":                  flagCommaSlice,
 		"all-chapters":              flagBool,
 		"scope":                     flagString,
@@ -1003,7 +1113,12 @@ func runExport(args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	bookDir := strings.TrimSpace(fl.str("book"))
+	explicitBook := strings.TrimSpace(fl.str("book"))
+	reviewSheetFlag := strings.TrimSpace(fl.str("review-sheet"))
+	bookDir := explicitBook
+	if reviewSheetFlag != "" && bookDir == "" {
+		bookDir = reviewSheetFlag
+	}
 	chapters := fl.list("chapters")
 	if bookDir == "" {
 		if len(chapters) > 0 {
@@ -1075,6 +1190,23 @@ func runExport(args []string, stdout io.Writer) error {
 		*limit.target = value
 	}
 
+	if reviewSheetBook := strings.TrimSpace(fl.str("review-sheet")); reviewSheetBook != "" {
+		if len(fl.pos) > 0 {
+			return &usageError{message: "--review-sheet does not take positional documents"}
+		}
+		if len(chapters) > 0 || strings.TrimSpace(opts.Scope) != "" {
+			return &usageError{message: "--review-sheet always covers the whole book and cannot be combined with --chapters or --scope"}
+		}
+		if explicitBook != "" && !sameBookDir(explicitBook, bookDir) {
+			return &usageError{message: fmt.Sprintf("--review-sheet book %q does not match --book %q", reviewSheetFlag, explicitBook)}
+		}
+		result, err := export.ReviewSheet(bookDir, outPath, opts)
+		if err != nil {
+			return err
+		}
+		return writeJSON(stdout, result)
+	}
+
 	var result export.ExportResult
 	var exportErr error
 	switch {
@@ -1089,6 +1221,59 @@ func runExport(args []string, stdout io.Writer) error {
 		return exportErr
 	}
 	return writeJSON(stdout, result)
+}
+
+// normalizeReviewSheetArgs turns the bare `--review-sheet` form into an
+// explicit book value. `deepread export --book <dir> --review-sheet -o out.html`
+// and `deepread export --review-sheet <dir> -o out.html` both work.
+func normalizeReviewSheetArgs(args []string) ([]string, error) {
+	out := make([]string, 0, len(args)+1)
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg != "--review-sheet" {
+			out = append(out, arg)
+			continue
+		}
+		if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+			out = append(out, arg)
+			continue
+		}
+		book := flagValue(args, "book")
+		if book == "" {
+			return nil, &usageError{message: "--review-sheet requires a book directory (pass --review-sheet <book-dir> or --book <book-dir> --review-sheet)"}
+		}
+		out = append(out, "--review-sheet", book)
+	}
+	return out, nil
+}
+
+func sameBookDir(first, second string) bool {
+	a, errA := canonicalCLIPath(first)
+	b, errB := canonicalCLIPath(second)
+	return errA == nil && errB == nil && strings.EqualFold(a, b)
+}
+
+func canonicalCLIPath(path string) (string, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return resolved, nil
+	}
+	return abs, nil
+}
+
+func flagValue(args []string, name string) string {
+	for i, arg := range args {
+		if arg == "--"+name && i+1 < len(args) {
+			return args[i+1]
+		}
+		if strings.HasPrefix(arg, "--"+name+"=") {
+			return strings.TrimPrefix(arg, "--"+name+"=")
+		}
+	}
+	return ""
 }
 
 // ---------------------------------------------------------------------------
@@ -1379,6 +1564,7 @@ func writeError(w io.Writer, err error) int {
 	var unbound *export.UnboundClaimError
 	var reviewMany *review.Errors
 	var reviewOne *review.Error
+	var designIssues *design.Issues
 
 	body := errorBody{}
 	code := 1
@@ -1398,6 +1584,13 @@ func writeError(w io.Writer, err error) int {
 			Hint:    firstReviewHint(reviewMany.Errors),
 			Issues:  issues,
 		}
+	case errors.As(err, &designIssues):
+		code = 3
+		issues := make([]export.VerifyIssue, 0, len(designIssues.Issues))
+		for _, issue := range designIssues.Issues {
+			issues = append(issues, export.VerifyIssue{Code: issue.Code, ID: issue.Path, Module: issue.Chapter, Message: issue.Message, Hint: issue.Hint})
+		}
+		body = errorBody{Code: designIssues.ErrorCode(), Message: designIssues.Error(), Issues: issues}
 	case errors.As(err, &reviewOne):
 		code = 3
 		issues := make([]export.VerifyIssue, 0, len(reviewOne.Details))

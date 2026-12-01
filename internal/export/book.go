@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"deepread/internal/bundle"
+	"deepread/internal/design"
 	"deepread/internal/genuikit"
 	"deepread/internal/ingest"
 	"deepread/internal/markdown"
@@ -56,6 +57,8 @@ type exportChapter struct {
 	lang      string
 	mode      string
 	review    *reviewGate
+	brief     *design.Brief
+	theme     *design.Theme
 }
 
 const MultiChapterPlanThreshold = 5
@@ -646,11 +649,24 @@ func prepareExportChapter(bookRoot *os.Root, relDocPath, docPath string, index i
 			}
 		}
 	}
-	gate, err := loadReviewGate(docPath, snap, lang, !opts.CompatUpstream)
+	brief, hasBrief, err := design.Load(docPath)
+	if err != nil {
+		return nil, err
+	}
+	presentationSurface := ""
+	if hasBrief {
+		presentationSurface = brief.PresentationSurface()
+	}
+	gate, err := loadReviewGate(docPath, snap, lang, !opts.CompatUpstream, presentationSurface)
 	if err != nil {
 		return nil, err
 	}
 	chapter.review = gate
+	if hasBrief {
+		chapter.brief = &brief
+		chapter.theme = design.ThemeFor(brief)
+	}
+
 	if mode == bundle.ReadModeTranslated || mode == bundle.ReadModeBilingual {
 		status := snap.TranslationStatus
 		if !opts.AllowPartialTranslation {
@@ -703,6 +719,31 @@ func prepareExportChapter(bookRoot *os.Root, relDocPath, docPath string, index i
 			}
 		}
 		return nil, fmt.Errorf("validate citations for export: %w", err)
+	}
+	if hasBrief {
+		liveClaimIDs := make([]string, 0)
+		hasRecord := false
+		if chapter.review != nil {
+			hasRecord = true
+			for _, claim := range chapter.review.Record.Claims {
+				liveClaimIDs = append(liveClaimIDs, claim.ID)
+			}
+		}
+		if err := design.Validate(brief, design.Options{
+			Flagship:        chapter.tier == bundle.TierFlagship,
+			LiveClaimIDs:    liveClaimIDs,
+			HasReviewRecord: hasRecord,
+			CompatUpstream:  opts.CompatUpstream,
+		}); err != nil {
+			if issues, ok := err.(*design.Issues); ok {
+				for _, issue := range issues.Issues {
+					if issue.Chapter == "" {
+						issue.Chapter = chapter.prefix
+					}
+				}
+			}
+			return nil, err
+		}
 	}
 	return chapter, nil
 }
@@ -765,7 +806,7 @@ func renderExportDocument(chapters []*exportChapter, input docPathsWithTitle, ou
 	if title == "" {
 		title = chapters[0].title
 	}
-	warnings := []string{}
+	warnings := designWarnings(chapters)
 	moduleCount, islandCount := 0, 0
 	totalModules := 0
 	for _, chapter := range chapters {
@@ -783,7 +824,7 @@ func renderExportDocument(chapters []*exportChapter, input docPathsWithTitle, ou
 		}
 		hasGenUI := len(chapter.validated.Modules) > 0
 		translatedTitle := localizedChapterTitle(chapter)
-		body.WriteString(`<article class="dr-chapter" id="` + chapter.prefix + `" data-chapter="` + chapter.prefix + `" data-slug="` + html.EscapeString(chapter.slug) + `" data-stable-id="` + html.EscapeString(chapter.stableID) + `" data-has-genui="` + strconv.FormatBool(hasGenUI) + `" data-title-original="` + html.EscapeString(chapter.tocTitle) + `" data-title-translated="` + html.EscapeString(translatedTitle) + `" data-role="` + html.EscapeString(chapter.role) + `" data-tier="` + html.EscapeString(chapter.tier) + `">`)
+		body.WriteString(`<article class="dr-chapter" id="` + chapter.prefix + `" data-chapter="` + chapter.prefix + `" data-slug="` + html.EscapeString(chapter.slug) + `" data-stable-id="` + html.EscapeString(chapter.stableID) + `" data-has-genui="` + strconv.FormatBool(hasGenUI) + `" data-title-original="` + html.EscapeString(chapter.tocTitle) + `" data-title-translated="` + html.EscapeString(translatedTitle) + `" data-role="` + html.EscapeString(chapter.role) + `" data-tier="` + html.EscapeString(chapter.tier) + chapterDesignAttrs(chapter) + `">`)
 		switch chapterFace {
 		case "margin":
 			margin, _, err := renderLegacyBody(string(chapter.snap.DocBytes), chapter.snap.Manifest, chapter.parsed, chapter.title, chapter.images, true, chapter.prefix, chapter.root)
@@ -866,7 +907,7 @@ func renderExportDocument(chapters []*exportChapter, input docPathsWithTitle, ou
 	provenance := buildRunProvenance(chapters, input, opts, face, []byte{})
 	budget := &budgetWriter{limit: opts.MaxHTMLBytes, enforce: !opts.ExternalAssets || explicitMaxHTML}
 	write := func(s string) error { return budget.WriteString(s) }
-	if err := write("<!doctype html>\n<html lang=\"" + html.EscapeString(lang) + "\" data-lang-mode=\"" + html.EscapeString(chapters[0].mode) + "\" data-face=\"" + html.EscapeString(face) + "\" data-face-mode=\"" + html.EscapeString(face) + "\" data-active-chapter=\"" + chapters[0].prefix + "\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<meta http-equiv=\"Content-Security-Policy\" content=\"" + csp + "\">\n" + provenanceMetaTag(provenance) + "\n<title>" + html.EscapeString(title) + "</title>\n<style>" + documentCSS + "</style>\n</head>\n<body>\n"); err != nil {
+	if err := write("<!doctype html>\n<html lang=\"" + html.EscapeString(lang) + "\" data-lang-mode=\"" + html.EscapeString(chapters[0].mode) + "\" data-face=\"" + html.EscapeString(face) + "\" data-face-mode=\"" + html.EscapeString(face) + "\" data-active-chapter=\"" + chapters[0].prefix + "\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<meta http-equiv=\"Content-Security-Policy\" content=\"" + csp + "\">\n" + provenanceMetaTag(provenance) + "\n<title>" + html.EscapeString(title) + "</title>\n<style>" + documentCSS + chapterThemeCSS(chapters) + "</style>\n</head>\n<body>\n"); err != nil {
 		return ExportResult{}, err
 	}
 	if err := write(`<main class="dr-document"><header class="dr-book-header"><h1>` + html.EscapeString(title) + `</h1></header>` + bodyString + `</main>` + "\n"); err != nil {

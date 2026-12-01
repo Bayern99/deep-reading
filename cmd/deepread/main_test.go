@@ -530,7 +530,7 @@ func TestCLIFlagOrderAndHelp(t *testing.T) {
 	if !strings.Contains(help, "deepread") || !strings.Contains(help, "inspect") {
 		t.Fatalf("unexpected help text: %q", help)
 	}
-	for _, command := range []string{"ingest", "inspect", "plan", "prepare", "catalog", "blocks", "write", "translate", "note add", "patch", "export"} {
+	for _, command := range []string{"ingest", "inspect", "plan", "design-context", "prepare", "catalog", "blocks", "write", "translate", "note add", "patch", "export", "verify", "review"} {
 		if !strings.Contains(help, command) {
 			t.Fatalf("help text does not document %q", command)
 		}

@@ -1741,6 +1741,14 @@ var expectedPassingIDs = []string{
 	"CX-25-05",
 	"CX-26-01",
 	"CX-26-02",
+	// CX-27-01 and CX-27-02 flipped to passing with #35: the canvas catalog no
+	// longer teaches a fixed act recipe, and MONOTONE_VIEW rejects a repeated
+	// multi-medium skeleton. CX-27-03 stays reproduced on purpose: its fixture
+	// carries no design brief and no flagship tier, so the cross-chapter
+	// collision is reported by `design-context` and the review sheet rather than
+	// hidden behind a rejection of legacy chapters.
+	"CX-27-01",
+	"CX-27-02",
 	"CX-27-04",
 	"CX-80-02",
 }

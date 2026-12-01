@@ -7,18 +7,19 @@
 ## Navigate / 导航
 
 - Quickstart and CLI overview: [README.md](README.md) · [README.zh-CN.md](README.zh-CN.md)
-- Host-agent operating manual (Step-0 reading contract, 13-command workflow, exit codes): [SKILL.md](SKILL.md)
+- Host-agent operating manual (Step-0 reading contract, 14-command workflow, exit codes): [SKILL.md](SKILL.md)
 - Upstream `Mark Go Go` (`f203c83`) sync attribution: [UPSTREAM.md](UPSTREAM.md)
 - Architecture decision records: [ADR 0006](docs/adr/0006-headless-go-deepread-engine.md) · [ADR 0006 (中文)](docs/adr/0006-headless-go-deepread-engine.zh-CN.md) · [ADR 0007](docs/adr/0007-dual-face-genui-and-translation-layer.md) · [ADR 0007 (中文)](docs/adr/0007-dual-face-genui-and-translation-layer.zh-CN.md) · [ADR 0008](docs/adr/0008-reviewed-reading-and-editorial-studio.md) · [ADR 0008 (中文)](docs/adr/0008-reviewed-reading-and-editorial-studio.zh-CN.md)
 - Counterexample registry and offline browser harness (ADR 0008 §11): `internal/testkit/` + `internal/export/counterexamples_test.go`, `scripts/verify_browser.py`
 
 ## Repository Layout / 代码布局
 
-- `cmd/deepread/` — Thin 13-command CLI (`ingest`, `inspect`, `plan`, `prepare`, `catalog`, `blocks`, `write`, `translate`, `note add`, `patch`, `export`, `verify`, `review`), structured stderr JSON errors, stable exit codes `0..5`.
+- `cmd/deepread/` — Thin 14-command CLI (`ingest`, `inspect`, `plan`, `design-context`, `prepare`, `catalog`, `blocks`, `write`, `translate`, `note add`, `patch`, `export`, `verify`, `review`), structured stderr JSON errors, stable exit codes `0..5`.
 - `internal/ingest/` — Pure-Go Markdown and EPUB 2/3 secure two-phase ingestion (`os.OpenRoot`, non-blocking regular-file opens, zip-slip/zip-bomb caps, atomic sibling staging, one chapter per isolated directory) plus the persisted reading contract, TOC section hierarchy, content-role triage, and versioned cleaning metadata.
 - `internal/bundle/` — Single-doc-per-dir manifest, note ledger, advisory locks (`flock_unix.go`/`flock_other.go`), synthetic H2 `prepare`, attributed `note add`, `inspect`, deterministic translatable `blocks`, the parallel translation layer (`translate.go`), the citation map (`contracts.go`), and the persistent book reading plan (`reading_plan.go`).
-- `internal/view/` — Canvas (50-component) and legacy margin (10-primitive) catalogs, zero-fault strict validation, anti-cliché guardrails (`GENERIC_KV_TABLE`, `MONOTONE_VIEW`, `UNTRANSLATED_GENUI`), and compacted CAS `patch` (`.genui.json`, `.genui.prev.json`, `.deepread/history/`).
-- `internal/export/` — Dual-face reader renderer (GenUI ↔ 原文), Go-precomputed reactive islands, one constant SHA-256-CSP-pinned runtime, pure SVG charts and diagrams, `budgetWriter`, dual inline/external raster image modes, multi-chapter aggregation (`book.go`), confirmed-plan/clean-version gates, tier routing, and protected-path collision guards.
+- `internal/design/` — Per-chapter flagship Design Brief (`.deepread/design-brief.json`): seven mandatory editorial decisions, live claim binding for the signature graphic, pure-Go WCAG AA chapter-theme contrast, bounded D5 identity tokens scoped to `#cXX`, spine/signature/skeleton fingerprints, and cross-chapter collision aggregation (`deepread design-context`).
+- `internal/view/` — Canvas (50-component) and legacy margin (10-primitive) catalogs, reader-first cognitive-task/genre guidance in `genuikit/deepread_ext.go`, zero-fault strict validation, anti-cliché guardrails (`GENERIC_KV_TABLE`, `MONOTONE_VIEW`, `UNTRANSLATED_GENUI`), module skeleton fingerprints, and compacted CAS `patch` (`.genui.json`, `.genui.prev.json`, `.deepread/history/`).
+- `internal/export/` — Dual-face reader renderer (GenUI ↔ 原文), Go-precomputed reactive islands, one constant SHA-256-CSP-pinned runtime, pure SVG charts and diagrams, per-chapter theme token injection, the offline `--review-sheet` visual review artifact, `budgetWriter`, dual inline/external raster image modes, multi-chapter aggregation (`book.go`), confirmed-plan/clean-version gates, tier routing, and protected-path collision guards.
 - `internal/openuilang/`, `internal/genuikit/`, `internal/markdown/` — Synced pure-Go headless packages from `Mark Go Go` (`f203c83`). Keep upstream files clean; place DeepRead extensions in `deepread_ext.go`.
 - `internal/testkit/` — Original synthetic multi-chapter fixture builder, counterexample registry metadata, and a pure-Go conservative glyph-width helper. No real periodical text, images, or machine paths may ever enter a fixture.
 - `scripts/verify_browser.py` — Optional developer/CI Headless Chrome harness (CDP over the Python standard library) for offline exports at 360/390/768/1440px × translated/original/bilingual × `--no-js`. Never a `deepread` runtime dependency.

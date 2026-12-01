@@ -34,6 +34,9 @@ type ValidateOptions struct {
 	// wording-stale review into a blocking rejection. Formal export and
 	// `deepread verify` set it for a reviewed chapter; `review status` does not.
 	RequireApproved bool
+	// PresentationSurface is the optional chapter design surface (art direction
+	// and presentation settings). It only ever enters the presentation digest.
+	PresentationSurface string
 }
 
 // Report is the deterministic result of one validation run.
@@ -58,6 +61,9 @@ type Report struct {
 	Calculations int `json:"calculations"`
 	Media        int `json:"media"`
 	Expressions  int `json:"expressions"`
+
+	VisualReviews      int    `json:"visualReviews"`
+	VisualReviewStatus string `json:"visualReviewStatus,omitempty"`
 
 	// RequiresClaimIDs lists the qualified claims whose caveat must stay visible.
 	RequiresClaimIDs []string `json:"requiresClaimIds,omitempty"`
@@ -88,6 +94,7 @@ func Validate(record Record, opts ValidateOptions) (*Report, error) {
 		Calculations:  len(record.Calculations),
 		Media:         len(record.Media),
 		Expressions:   len(record.Expressions),
+		VisualReviews: len(record.VisualReviews),
 	}
 	if record.SchemaVersion != 0 && record.SchemaVersion != SchemaVersion {
 		findings.add("INVALID_REVIEW_SCHEMA", "schemaVersion",
@@ -118,6 +125,7 @@ func Validate(record Record, opts ValidateOptions) (*Report, error) {
 	checkExpressions(record, opts.Input.Blocks, computed, findings)
 	checkExpressionLanguages(record, strings.TrimSpace(opts.Lang), findings)
 	checkExpressionValues(record, computed, findings)
+	checkVisualReviews(record, findings)
 
 	assets := opts.Assets
 	if assets == nil {
@@ -131,10 +139,11 @@ func Validate(record Record, opts ValidateOptions) (*Report, error) {
 	report.Assets = assets
 	checkMedia(record, assets, findings, report)
 
-	digests := ComputeDigests(record)
+	digests := ComputeDigestsWithSurface(record, opts.PresentationSurface)
 	report.SemanticDigest = digests.Semantic
 	report.PresentationDigest = digests.Presentation
 	report.Status, report.Verdict, report.Approved = freshness(record, digests)
+	report.VisualReviewStatus = visualReviewStatus(record, digests)
 	report.ReviewedSemanticDigest, report.ReviewedPresentationDigest = reviewedDigests(record)
 	if report.Status == StatusStalePresentation {
 		report.Warnings = append(report.Warnings,
@@ -171,6 +180,57 @@ func Validate(record Record, opts ValidateOptions) (*Report, error) {
 		}
 	}
 	return report, findings.err()
+}
+
+// checkVisualReviews enforces the bounded presentation-only loop: at most three
+// rounds, each numbered once in order, with a recognised verdict.
+func checkVisualReviews(record Record, findings *collector) {
+	if len(record.VisualReviews) == 0 {
+		return
+	}
+	if len(record.VisualReviews) > MaxVisualReviewRounds {
+		findings.add("VISUAL_REVIEW_ROUNDS_EXCEEDED", "visualReviews",
+			fmt.Sprintf("%d visual review rounds exceed the %d-round cap", len(record.VisualReviews), MaxVisualReviewRounds),
+			"Keep only the decision-changing rounds; three rounds is the cap for one chapter look.")
+	}
+	previous := 0
+	for _, visual := range record.VisualReviews {
+		path := fmt.Sprintf("visualReviews/%d", visual.Round)
+		if visual.Round < 1 || visual.Round > MaxVisualReviewRounds {
+			findings.add("VISUAL_REVIEW_ROUND_INVALID", path,
+				fmt.Sprintf("visual review round %d is outside 1..%d", visual.Round, MaxVisualReviewRounds),
+				"Number visual review rounds 1, 2, 3 in order.")
+		}
+		if visual.Round <= previous {
+			findings.add("VISUAL_REVIEW_ROUND_INVALID", path,
+				"visual review rounds must be strictly increasing",
+				"Record each round once, in the order it happened.")
+		}
+		previous = visual.Round
+		switch visual.Verdict {
+		case VerdictApproved, VerdictNeedsRevision, VerdictRejected:
+		default:
+			findings.add("VISUAL_REVIEW_VERDICT_INVALID", path,
+				fmt.Sprintf("visual review verdict %q is not approved, needs_revision, or rejected", visual.Verdict),
+				"Use one of approved, needs_revision, or rejected.")
+		}
+	}
+}
+
+// visualReviewStatus reports the latest presentation-only verdict against the
+// current presentation digest.
+func visualReviewStatus(record Record, digests Digests) string {
+	if len(record.VisualReviews) == 0 {
+		return ""
+	}
+	last := record.VisualReviews[len(record.VisualReviews)-1]
+	if last.Verdict != VerdictApproved {
+		return last.Verdict
+	}
+	if recorded := strings.TrimSpace(last.PresentationDigest); recorded != "" && recorded != digests.Presentation {
+		return StatusStalePresentation
+	}
+	return VerdictApproved
 }
 
 func reviewedDigests(record Record) (string, string) {

@@ -29,7 +29,7 @@ type reviewGate struct {
 
 // loadReviewGate validates the chapter's record, compiles it, and proves the
 // on-disk v3 sidecar is that compiled output in one of the record's languages.
-func loadReviewGate(docPath string, snap bundle.DocSnapshot, lang string, requireApproved bool) (*reviewGate, error) {
+func loadReviewGate(docPath string, snap bundle.DocSnapshot, lang string, requireApproved bool, presentationSurface string) (*reviewGate, error) {
 	record, found, err := review.Load(docPath)
 	if err != nil {
 		return nil, err
@@ -45,13 +45,13 @@ func loadReviewGate(docPath string, snap bundle.DocSnapshot, lang string, requir
 		ChapterDir: filepath.Dir(docPath),
 	}
 	compiled, err := review.Compile(record, input, review.CompileOptions{
-		Lang: lang, RequireApproved: requireApproved,
+		Lang: lang, RequireApproved: requireApproved, PresentationSurface: presentationSurface,
 	})
 	if err != nil {
 		return nil, err
 	}
 	if snap.ViewExists {
-		if err := assertSidecarMatchesRecord(docPath, snap, record, input, compiled); err != nil {
+		if err := assertSidecarMatchesRecord(docPath, snap, record, input, compiled, presentationSurface); err != nil {
 			return nil, err
 		}
 	}
@@ -60,7 +60,7 @@ func loadReviewGate(docPath string, snap bundle.DocSnapshot, lang string, requir
 
 // assertSidecarMatchesRecord rejects a delivery whose sidecar is not the
 // compiled fallback of the reviewed record, so one SSOT can never drift into two.
-func assertSidecarMatchesRecord(docPath string, snap bundle.DocSnapshot, record review.Record, input review.Input, compiled *review.Compiled) error {
+func assertSidecarMatchesRecord(docPath string, snap bundle.DocSnapshot, record review.Record, input review.Input, compiled *review.Compiled, presentationSurface string) error {
 	parsed, err := view.ReadView(snap.ViewBytes)
 	if err != nil {
 		return fmt.Errorf("read GenUI view: %w", err)
@@ -78,7 +78,7 @@ func assertSidecarMatchesRecord(docPath string, snap bundle.DocSnapshot, record 
 		candidates = []string{compiled.Lang}
 	}
 	for _, candidate := range candidates {
-		attempt, err := review.Compile(record, input, review.CompileOptions{Lang: candidate})
+		attempt, err := review.Compile(record, input, review.CompileOptions{Lang: candidate, PresentationSurface: presentationSurface})
 		if err != nil {
 			continue
 		}

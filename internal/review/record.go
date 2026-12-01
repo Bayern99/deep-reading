@@ -56,6 +56,11 @@ const (
 	StatusNotApproved       = "not_approved"
 )
 
+// MaxVisualReviewRounds caps the independent presentation-only visual review
+// loop. Three rounds is enough to converge a chapter look; beyond that the
+// problem is editorial, not visual.
+const MaxVisualReviewRounds = 3
+
 // Path item kinds.
 const (
 	PathClaim       = "claim"
@@ -109,6 +114,10 @@ type Record struct {
 	Media         []Media       `json:"media"`
 	Expressions   []Expression  `json:"expressions"`
 	Reviews       []Review      `json:"reviews"`
+	// VisualReviews records the presentation-only review loop. A visual verdict
+	// approves a chapter look, not a fact: it carries the presentation digest it
+	// observed and never touches the semantic digest.
+	VisualReviews []VisualReview `json:"visualReviews,omitempty"`
 }
 
 // Evidence binds one claim to one live source block, an optional byte range and
@@ -285,6 +294,17 @@ type Review struct {
 	ReviewedAt         string `json:"reviewedAt,omitempty"`
 	SemanticDigest     string `json:"semanticDigest,omitempty"`
 	PresentationDigest string `json:"presentationDigest,omitempty"`
+	Note               string `json:"note,omitempty"`
+}
+
+// VisualReview is one independent presentation-only review verdict.
+type VisualReview struct {
+	Round              int    `json:"round"`
+	Reviewer           string `json:"reviewer,omitempty"`
+	Verdict            string `json:"verdict"`
+	ReviewedAt         string `json:"reviewedAt,omitempty"`
+	PresentationDigest string `json:"presentationDigest,omitempty"`
+	ArtDirectionDigest string `json:"artDirectionDigest,omitempty"`
 	Note               string `json:"note,omitempty"`
 }
 

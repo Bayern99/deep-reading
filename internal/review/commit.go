@@ -18,6 +18,9 @@ type CommitOptions struct {
 	RequireApproved bool
 	WriteCitations  bool
 	Module          string
+	// PresentationSurface is the chapter design surface (art direction and
+	// presentation settings). It only affects the presentation digest.
+	PresentationSurface string
 }
 
 // CommitResult reports what one compilation published.
@@ -70,6 +73,7 @@ func Commit(docPath string, opts CommitOptions) (CommitResult, error) {
 	}
 	compiled, err := Compile(record, input, CompileOptions{
 		Lang: opts.Lang, Module: opts.Module, RequireApproved: opts.RequireApproved,
+		PresentationSurface: opts.PresentationSurface,
 	})
 	if err != nil {
 		return CommitResult{}, err

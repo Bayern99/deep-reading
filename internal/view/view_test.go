@@ -216,14 +216,36 @@ func TestCanvasCatalogExposesFullOpenUIAndMarginStaysNarrow(t *testing.T) {
 	if err != nil || canvas != explicit {
 		t.Fatalf("CatalogText must default to the canvas profile: err=%v", err)
 	}
+	// A new canvas is guided by the reading components only. The six upstream
+	// form/celebration components stay in the embedded library so legacy v3
+	// bundles still read and export with --compat-upstream, but they are not
+	// recommended to a new reading canvas.
+	legacyForm := map[string]bool{"Form": true, "Input": true, "TextArea": true, "DatePicker": true, "Timer": true, "Celebration": true}
 	for _, name := range genuikit.ComponentNames() {
+		if legacyForm[name] {
+			if strings.Contains(canvas, name+"(") {
+				t.Errorf("canvas catalog recommends the non-reading form component %s", name)
+			}
+			continue
+		}
 		if !strings.Contains(canvas, name+"(") {
 			t.Errorf("canvas catalog omits %s", name)
 		}
 	}
-	for _, want := range []string{"Example 1", "Example 2", "Example 3", "Slider(", "Source([\"s1\", \"s2\"]"} {
+	for _, want := range []string{
+		"Reader cognitive task", "Six genre design-decision contrasts",
+		"investigative_dossier", "policy_analysis", "science_explainer",
+		"profile_obituary", "field_report", "data_brief",
+		"Example 1", "Example 2", "Example 3", "Slider(", `Source(["s1"]`,
+		"MONOTONE_VIEW", "GENERIC_KV_TABLE", "CX-27-02",
+	} {
 		if !strings.Contains(canvas, want) {
 			t.Errorf("canvas catalog omits editorial guidance/example %q", want)
+		}
+	}
+	for _, banned := range []string{"3–6", "3-6", "Full-Page Editorial Patterns", "narrative Acts"} {
+		if strings.Contains(canvas, banned) {
+			t.Errorf("canvas catalog still contains the fixed page recipe %q", banned)
 		}
 	}
 	margin, err := CatalogTextFor(bundle.ProfileMargin)

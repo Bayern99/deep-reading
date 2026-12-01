@@ -162,6 +162,7 @@ rm -rf "$TMP_SMOKE"
 deepread ingest    <article.md|book.epub> -o <bundle-dir> [--lang <bcp47>] [--source-lang <bcp47>] [--mode original|translated|bilingual]
 deepread inspect   <doc.md> [--heading <h> [--occurrence <n>] | --lines <a:b>]
 deepread plan      <book-dir> [--init|--show|--confirm] [--scope <scope>] [--flagship <spec>] [--standard <spec>] [--read-only <spec>] [--exclude <spec>]
+deepread design-context --book <book-dir> [--json]
 deepread prepare   <doc.md> --breaks <file|->
 deepread catalog   [--profile canvas|margin]
 deepread blocks    <doc.md>
@@ -226,6 +227,34 @@ deepread review compile  <doc.md> --lang <bcp47> [--no-citations] [--require-app
 `EXPRESSION_LANG_MISSING` 拦住静默语言回退：当 `zh-CN` 已被声明（或就是请求的正式目标语言）时，每条表述——主张、限定、计算、假设、关系、标题与图注——都必须带该语言。`EXPRESSION_VALUE_MISMATCH` 拦住数字漂移：量化主张的表述若手写数字（没有 `{{value:}}`/`{{calc:}}` 槽位），必须与审阅值一致。
 
 正式 `export` 与 `verify` 在记录存在时会重跑该门禁：v3 侧车必须正是这份记录编译出的回退；每条 `requires[]` 限定、报告输入、公式、假设与重算结果都必须出现在默认可见阅读路径上（`REQUIRES_NOT_VISIBLE`、`CALCULATION_NOT_VISIBLE`、`PRIMARY_MEDIA_NOT_VISIBLE`）；`primary_evidence` 原图必须渲染可见。隐藏即不可见：行内 `display:none`、`visibility:hidden`、`opacity:0`、`font-size:0`、零尺寸盒子、仅供读屏的类名，以及启用脚本时被 `<noscript>` 包裹的内容，都按不可见处理。被禁用的通用键值表规则属于编辑规则，只扫描 GenUI 面，因此由不可变原文或其平行译文印出的表格始终豁免。没有记录的旧 `v3` 与 `margin` 包继续按原样读取、校验与导出。
+
+### 编辑设计层：设计简报、章级主题与离线评审单
+
+旗舰章先设计、再写作。`.deepread/design-brief.json`（`schemaVersion: 1`）记录七项编辑决策，由纯 Go 确定性校验（退出码 `3`，并给出精确字段路径）：
+
+| 字段 | 决策 | 拒绝码 |
+| --- | --- | --- |
+| `readerQuestions` | 本章要回答的问题 | `DESIGN_BRIEF_INCOMPLETE` |
+| `genre` | `investigative_dossier` · `policy_analysis` · `science_explainer` · `profile_obituary` · `field_report` · `data_brief` | `DESIGN_BRIEF_INCOMPLETE` |
+| `spine` | 叙事论证形状（字符串或 summary/beats）+ 指纹 | `DESIGN_BRIEF_INCOMPLETE` |
+| `signature` | `kind` + **真实 `boundClaimIds`**（有审读记录时必须存在） | `SIGNATURE_UNBOUND_CLAIM` |
+| `rhythm` | 章节节奏 / 段落媒介计划 | `DESIGN_BRIEF_INCOMPLETE` |
+| `artDirection` | 有界章级令牌：`paper` · `surface` · `ink` · `muted` · `accent` · `accentSoft` · `density` · `voice` · `headerStyle` | `THEME_CONTRAST_TOO_LOW`、`INVALID_THEME_TOKEN` |
+| `avoid` | 本篇明确拒绝的反模式 | `DESIGN_BRIEF_INCOMPLETE` |
+
+对比度由纯 Go 计算：`ink` 对 `paper`/`surface`、`muted` 对 `paper` 均需 **≥ 4.5:1**；`accent` 对 `paper`/`surface` 需 **≥ 3.0:1**。通过校验的令牌以 CSS 自定义属性注入，并**严格限定在该章容器**（`#c01`、`#c02`……）内，因此不同体裁可以各有声音，而书的固定框架——导航、目录、正文字号底线、阅读控件——始终不变。
+
+画布目录按**读者认知任务**（机制、对比、时间线、计算、有界推演、声音、溯源、原图）与**六种体裁的设计决策对照**组织；不再包含固定幕数，也不再提供可复制的「胶囊 ListItem + Quote」配方。同一种多媒介模块配方重复三次会被 `MONOTONE_VIEW` 拒绝（登记用例 `CX-27-02`）。
+
+```bash
+deepread design-context --book books/example --json      # 层级、体裁、叙事脊、主题、骨架与 collisions[]
+deepread export --review-sheet books/example -o review-sheet.html
+deepread export --book books/example --review-sheet -o review-sheet.html
+```
+
+`design-context` 在两个旗舰章共用同一叙事脊或模块骨架指纹时报告 `SKELETON_COLLISION`，并给出明确的复核提示。**评审单**是单文件离线 HTML，零外部 URL、无需浏览器：整书缩略图网格（标题、体裁、叙事脊、主题色板、签名图预览、撞形徽标）＋每章首屏与签名图的 **390px 与 1440px** 并排取景预览。
+
+`.deepread/review-record.json` 最多记录 **三轮**仅呈现层的 `visualReviews[]`（`round`、`verdict`、`presentationDigest`）；第四轮会被拒绝（`VISUAL_REVIEW_ROUNDS_EXCEEDED`）。修改主题或 `artDirection` 只移动**呈现摘要**——已审阅的事实（`semanticDigest`）保持逐字节不变——但正式交付仍需重新批准呈现（`STALE_PRESENTATION_REVIEW`）。
 
 ## 开发与验证
 

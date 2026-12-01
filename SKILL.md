@@ -114,67 +114,123 @@ Delivery is never negotiable: multi-chapter work still ends in **one** HTML file
 
 ---
 
-## Full-information structured reading canvas (zero wall-of-text, ~95% fidelity) / 去文字墙的全信息量结构化精读
+## Reader-first design canvas (brief first, no fixed page recipe) / 读者优先的设计画布
 
-`deepread catalog` prints the **canvas** contract (default, 50 components) with signatures,
-editorial patterns, and the language reference. `deepread catalog --profile margin` prints the
-legacy 10-primitive subset — use it only for old bundles.
+`deepread catalog` prints the **canvas** contract (default, 50 components). It is organized by the
+reader's cognitive task and by six genre design-decision contrasts; it deliberately contains **no
+fixed act count, no pill-`ListItem` + `Quote` page recipe, no toy 2-point charts, and no dashboard
+form components**. `deepread catalog --profile margin` prints the legacy 10-primitive subset — use it
+only for old bundles.
+
+`deepread catalog` 输出按「读者的认知任务」与「六种体裁的设计决策对照」组织的画布契约；**不再包含固定幕数、
+「胶囊 ListItem + Quote」页面配方、两点玩具折线图，或表单类组件**。`--profile margin` 仅用于旧包。
 
 **Default layout is dual-face (`dual`):**
-- **Front face (`深读`):** A **full-information structured reading canvas** built specifically for
-  this article — zero unbroken walls of dense prose, yet **~95%+ information retention** (every
-  key person, company, figure, case study, counterpoint, original artwork/chart, and punchy quote
-  preserved in clean narrative order).
-- **Back face (`原文`):** The 100% verbatim translated / original / bilingual prose (`中文 / EN / 双语`),
-  always one click away from the top bar or from any Act's `查看原文 ↗` / `预览` button.
+- **Front face (`深读`):** an argument made legible for *this* chapter — the explanatory instrument
+  (mechanism, comparison on shared dimensions, chronology, calculation with its assumption, bounded
+  scenario, original artwork) that the prose alone cannot show, at **~95%+ information retention**.
+- **Back face (`原文`):** the 100% verbatim translated / original / bilingual prose (`中文 / EN / 双语`),
+  always one click away from the top bar or from any module's `查看原文 ↗` / `预览` button.
 - Optional faces: `--face inline` (prose with paragraph-interleaved GenUI modules) and
   `--face hybrid` (masthead hero canvas + paragraph-interleaved prose).
 
-**Avoid BOTH failure modes — never thin summaries, never walls of text:**
-- **Do NOT write a thin 3-card summary** that strips away the reporting, anecdotes, quotes, and
-  nuances (a reader shouldn't have to switch to `原文` just to find out what actually happened).
-- **Do NOT dump raw dense paragraphs into `Card([Text(...), Badge(...)])`** (`PROSE_WRAPPER_REJECTED`,
-  exit `3`), never pile isolated numbers into decorative KPI cards, and never emit generic
-  `指标|数值` / `项目|事实` / `metric|value` two-column tables (`GENERIC_KV_TABLE`, `MONOTONE_VIEW`).
-- **Structure the full article Act-by-Act (typically 3 to 6 Acts per article):**
-  1. **Header (`head`, outside `Source`):** Localized headline + 1-line thesis subtitle + `Popover`
-     terminology glossary for domain terms.
-  2. **Original artwork & charts:** Embed the article's own lead photo and original charts directly
-     inside the relevant Act via `Image("assets/<file>", "Localized caption")` (read filenames from
-     the chapter's `chapter.md`).
-  3. **Scannable fact-dense prose (zero walls of text):** Break dense reporting into pill-tagged
-     bullet points `List([ListItem("Bold anchor", "1–2 line detail keeping every concrete name, number, and caveat", "Tag")], "none")`
-     paired with punchy verbatim `Quote`s.
-  4. **Visual & interactive leverage where structure demands it:** Weave bespoke `Svg` mechanism
-     diagrams, comparative `Chart`s, multi-column `Table`s (real subject columns), dated `Timeline`
-     lists, and bounded `$variable` + `Slider` / `SegmentedControl` reactive islands right inside
-     the Act where they clarify causal logic or math. **Put each reactive control (`Slider` /
-     `SegmentedControl`) in its own dedicated `Source` statement** so the control sits directly above
-     its chart/table rather than floating above a long bullet list.
+**避免两个极端**：既不做丢信息的「三卡薄摘要」，也不把成段正文塞进 `Card([Text(...), Badge(...)])`
+（`PROSE_WRAPPER_REJECTED`）。不要堆孤立 KPI 数字墙，也不要 `指标|数值` 两列废表
+（`GENERIC_KV_TABLE`）；更不要把同一种「多媒介配方」复制到三个模块（`MONOTONE_VIEW`，见 `CX-27-02`）。
 
-**避免两个极端（既不做丢信息的薄摘要，也不堆「哒哒哒哒」的密集文字墙）：**
-- **不要做成缩水摘要**：必须保留原文 **~95%+ 的真实信息量**（关键人物、公司案例、精确数字、反方观点、原刊插画/图表与原声金句），让读者在 `深读` 这一面就能完整吃透全篇。
-- **彻底消灭大段豆腐块**：按逻辑拆成 **3～6 幕（`01 …`、`02 …`）**，用「左标签胶囊 + 加粗锚点 + 1～2 行高密细节」的结构化 `ListItem` 与原声 `Quote` 替代冗长段落；严禁 `Card+Text+Badge` 套壳（`PROSE_WRAPPER_REJECTED`）、严禁孤立 KPI 数字墙、严禁 `指标|数值` 两列废表（`GENERIC_KV_TABLE`）。
-- **图文交互有机混排**：把原刊配图/图表（`Image("assets/...", ...)`）、因果机制 `Svg`、数据 `Chart`、多主体 `Table`、`Timeline` 与有边界的 `$variable` `Slider`/`SegmentedControl` 互动推演编织到对应幕中（交互控件单独放一个 `Source` 语句，确保滑块/切换条紧贴自己的图表上方）。
+### A. Write `.deepread/design-brief.json` before composing / 先写设计简报
 
-Pick the medium strictly from what each Act actually contains:
+Every flagship chapter answers seven editorial questions. The brief is validated in Go (exit `3`
+with an exact field path):
 
-| The Act contains… | Emit |
+```json
+{
+  "schemaVersion": 1,
+  "chapterId": "c07",
+  "readerQuestions": ["Can the queue clear faster than projects arrive?"],
+  "genre": "policy_analysis",
+  "spine": {"summary": "stalled promise → policy failure → who pays", "beats": ["promise", "failure", "cost"]},
+  "signature": {"kind": "diagram", "description": "the filing-to-study bottleneck", "boundClaimIds": ["c-queue"]},
+  "rhythm": {"summary": "open on the wait, slow for the threshold, close on who absorbs the cost"},
+  "artDirection": {"paper": "#fbfaf7", "ink": "#1b1a17", "accent": "#7d5f4c", "density": "editorial", "voice": "editorial-sans", "headerStyle": "rule"},
+  "avoid": ["pill-tagged bullet list", "decorative hero image", "three-act summary"]
+}
+```
+
+| Field | Required decision | Rejection |
+| --- | --- | --- |
+| `readerQuestions` | at least one question the chapter answers | `DESIGN_BRIEF_INCOMPLETE` |
+| `genre` | `investigative_dossier`, `policy_analysis`, `science_explainer`, `profile_obituary`, `field_report`, `data_brief` (or a documented local genre) | `DESIGN_BRIEF_INCOMPLETE` |
+| `spine` | the narrative argument shape (string or summary/beats) | `DESIGN_BRIEF_INCOMPLETE` |
+| `signature` | `kind` + **non-empty `boundClaimIds`**; when `.deepread/review-record.json` exists every id must be a live claim | `SIGNATURE_UNBOUND_CLAIM` |
+| `rhythm` | pacing / section cadence plan | `DESIGN_BRIEF_INCOMPLETE` |
+| `artDirection` | chapter identity tokens; `{}` accepts the book defaults; WCAG AA is enforced | `THEME_CONTRAST_TOO_LOW`, `INVALID_THEME_TOKEN` |
+| `avoid` | at least one anti-pattern this piece rejects | `DESIGN_BRIEF_INCOMPLETE` |
+
+`artDirection` is bounded (D5): `paper`, `surface`, `ink`, `muted`, `accent`, `accentSoft`, `density`
+(`airy|editorial|compact`), `voice` (`serif|editorial-sans|literary`), `headerStyle`
+(`rule|banner|plain`). Go verifies **≥ 4.5:1** for `ink` on `paper`/`surface` and `muted` on `paper`,
+and **≥ 3.0:1** for `accent` on `paper`/`surface`. The tokens are injected as CSS custom properties
+scoped strictly to `#c01`, `#c02`, … so chapters differ without touching the book frame
+(navigation, TOC, type legibility baseline, reader controls). A theme-only edit moves the
+**presentation digest** only; the reviewed facts (`semanticDigest`) stay byte-identical.
+
+### B. `design-context` the whole book before writing / 写作前先看整书设计上下文
+
+```bash
+deepread design-context --book books/example --json
+```
+
+Aggregates the confirmed reading-plan tiers with each chapter's `genre`, `spine`, `signature.kind`,
+resolved theme tokens, and module skeleton. It emits `collisions[]` and explicit review prompts
+whenever two flagship chapters share the same spine or the same module skeleton fingerprint
+(`SKELETON_COLLISION`, `CX-27-03`). Fix the collision — change the argument movement or the
+signature graphic — before composing.
+
+### C. Compose by reader cognitive task / 按认知任务选择模块
+
+The catalog carries the full table; the short form:
+
+| Reader task | Reach for | Rejected instead |
+| --- | --- | --- |
+| Understand a mechanism | measured `Svg` (`viewBox` + explicit label sizes) or a bound diagram | an unmeasured 100×50 doodle |
+| Compare like with like | subject-named multi-column `Table`, or `Chart` sharing unit/period/definition | `指标|数值` dumps, shared incomparable axes (`CX-80-01`) |
+| Follow a chronology | `List(..., timeline: true)` or a dated `Table` | a misbound year (`CX-23-01`) |
+| Check a number | `Chart` + explicit assumption/formula for any derived value | a bare percentage presented as reported (`CX-23-03`) |
+| Explore a bounded scenario | `Slider`/`SegmentedControl` in its own `Source`, using the source's own range | invented ranges |
+| Weigh two voices | two `Card`s in a `Grid`, or `Quote` beside its qualified claim | repeated pill-`ListItem` + `Quote` recipe (`MONOTONE_VIEW`) |
+| Verify a term or source | `Popover` on the mark, `Caption` on the figure, `--cite` on the `Source` | a glossary block at the end |
+| See original artwork | `Image("assets/<file>", "Localized caption")` | a redrawn approximation |
+
+**Six genre contrasts** (content → design decision → why the opposite is rejected):
+
+| Genre | Design decision |
 | --- | --- |
-| Dense reporting, concrete cases, actors, caveats | **Pill-tagged `List([ListItem("Anchor", "Concise fact-dense detail", "Tag")], "none")`** (≥2 structured items) + verbatim **`Quote`** |
-| Original lead illustration or source chart in `assets/` | **`Image("assets/<filename>", "Localized caption")`** inside the relevant Act |
-| A causal mechanism, feedback loop, system flow, physical layout | **`Svg`** (`viewBox` + `label` + `Rect`/`Path`/`Line`/`Circle`/`SvgText` nodes and arrows) |
-| A time series or numeric comparison with the *same* unit/period | **`Chart`** (`bar`\|`line`\|`area`\|`pie`\|`donut`\|`scatter`, localized `seriesLabels`) |
-| Several subjects scored on several dimensions | **`Table` with ≥3 columns** named after the real subjects, or **`Grid` of `Card`s** (multi-subject comparison only, NOT isolated KPI dumps) |
-| Dense dated turning points in chronological order (≥3 milestones) | **`List([ListItem(...)], "none", true)`** timeline — re-verify every date against the prose, never shift a year |
-| Key terminology, policy nuance, methodological caveat | **`Popover`** (typically in `head`) or **`Flashcard`** |
-| An explicitly bounded numeric scenario (source gives min/max endpoints and per-unit figures) | Dedicated `Source` with **`$variable` + `Slider` / `SegmentedControl`** + live `Chart` / `Table` |
+| `investigative_dossier` | document-led evidence table + provenance timeline + paper-trail diagram; a three-act retelling would hide the gaps |
+| `policy_analysis` | decision matrix on explicit dimensions + before/after mechanism + caveat beside each effect; a pros/cons card wall erases the threshold |
+| `science_explainer` | one large measured mechanism figure + small multiples + uncertainty block; a decorative hero plus a 2-point line chart teaches nothing |
+| `profile_obituary` | restrained type, one portrait, short chronology, verbatim voice; a data dashboard flattens the person |
+| `field_report` | place-anchored opener, annotated field diagram, observation conditions, access limits; an office KPI table claims authority the reporting lacks |
+| `data_brief` | one dominant chart + definition/baseline panel + exact-value table; stacked differently-scaled charts invite false comparisons |
 
-**Cite the exact paragraphs.** For every Act (`Source`), attach
-`--cite <statement>:<sourceId>=<blockId>[,<blockId>...]` using the live block ids from
-`deepread blocks`; the reader's `查看原文 ↗` / `预览` button then jumps straight to those exact
-verbatim paragraphs (and also powers paragraph-level interleaving in `--face inline` / `--face hybrid`).
-每一幕都务必用 `--cite` 绑定对应的具体段落块 id。
+**Cite the exact paragraphs.** For every `Source`, attach
+`--cite <statement>:<sourceId>=<blockId>[,<blockId>...]` using live ids from `deepread blocks`; the
+reader's `查看原文 ↗` / `预览` button jumps to those exact verbatim paragraphs (and powers
+paragraph-level interleaving in `--face inline` / `--face hybrid`). 每一幕都用 `--cite` 绑定具体段落块 id。
+
+### D. Review visually offline, then deliver / 离线视觉评审后再交付
+
+```bash
+deepread export --book books/example --review-sheet -o review-sheet.html
+deepread export --review-sheet books/example -o review-sheet.html
+```
+
+The review sheet is **one single-file HTML, zero external URLs, no browser**: a full-book thumbnail
+grid (title, genre, spine, theme swatch, signature preview, collision badges) plus side-by-side
+**390px and 1440px** framed previews of each flagship chapter's opener and signature graphic. Record
+up to **three** independent presentation-only verdicts in `.deepread/review-record.json` under
+`visualReviews[]` (`round`, `verdict`, `presentationDigest`); a fourth round is rejected
+(`VISUAL_REVIEW_ROUNDS_EXCEEDED`). A visual verdict approves a look, never a fact.
 
 ---
 
@@ -195,12 +251,13 @@ Never hand the user five separate `chapter.html` files, never ask which format t
 
 ---
 
-## The 13 commands / 十三条命令
+## The 14 commands / 十四条命令
 
 ```bash
 deepread ingest    <src.md|book.epub> -o <dir> [--lang <bcp47>] [--source-lang <bcp47>] [--mode original|translated|bilingual]
 deepread inspect   <doc.md> [--heading <text> [--occurrence <n>]] [--lines <start>:<end>]
 deepread plan      <book-dir> [--init|--show|--confirm] [--scope <scope>] [--flagship <spec>] [--standard <spec>] [--read-only <spec>] [--exclude <spec>]
+deepread design-context --book <book-dir> [--json]
 deepread prepare   <doc.md> --breaks <file|->
 deepread catalog   [--profile canvas|margin]
 deepread blocks    <doc.md>
@@ -211,9 +268,20 @@ deepread patch     <doc.md> --replace <stmt> [--replace <stmt2>] --expect-hash <
 deepread export    <doc.md> -o <out.html> [flags]
 deepread export    <doc1.md> <doc2.md> ... -o <out.html> [--title <t>] [flags]
 deepread export    --book <book-dir> [--chapters <spec>|--all-chapters] [--scope <scope>] [--allow-stale-clean] [--compat-upstream] -o <out.html> [--title <t>] [flags]
+deepread export    --review-sheet <book-dir> -o <review-sheet.html>   # or --book <book-dir> --review-sheet
 deepread verify    <out.html> [--json] [--book <book-dir>|--doc <doc.md>]... [--provenance <path>] [--compat-upstream]
 deepread review    status|validate|compile <doc.md> [--lang <bcp47>] [--require-approved] [--no-citations] [--model <m>] [--request <r>]
 ```
+
+### 0. `design-context` — the book's editorial design surface
+
+```bash
+deepread design-context --book books/example --json
+```
+
+Reports confirmed-plan tiers, each chapter's brief, genre, spine/signature/skeleton fingerprints,
+resolved theme tokens, and `collisions[]` with review prompts. Invalid briefs exit `3` with the exact
+field path; collisions are a review report, not a rejection. 汇总整书设计简报与跨章撞形，返回复核提示。
 
 ### 1. `ingest` — create the bundle
 
@@ -394,10 +462,11 @@ renders the complete prose face without an empty GenUI panel.
   and interleaves remaining modules after their `--cite` paragraphs.
 - `genui` (canvas only), `read` (prose only — default when 0 modules exist), `margin` (v0.2 legacy).
 
-The default output is the **dual-face (`dual`)** reader: the front canvas turns dense long-form
-prose into scannable Acts with pill-tagged bullet points, quotes, original artwork/charts, causal
-SVGs, interactive islands, tables, and timelines, while the verbatim original/translated/bilingual
-prose stays one click away behind `原文` and `查看原文 ↗`. The constant runtime script is pinned by
+The default output is the **dual-face (`dual`)** reader: the front canvas presents this chapter's
+argument with the explanatory instruments its design brief chose — a measured mechanism, a shared-
+dimension comparison, a chronology, an audited calculation, a bounded scenario, or original
+artwork — while the verbatim original/translated/bilingual prose stays one click away behind `原文`
+and `查看原文 ↗`. The constant runtime script is pinned by
 a SHA-256 CSP hash (`--no-js` renders the same page with controls disabled). Assets are inlined as
 `data:` URIs (1.5 MiB single-doc / 6 MiB book / 512 KiB image budgets) unless `--external-assets`
 copies them beside the HTML.
@@ -550,12 +619,13 @@ Reviewed-reading codes: `EVIDENCE_SOURCE_MISMATCH`, `TEMPORAL_EVIDENCE_CONFLICT`
 1. **Language fulfilled 100%.** `deepread inspect <doc.md>` shows `translation.coveragePct: 100`
    and `staleBlocks: 0`; the HTML carries `<html lang="zh-CN">` (or the requested tag) and
    `data-lang-mode="translated"`. 目标语言 100% 完成，无过期块。
-2. **Full-information, zero wall-of-text canvas.** Zero two-column `指标|数值` / `项目|事实` dumps,
-   zero prose-in-a-box `Card` wrappers, zero thin 3-card summaries that drop reporting details;
-   the article flows Act-by-Act combining pill-tagged scannable `ListItem` points, verbatim `Quote`s,
-   original `Image("assets/...", ...)` charts/artwork, causal `Svg`, honest `Chart`, multi-subject
-   `Table`, `Timeline`, and bounded reactive islands (each in its own `Source` statement).
-   全信息量且零文字墙：既有高密结构化要点、原声金句与原刊图表，又有因果图/对比表/交互推演，无两列废表与纯文字套壳框。
+2. **Designed, not templated.** A flagship chapter has a valid `.deepread/design-brief.json`
+   (seven decisions), its signature binds live claims, its theme passes WCAG AA, and
+   `deepread design-context --book <book-dir>` reports **no** cross-chapter spine or skeleton
+   collision. Zero repeated composite module recipes (`MONOTONE_VIEW`), zero two-column
+   `指标|数值` dumps, zero prose-in-a-box `Card` wrappers, zero thin 3-card summaries.
+   旗舰章具备有效设计简报、签名绑定真实 claim、主题通过对比度检查，整书无跨章撞形；无重复模块配方、
+   无两列废表、无正文套壳框、无薄摘要。
 3. **Every figure verified.** Each number, year, unit, entity, and qualifier was re-checked
    against `deepread inspect --heading` / `deepread blocks`; localized terms are complete
    (`黑粉（black mass）`, never `黑 mass`). 所有数字、年份、单位、主体与专有名词均已逐字核对。

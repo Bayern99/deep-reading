@@ -107,6 +107,9 @@ type ValidatedModule struct {
 	Section   markdown.Section
 	ShortCode string
 	Sections  []ValidatedSourceRef
+	// Skeleton is the module's ordered structural medium fingerprint. It is the
+	// monotony guardrail's unit and the cross-chapter collision fingerprint.
+	Skeleton string
 }
 
 // ValidationResult captures the verified statements, stamped sources, and module list.
@@ -441,6 +444,7 @@ func validateCanvasRoot(root *openuilang.Element, stmts []string, resolver *sour
 			if err != nil {
 				return err
 			}
+			module.Skeleton = SkeletonKey(ModuleSkeleton(element))
 			sourceModules = append(sourceModules, sourceModule{module: module, element: element})
 		}
 		return nil
@@ -1030,6 +1034,33 @@ func validateMonotoneView(sources []sourceModule) error {
 	}
 	if (dominant == "Table" || dominant == "Text") && maxCount*3 > 2*len(sources) {
 		return &ValidationError{Code: "MONOTONE_VIEW", Statement: "root", Message: fmt.Sprintf("%d of %d Source blocks are dominated by %s", maxCount, len(sources), dominant), Hint: "Diversify with a grounded mechanism, chart, timeline, comparison, or interactive scenario; do not repeat the same figures."}
+	}
+	// A repeated recipe (for example three identical List+Quote modules) is
+	// monotony even when no single medium dominates the category ranking.
+	// Repeated charts or tables stay legal: small multiples of one measured
+	// medium are a reading device, not a copied page skeleton. Every other
+	// skeleton repeated three times is a template, not a design decision.
+	skeletonCounts := map[string]int{}
+	skeletonOrder := []string{}
+	for _, source := range sources {
+		skeleton := source.module.Skeleton
+		if skeleton == "" {
+			continue
+		}
+		if skeletonCounts[skeleton] == 0 {
+			skeletonOrder = append(skeletonOrder, skeleton)
+		}
+		skeletonCounts[skeleton]++
+	}
+	for _, skeleton := range skeletonOrder {
+		count := skeletonCounts[skeleton]
+		if count < 3 {
+			continue
+		}
+		if !compositeSkeleton(skeleton) && (skeleton == "Chart" || skeleton == "Table") {
+			continue
+		}
+		return &ValidationError{Code: "MONOTONE_VIEW", Statement: "root", Message: fmt.Sprintf("%d of %d Source blocks repeat the same module skeleton %s", count, len(sources), strings.ReplaceAll(skeleton, "+", " + ")), Hint: "Do not reuse one module recipe across the chapter; design each stretch for its own argument and give the signature graphic its own structure."}
 	}
 	return nil
 }
