@@ -23,8 +23,6 @@ import (
 	"deepread/internal/view"
 )
 
-const cliVersion = "0.4.0"
-
 const usageText = `deepread — prose-preserving deep reading for Markdown articles and EPUB books.
 deepread — 为一篇 Markdown 文章或一本 EPUB 电子书生成原文保真的深读页。
 
@@ -192,7 +190,7 @@ func execute(stdin io.Reader, argv []string, stdout io.Writer) error {
 		fmt.Fprint(stdout, usageText)
 		return nil
 	case "version", "--version", "-v":
-		fmt.Fprintln(stdout, "deepread "+cliVersion)
+		fmt.Fprintln(stdout, "deepread "+export.Version())
 		return nil
 	}
 

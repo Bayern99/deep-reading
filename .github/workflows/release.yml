@@ -32,10 +32,13 @@ jobs:
           go test -race -count=1 ./...
           python3 scripts/check_distribution.py
 
-      - name: Build static binaries and checksums
+      - name: Build static binaries, source archive, and checksums
         run: |
-          make cross-build
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          make cross-build VERSION="${VERSION}" COMMIT="${GITHUB_SHA}"
           cp SKILL.md dist/SKILL.md
+          python3 scripts/package_release.py --output "dist/deepread-${VERSION}-source.zip"
           (
             cd dist
             sha256sum \
@@ -43,19 +46,34 @@ jobs:
               deepread-linux-amd64 \
               deepread-linux-arm64 \
               deepread-windows-amd64.exe \
-              SKILL.md > SHA256SUMS.txt
+              SKILL.md \
+              "deepread-${VERSION}-source.zip" > SHA256SUMS.txt
           )
 
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" \
-            dist/deepread-darwin-arm64 \
-            dist/deepread-linux-amd64 \
-            dist/deepread-linux-arm64 \
-            dist/deepread-windows-amd64.exe \
-            dist/SKILL.md \
-            dist/SHA256SUMS.txt \
-            --title "deepread ${GITHUB_REF_NAME}" \
-            --generate-notes
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          create_args=(
+            "${GITHUB_REF_NAME}"
+            dist/deepread-darwin-arm64
+            dist/deepread-linux-amd64
+            dist/deepread-linux-arm64
+            dist/deepread-windows-amd64.exe
+            dist/SKILL.md
+            "dist/deepread-${VERSION}-source.zip"
+            dist/SHA256SUMS.txt
+            --title "deepread ${GITHUB_REF_NAME}"
+          )
+          notes_file="docs/releases/${GITHUB_REF_NAME}.md"
+          if [[ -f "${notes_file}" ]]; then
+            create_args+=(--notes-file "${notes_file}")
+          else
+            create_args+=(--generate-notes)
+          fi
+          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+            create_args+=(--prerelease)
+          fi
+          gh release create "${create_args[@]}"

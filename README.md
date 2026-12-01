@@ -4,7 +4,7 @@
 
 A headless, single-binary Go deep-reading engine and agent skill for Markdown and EPUB long-form texts. Designed to be installed and operated directly by AI agents (cloud computers, Muse, group bots, Claude Code, Codex, Pi, Antigravity) to deliver **one** offline HTML reader: a **full-information structured reading canvas** (`dual` default — zero dense walls of prose while preserving ~95%+ of facts, actors, quotes, original charts, causal SVGs, interactive sliders/toggles, tables, and timelines) paired with the immutable verbatim prose + parallel translation layer (`中文 / EN / 双语`), plus optional `--face inline` (paragraph-interleaved prose) and `--face hybrid` (masthead hero + paragraph-interleaved prose), with one-way `Mark Go Go` v3 compatibility.
 
-> Built as a clean-slate pure-Go rewrite (`v0.2.0`), replacing an earlier retired Python prototype; `v0.3.0` adds the translation layer, the canvas profile, and multi-chapter book export; `v0.4.0` adds the formal delivery gate, `deepread verify`, and run provenance.
+> Built as a clean-slate pure-Go rewrite (`v0.2.0`), replacing an earlier retired Python prototype; `v0.3.0` adds the translation layer, the canvas profile, and multi-chapter book export; [`v0.4.0-rc.1`](docs/releases/v0.4.0-rc.1.md) is the first release candidate for reviewed reading, the editorial studio, the formal delivery gate, `deepread verify`, and run provenance. GitHub `latest` stays on the last stable tag until `v0.4.0`.
 
 ---
 
@@ -57,7 +57,7 @@ Pick the **first** available path below.
 
 #### Path A — Direct Download from Public GitHub Release (Preferred, No Go or `gh` Auth Required)
 
-Download the latest release binary, `SKILL.md`, and `SHA256SUMS.txt` directly via `curl` (or `gh release download` if preferred):
+Download the latest **stable** release binary, `SKILL.md`, and `SHA256SUMS.txt` directly via `curl` (or `gh release download` if preferred). For the current Release Candidate, replace `releases/latest/download` with `releases/download/v0.4.0-rc.1` and see [the RC notes](docs/releases/v0.4.0-rc.1.md):
 
 ```bash
 ASSET="deepread-linux-amd64" # Replace using the platform table above

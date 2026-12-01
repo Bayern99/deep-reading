@@ -23,6 +23,16 @@ import (
 	"deepread/internal/ingest"
 )
 
+// BuildVersion is the release identity recorded in CLI --version and
+// run-provenance.json. `make build` / `make cross-build` overwrite it from
+// the VERSION file via -ldflags; tests and ad-hoc `go test` keep this
+// compiled-in default so they never record a Go pseudo-version.
+var BuildVersion = "0.4.0-rc.1"
+
+// BuildCommit is the git revision injected at link time. An empty value
+// falls back to vcs.revision from runtime/debug.ReadBuildInfo.
+var BuildCommit string
+
 // ProvenanceSchemaVersion is the run-provenance contract version.
 const ProvenanceSchemaVersion = 1
 
@@ -119,20 +129,42 @@ func ReadProvenance(path string) (RunProvenance, error) {
 	return provenance, nil
 }
 
-// binaryInfo reads the module build info with a deterministic fallback so an
-// untagged local build never records a timestamp or an environment path.
+// Version reports the release version for CLI --version and provenance.
+func Version() string {
+	v, _ := binaryInfo()
+	return v
+}
+
+// Commit reports the git revision recorded in run provenance.
+func Commit() string {
+	_, c := binaryInfo()
+	return c
+}
+
+// binaryInfo prefers -ldflags injections, then Go module build info, then
+// "dev". An untagged local build never records a timestamp or an environment
+// path; a release binary never records a Go pseudo-version such as v0.3.1-0…
 func binaryInfo() (version, commit string) {
-	version, commit = "dev", ""
+	version = strings.TrimSpace(BuildVersion)
+	commit = strings.TrimSpace(BuildCommit)
+	if version == "" {
+		version = "dev"
+	}
 	info, ok := debug.ReadBuildInfo()
 	if !ok || info == nil {
 		return version, commit
 	}
-	if candidate := strings.TrimSpace(info.Main.Version); candidate != "" && candidate != "(devel)" {
-		version = candidate
+	if version == "dev" {
+		if candidate := strings.TrimSpace(info.Main.Version); candidate != "" && candidate != "(devel)" {
+			version = candidate
+		}
 	}
-	for _, setting := range info.Settings {
-		if setting.Key == "vcs.revision" {
-			commit = strings.TrimSpace(setting.Value)
+	if commit == "" {
+		for _, setting := range info.Settings {
+			if setting.Key == "vcs.revision" {
+				commit = strings.TrimSpace(setting.Value)
+				break
+			}
 		}
 	}
 	return version, commit

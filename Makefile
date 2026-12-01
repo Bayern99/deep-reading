@@ -1,6 +1,8 @@
 .PHONY: build test race vet check cross-build browser-self-check browser
 
-LDFLAGS ?= -s -w
+VERSION ?= $(shell cat VERSION)
+COMMIT  ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
+LDFLAGS ?= -s -w -X deepread/internal/export.BuildVersion=$(VERSION) -X deepread/internal/export.BuildCommit=$(COMMIT)
 
 build:
 	CGO_ENABLED=0 go build -trimpath -ldflags "$(LDFLAGS)" -o dist/deepread ./cmd/deepread

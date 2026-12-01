@@ -535,7 +535,7 @@ func TestCLIFlagOrderAndHelp(t *testing.T) {
 			t.Fatalf("help text does not document %q", command)
 		}
 	}
-	if version := strings.TrimSpace(mustRun(t, "", "--version")); version != "deepread "+cliVersion {
+	if version := strings.TrimSpace(mustRun(t, "", "--version")); version != "deepread "+export.Version() {
 		t.Fatalf("unexpected version output: %q", version)
 	}
 	if out := mustRun(t, "", "catalog", "--help"); !strings.Contains(out, "Exit codes") {

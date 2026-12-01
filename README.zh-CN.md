@@ -4,7 +4,7 @@
 
 一套无头、纯 Go 单二进制的长文深读能力层与 Agent 技能，面向 Markdown 与 EPUB 长文。专为由 AI Agent（云电脑、Muse、群机器人、Claude Code、Codex、Pi、Antigravity 等）自主安装与调用而设计：交付**一份**离线 HTML 阅读器——正面默认是**去文字墙、全信息量结构化精读画布**（`dual` 默认，保留约 95%+ 原文事实、人物案例、原声金句与原刊图表，结合胶囊标签要点、因果 SVG、可交互滑块/切换、对比表与时间线），背面是逐字节不可变的完整原文与并行翻译层（`中文 / EN / 双语` 一键切换，每幕支持 `查看原文 ↗` / `预览`）；同时提供 `--face inline`（段落级交错互动长文）与 `--face hybrid`（篇首导览画布 + 段落级伴读），保持与 `Mark Go Go` v3 磁盘格式的单向兼容。
 
-> 本仓库自 `v0.2.0` 起采用全新的纯 Go 架构实现，取代早期已退役的 Python 原型；`v0.3.0` 增加翻译层、canvas 画布与整书单文件导出；`v0.4.0` 增加正式导出严格门禁、`deepread verify` 整书终检与运行溯源。
+> 本仓库自 `v0.2.0` 起采用全新的纯 Go 架构实现，取代早期已退役的 Python 原型；`v0.3.0` 增加翻译层、canvas 画布与整书单文件导出；[`v0.4.0-rc.1`](docs/releases/v0.4.0-rc.1.md) 是审读记录、编辑工作室、正式导出门禁、`deepread verify` 与运行溯源的首个 Release Candidate。GitHub 的 `latest` 在 `v0.4.0` 正式发布前仍指向最近的稳定版。
 
 ---
 
@@ -57,7 +57,7 @@ command -v deepread && deepread catalog >/dev/null 2>&1 && echo "ALREADY_INSTALL
 
 #### 路径 A — 直接从公开 GitHub Release 下载（推荐，无需 Go 或 `gh` 登录）
 
-直接使用 `curl` 下载最新 Release 的二进制、`SKILL.md` 与 `SHA256SUMS.txt`：
+直接使用 `curl` 下载最新**稳定版** Release 的二进制、`SKILL.md` 与 `SHA256SUMS.txt`。若要安装当前 Release Candidate，把 `releases/latest/download` 换成 `releases/download/v0.4.0-rc.1`，并阅读 [RC 发行说明](docs/releases/v0.4.0-rc.1.md)：
 
 ```bash
 ASSET="deepread-linux-amd64" # 按上表替换为当前平台产物名
@@ -171,6 +171,7 @@ deepread translate <doc.md> --lang <bcp47> --input <file|-> [--mode translated|b
 deepread note add  <doc.md> (--node <stmt> [--source <srcId>] | --heading <h>) --text "<note>" [--rev <r>] [--msg-id <id>]
 deepread patch     <doc.md> --replace <stmt> --expect-hash <sha256> --statements <file|-> [--resolve-note <id>]
 deepread export    <doc.md> -o <out.html> [--compat-upstream] # 或：<doc1.md> <doc2.md> … / --book <dir> --chapters <spec>
+deepread export    --review-sheet <book-dir> -o <review-sheet.html>  # 或 --book <dir> --review-sheet
 deepread verify    <out.html> [--json] [--book <book-dir>|--doc <doc.md>]... [--provenance <path>]
 deepread review    status|validate|compile <doc.md> [--lang <bcp47>] [--require-approved] [--no-citations]
 deepread review    revise <doc.md> --patch-file <file|-> [--dry-run] [--msg-id <id>] [--note <noteId>] [--expected-sha256 <hash>]

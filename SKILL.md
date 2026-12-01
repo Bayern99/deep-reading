@@ -505,8 +505,9 @@ deepread export --book books/example --chapters 1,2 -o example.html
 
 Flags: `--out`/`-o` (required), `--title`, `--face dual|inline|hybrid|genui|read|margin`,
 `--lang auto|original|<bcp47>`, `--mode auto|original|translated|bilingual`, `--no-js`,
-`--allow-partial-translation`, `--external-assets`, `--max-bytes <n>`, `--max-image-bytes <n>`,
-`--all-chapters`, `--scope <scope>`, `--allow-stale-clean`, and `--compat-upstream`.
+`--disable-art`, `--allow-partial-translation`, `--external-assets`, `--max-bytes <n>`,
+`--max-image-bytes <n>`, `--all-chapters`, `--scope <scope>`, `--allow-stale-clean`, and
+`--compat-upstream`.
 `--chapters` accepts `1,3,5-7`, a stable ID, a slug, a title, or `all`, and may be repeated.
 For more than 5 content chapters, export requires a confirmed reading plan unless one of those
 explicit scope overrides is present. A missing/stale `cleanRulesVersion` on a large book exits `3`
