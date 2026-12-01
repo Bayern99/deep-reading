@@ -23,6 +23,7 @@ import (
 	"deepread/internal/ingest"
 	"deepread/internal/markdown"
 	"deepread/internal/openuilang"
+	"deepread/internal/review"
 	"deepread/internal/view"
 
 	xhtml "golang.org/x/net/html"
@@ -59,6 +60,14 @@ type exportChapter struct {
 	review    *reviewGate
 	brief     *design.Brief
 	theme     *design.Theme
+	// readerQuestion is the flagship chapter's primary reader question, taken
+	// from its design brief so the book entrance states what the piece answers.
+	readerQuestion string
+	// signatureKind names the flagship chapter's signature graphic for the
+	// Issue Map badge.
+	signatureKind string
+	// layoutIndex caches the compiled layout module placement map for rendering.
+	layoutIndex map[string]layoutPlacement
 }
 
 const MultiChapterPlanThreshold = 5
@@ -665,6 +674,13 @@ func prepareExportChapter(bookRoot *os.Root, relDocPath, docPath string, index i
 	if hasBrief {
 		chapter.brief = &brief
 		chapter.theme = design.ThemeFor(brief)
+		chapter.signatureKind = strings.TrimSpace(brief.Signature.Kind)
+		for _, question := range brief.ReaderQuestions {
+			if trimmed := strings.TrimSpace(question); trimmed != "" {
+				chapter.readerQuestion = trimmed
+				break
+			}
+		}
 	}
 
 	if mode == bundle.ReadModeTranslated || mode == bundle.ReadModeBilingual {
@@ -689,7 +705,7 @@ func prepareExportChapter(bookRoot *os.Root, relDocPath, docPath string, index i
 		if err != nil {
 			return nil, fmt.Errorf("read GenUI view: %w", err)
 		}
-		validated, err := validateExportView(docPath, snap, parsed, opts, targetLang, mode)
+		validated, err := validateExportView(docPath, snap, parsed, opts, targetLang, mode, len(chapter.layoutBlocks()) > 0)
 		if err != nil {
 			return nil, err
 		}
@@ -751,7 +767,7 @@ func prepareExportChapter(bookRoot *os.Root, relDocPath, docPath string, index i
 // validateExportView selects the validation scope of a formal delivery. Only an
 // explicit --compat-upstream export may fall back to the structural upstream
 // entry point; the default is the publication gate.
-func validateExportView(docPath string, snap bundle.DocSnapshot, parsed *view.ParsedView, opts ExportOptions, targetLang, mode string) (view.ValidationResult, error) {
+func validateExportView(docPath string, snap bundle.DocSnapshot, parsed *view.ParsedView, opts ExportOptions, targetLang, mode string, layoutAware bool) (view.ValidationResult, error) {
 	if opts.CompatUpstream {
 		validated, err := view.ValidateForExport(docPath, snap.DocBytes, parsed.Statements, parsed.Envelope.Sources, snap.Manifest.Profile)
 		if err != nil {
@@ -759,7 +775,7 @@ func validateExportView(docPath string, snap bundle.DocSnapshot, parsed *view.Pa
 		}
 		return validated, nil
 	}
-	validated, err := view.ValidateForDelivery(docPath, snap.DocBytes, parsed.Statements, parsed.Envelope.Sources, snap.Manifest.Profile, targetLang, mode)
+	validated, err := view.ValidateForDeliveryWithOptions(docPath, snap.DocBytes, parsed.Statements, parsed.Envelope.Sources, snap.Manifest.Profile, targetLang, mode, layoutAware)
 	if err != nil {
 		var multi *view.ValidationErrors
 		if errors.As(err, &multi) && len(multi.Errors) > 0 {
@@ -812,8 +828,12 @@ func renderExportDocument(chapters []*exportChapter, input docPathsWithTitle, ou
 	for _, chapter := range chapters {
 		totalModules += len(chapter.validated.Modules)
 	}
+	// The reader frame (navigation bar, TOC, face and language controls) is the
+	// book's first element: it must stay in view above the book header and the
+	// Issue Map, exactly as a sticky navigation bar is expected to behave.
+	readerChrome := renderReaderChrome(chapters, face, totalModules)
+	issueMap := renderIssueMap(chapters, chapters[0].mode)
 	var body strings.Builder
-	body.WriteString(renderReaderChrome(chapters, face, totalModules))
 	chapterInfo := make([]ChapterExportInfo, 0, len(chapters))
 	for _, chapter := range chapters {
 		moduleCount += len(chapter.validated.Modules)
@@ -910,7 +930,7 @@ func renderExportDocument(chapters []*exportChapter, input docPathsWithTitle, ou
 	if err := write("<!doctype html>\n<html lang=\"" + html.EscapeString(lang) + "\" data-lang-mode=\"" + html.EscapeString(chapters[0].mode) + "\" data-face=\"" + html.EscapeString(face) + "\" data-face-mode=\"" + html.EscapeString(face) + "\" data-active-chapter=\"" + chapters[0].prefix + "\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<meta http-equiv=\"Content-Security-Policy\" content=\"" + csp + "\">\n" + provenanceMetaTag(provenance) + "\n<title>" + html.EscapeString(title) + "</title>\n<style>" + documentCSS + chapterThemeCSS(chapters) + "</style>\n</head>\n<body>\n"); err != nil {
 		return ExportResult{}, err
 	}
-	if err := write(`<main class="dr-document"><header class="dr-book-header"><h1>` + html.EscapeString(title) + `</h1></header>` + bodyString + `</main>` + "\n"); err != nil {
+	if err := write(`<main class="dr-document">` + readerChrome + `<header class="dr-book-header"><h1>` + html.EscapeString(title) + `</h1></header>` + issueMap + bodyString + `</main>` + "\n"); err != nil {
 		return ExportResult{}, err
 	}
 	if runtimeEnabled {
@@ -1401,7 +1421,7 @@ func renderSourceElement(chapter *exportChapter, source *openuilang.Element, mod
 		}
 		content = children
 	}
-	return renderDualModule(chapter, module, content, popoverSeq), nil
+	return renderDualModule(chapter, module, content, popoverSeq, layoutChromeFor(chapter, source.StatementID)), nil
 }
 
 func renderChapterGenUI(chapter *exportChapter, opts ExportOptions) (string, int, []string, error) {
@@ -1415,6 +1435,10 @@ func renderChapterGenUI(chapter *exportChapter, opts ExportOptions) (string, int
 	renderer := &genuiRenderer{images: chapter.images, session: chapter.session, disableControls: opts.NoJS, popoverSeq: &popoverSeq, popoverPrefix: chapter.prefix}
 	renderer.sourceHandler = func(source *openuilang.Element) (string, error) {
 		return renderSourceElement(chapter, source, moduleByStatement, opts, &islands, &warnings, &popoverSeq)
+	}
+	if len(chapter.layoutBlocks()) > 0 {
+		rendered, err := renderChapterLayout(chapter, renderer, moduleByStatement, opts, &islands, &warnings, &popoverSeq)
+		return rendered, islands, warnings, err
 	}
 	rendered, err := renderer.renderNode(chapter.root, false)
 	return rendered, islands, warnings, err
@@ -1713,39 +1737,104 @@ func reactiveSource(source *openuilang.Element) bool {
 	return reactive
 }
 
-func renderDualModule(chapter *exportChapter, module view.ValidatedModule, content string, popoverSeq *int) string {
+// renderDualModule wraps one compiled v3 module in the reader's module frame.
+// The chrome decides how much frame that is (ADR 0008 D6): `card` keeps the
+// legacy footer with its labelled source chips, while `minimal`/`frameless`
+// drop the heavy footer and attach a compact provenance trail directly to the
+// block, with the shortcode behind a keyboard-accessible disclosure.
+func renderDualModule(chapter *exportChapter, module view.ValidatedModule, content string, popoverSeq *int, chrome string) string {
 	revision := chapter.snap.Manifest.Revision
 	if revision < 1 {
 		revision = 1
 	}
 	shortCode := fmt.Sprintf("%s·%s@r%d", chapter.snap.Manifest.BundleID, module.Statement, revision)
 	moduleAnchor := chapter.prefix + "-g-" + safeAnchorToken(module.Statement)
+	if chrome == "" {
+		chrome = review.DefaultChrome
+	}
 	var out strings.Builder
-	out.WriteString(`<section id="` + moduleAnchor + `" class="dr-module">`)
+	// Legacy card chrome keeps the exact pre-#36 markup so an existing bundle,
+	// its review sheet, and the harness fixtures read byte-identically; the
+	// lightweight chrome is an explicit opt-in and names itself in the DOM.
+	switch chrome {
+	case review.ChromeMinimal:
+		out.WriteString(`<section id="` + moduleAnchor + `" class="dr-module dr-chrome-minimal" data-chrome="minimal">`)
+	case review.ChromeFrameless:
+		out.WriteString(`<section id="` + moduleAnchor + `" class="dr-module dr-chrome-frameless" data-chrome="frameless">`)
+	default:
+		out.WriteString(`<section id="` + moduleAnchor + `" class="dr-module">`)
+	}
+	if chrome == review.ChromeCard {
+		out.WriteString(content)
+		out.WriteString(renderModuleFooter(chapter, module, shortCode, moduleAnchor, popoverSeq, false))
+		out.WriteString(`</section>` + "\n")
+		return out.String()
+	}
+	// Lightweight chrome: the provenance trail sits on the block itself and the
+	// shortcode lives behind a disclosure, so nothing heavy frames the reading.
 	out.WriteString(content)
-	out.WriteString(`<footer class="dr-module-footer"><div class="dr-source-chips">`)
+	out.WriteString(renderModuleFooter(chapter, module, shortCode, moduleAnchor, popoverSeq, true))
+	out.WriteString(`</section>` + "\n")
+	return out.String()
+}
+
+// renderModuleFooter renders the citation back-links and the feedback shortcode.
+// compact selects the lightweight inline trail used by minimal/frameless
+// chrome: the same targets, in the same order, with the same jump and preview
+// contracts, just without the card footer bar.
+func renderModuleFooter(chapter *exportChapter, module view.ValidatedModule, shortCode, moduleAnchor string, popoverSeq *int, compact bool) string {
+	var out strings.Builder
+	if compact {
+		out.WriteString(`<p class="dr-citations" data-citations>`)
+	} else {
+		out.WriteString(`<footer class="dr-module-footer"><div class="dr-source-chips">`)
+	}
+	chips := 0
 	for _, source := range module.Sections {
 		targets := chapterCitationTargets(chapter, module.Statement, source)
 		for i, target := range targets {
+			chips++
 			popoverID := nextChapterPopoverID(chapter.prefix, popoverSeq)
 			preview := `<span class="dr-preview-text">` + html.EscapeString(target.excerpt) + `</span>`
 			if target.translatedExcerpt != "" {
 				preview = `<span class="dr-preview-text dr-translated" lang="` + html.EscapeString(chapter.lang) + `">` + html.EscapeString(target.translatedExcerpt) + `</span><span class="dr-preview-text dr-orig" lang="` + html.EscapeString(chapterSourceLang(chapter)) + `">` + html.EscapeString(target.excerpt) + `</span>`
 			}
 			label, previewLabel := "查看原文 ↗", "预览原文"
+			mark := "§1"
 			if len(targets) > 1 {
 				label = fmt.Sprintf("查看原文 %d ↗", i+1)
 				previewLabel = fmt.Sprintf("预览第 %d 段", i+1)
+				mark = fmt.Sprintf("§%d", i+1)
 			}
 			logical := ""
 			if target.blockID != "" {
 				logical = ` data-jump-block="` + target.blockID + `" data-jump-chapter="` + chapter.prefix + `"`
 			}
+			if compact {
+				out.WriteString(`<span class="dr-source-chip-wrap" data-citation-block="` + target.blockID + `"><a class="dr-source-chip dr-source-mark" href="#` + target.domID + `" data-jump-target="#` + target.domID + `"` + logical + ` data-origin="#` + moduleAnchor + `" aria-label="` + htmlAttr(label) + `"><span aria-hidden="true">` + mark + `</span></a><button type="button" class="dr-preview-button dr-source-mark-preview" popovertarget="` + popoverID + `" aria-label="` + htmlAttr(previewLabel) + `"><span aria-hidden="true">⋯</span></button><span class="dr-source-popover" popover id="` + popoverID + `">` + preview + `</span></span>`)
+				continue
+			}
 			out.WriteString(`<span class="dr-source-chip-wrap" data-citation-block="` + target.blockID + `"><a class="dr-source-chip" href="#` + target.domID + `" data-jump-target="#` + target.domID + `"` + logical + ` data-origin="#` + moduleAnchor + `">` + label + `</a><button type="button" class="dr-preview-button" popovertarget="` + popoverID + `" aria-label="` + previewLabel + `">预览</button><span class="dr-source-popover" popover id="` + popoverID + `">` + preview + `</span></span>`)
 		}
 	}
-	out.WriteString(`</div><details class="dr-feedback"><summary>反馈码</summary><button type="button" data-copy-code="` + html.EscapeString(shortCode) + `"><code class="dr-shortcode">` + html.EscapeString(shortCode) + `</code><span class="dr-copy-status" data-copy-status aria-live="polite"></span></button></details></footer></section>` + "\n")
+	if compact {
+		if chips == 0 {
+			return ""
+		}
+		out.WriteString(`</p>`)
+		out.WriteString(renderCompactFeedback(shortCode))
+		return out.String()
+	}
+	out.WriteString(`</div><details class="dr-feedback"><summary>反馈码</summary><button type="button" data-copy-code="` + html.EscapeString(shortCode) + `"><code class="dr-shortcode">` + html.EscapeString(shortCode) + `</code><span class="dr-copy-status" data-copy-status aria-live="polite"></span></button></details></footer>`)
 	return out.String()
+}
+
+// renderCompactFeedback keeps the feedback shortcode reachable and copyable in
+// lightweight chrome without a footer bar. The disclosure summary is a real
+// focusable control (44px touch target) and the shortcode stays out of the
+// reader's way until asked for.
+func renderCompactFeedback(shortCode string) string {
+	return `<details class="dr-feedback dr-feedback-compact"><summary aria-label="模块反馈码"><span aria-hidden="true">⋯</span></summary><button type="button" data-copy-code="` + html.EscapeString(shortCode) + `"><code class="dr-shortcode">` + html.EscapeString(shortCode) + `</code><span class="dr-copy-status" data-copy-status aria-live="polite"></span></button></details>`
 }
 
 func chapterSourceLang(chapter *exportChapter) string {

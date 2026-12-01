@@ -256,6 +256,26 @@ deepread export --book books/example --review-sheet -o review-sheet.html
 
 `.deepread/review-record.json` 最多记录 **三轮**仅呈现层的 `visualReviews[]`（`round`、`verdict`、`presentationDigest`）；第四轮会被拒绝（`VISUAL_REVIEW_ROUNDS_EXCEEDED`）。修改主题或 `artDirection` 只移动**呈现摘要**——已审阅的事实（`semanticDigest`）保持逐字节不变——但正式交付仍需重新批准呈现（`STALE_PRESENTATION_REVIEW`）。
 
+### 版式原语容器、可选轻量外框与本期地图
+
+已审阅章节不再是一列同款卡片。`.deepread/review-record.json` 接受 `layout[]`，用五种**版式原语容器**组织区块，且只能引用已存在的 claim id：
+
+| 容器 | 读者体验 | 结构规则 |
+| --- | --- | --- |
+| `opener` | 开篇标题、导语、由 claim 绑定的衬线引言，可选首字下沉 | 需 `standfirst` 或 `pullQuote` |
+| `spread` | 整幅跨栏图版，承载签名图或大幅版面 | 至少一个 claim |
+| `margin` | 正文主栏 ＋ 旁注轨道（带年份的 claim 自动成为年表） | `claimIds` ＋ 非空 `aside` |
+| `split` | 宽屏双栏对照；360/390px 自动降级为顺序单栏 | 恰好 2 个非空 `panes` |
+| `steps` | 粘性视觉舞台 ＋ 递进步骤阶梯；`--no-js` 下整段顺序可读 | `stage` ＋ 至少 2 个 `steps` |
+
+版式**只影响呈现**：它进入呈现摘要，因此重排页面不会让事实审阅失效，而视觉评审仍记录它批准过的具体排布。非法容器以稳定的 `LAYOUT_*` 代码拒绝（未知 claim、重复放置、结构缺失）。每个容器单元编译为独立模块且只使用**上游既有原语**，因此 sidecar 仍是 100% 合法的 `Mark Go Go` v3 回退（`version: 3`、`openui-lang/1.0`、`markgogo.dev:genui/v3`、单一 `createSurface`）；版式画布只豁免「单列卡片堆」单调性规则。
+
+**可选轻量模块外框（D6）**：`chrome` 取 `card`（默认，旧包行为不变）、`minimal` 或 `frameless`。轻量模式去掉多余的卡片页头/页脚：来源锚点仍贴在区块上，以紧凑的 `§1` / `⋯` 控件呈现（44px 触控目标、可键盘访问），反馈短码收进折叠项——来源从不被隐藏，只是被弱化。
+
+**本期地图**：多章交付的开头是按栏目分组的整书入口。旗舰章显示自身强调色、确定性的内联 SVG 签名缩略图（零外部 URL）与首要读者问题；标准/仅原文章为紧凑条目。入口链接与目录同源（`data-chapter-link`），因此章节步进、深链、刷新、浏览器前进后退与 `--no-js` 导航仍然只有一套 `#21` 契约。
+
+以上全部在真实 Chrome 中按 360/390/768/1440px × 中文/EN/双语 × 开启/关闭脚本验证，零 defect；反例 `CX-36-01`/`CX-36-02` 锁定轻量外框与本期地图形态。
+
 ## 开发与验证
 
 ```bash
@@ -263,7 +283,7 @@ make check        # CGO_ENABLED=0 vet、单元测试、竞态检测与暂存分�
 make cross-build  # 构建 darwin/arm64、linux/amd64、linux/arm64、windows/amd64 静态二进制
 ```
 
-反例登记册（#21–#27）随 `go test ./...` 执行，基于纯原创合成夹具（`internal/testkit/`、`internal/export/counterexamples_test.go`）输出 `已确认 / 已复现 / 已通过` 报告。真实浏览器只是可选的开发/CI 工具，永不成为运行时依赖：
+反例登记册（#21–#36）随 `go test ./...` 执行，基于纯原创合成夹具（`internal/testkit/`、`internal/export/counterexamples_test.go`）输出 `已确认 / 已复现 / 已通过` 报告。真实浏览器只是可选的开发/CI 工具，永不成为运行时依赖：
 
 ```bash
 go test -run TestCounterexampleRegistry -v ./internal/export/       # 已确认 / 已复现 / 已通过

@@ -118,6 +118,12 @@ type Record struct {
 	// approves a chapter look, not a fact: it carries the presentation digest it
 	// observed and never touches the semantic digest.
 	VisualReviews []VisualReview `json:"visualReviews,omitempty"`
+	// Layout is the chapter's Studio layout expression: the ordered container
+	// primitives (opener, spread, margin, split, steps) that organize the
+	// claim-bound blocks and choose how much module chrome they carry. It is
+	// presentation only — it enters the presentation digest, references live
+	// claim ids, and can never introduce a fact (ADR 0008 §1, §6; #36).
+	Layout []LayoutBlock `json:"layout,omitempty"`
 }
 
 // Evidence binds one claim to one live source block, an optional byte range and

@@ -232,6 +232,66 @@ up to **three** independent presentation-only verdicts in `.deepread/review-reco
 `visualReviews[]` (`round`, `verdict`, `presentationDigest`); a fourth round is rejected
 (`VISUAL_REVIEW_ROUNDS_EXCEEDED`). A visual verdict approves a look, never a fact.
 
+### E. Layout containers, optional chrome, and the Issue Map / 版式容器、可选轻量外框与本期地图
+
+A reviewed chapter may organize its claim-bound blocks with five **Studio layout containers**
+(`layout[]` in `.deepread/review-record.json`). Every container references live claim ids only — it
+can never introduce a fact — and it enters the **presentation** digest, so rearranging a page never
+invalidates a reviewed claim while a visual review still records exactly which arrangement it saw.
+
+已审阅章节可用五种版式容器组织「按 claim 绑定」的区块；容器只能引用已有 claim id，且只影响呈现摘要
+（`presentationDigest`），因此改版式不会让事实审阅失效。
+
+| Container | Reader experience | Structural rule |
+| --- | --- | --- |
+| `opener` | chapter opening headline, standfirst/deck, evidence-bound pull-quote, optional drop cap | needs `standfirst` or `pullQuote`; `title`/`standfirst` may be expression ids |
+| `spread` | full-bleed editorial spread for a signature graphic, plate, or wide sequence | at least one claim; optional `caption` |
+| `margin` | main prose column plus a marginalia rail (dated claims become a life chronology) | `claimIds` (main) and a non-empty `aside` |
+| `split` | two-pane comparison side by side on wide screens | exactly 2 `panes`, each with at least one claim |
+| `steps` | sticky visual stage plus a progressive step ladder | `stage` plus at least 2 `steps` |
+
+```json
+"layout": [
+  {"id": "open", "kind": "opener", "chrome": "frameless", "title": "title:opener",
+   "standfirst": "standfirst:opener", "pullQuote": "c-voice", "dropCap": true},
+  {"id": "record", "kind": "margin", "chrome": "minimal", "asideTitle": "aside:chronology",
+   "claimIds": ["c-gap"], "aside": ["c-start", "c-retire", "c-ledger"]},
+  {"id": "ladder", "kind": "steps", "chrome": "minimal", "title": "steps:title",
+   "stage": ["c-turn"],
+   "steps": [{"marker": "01", "title": "step:1", "claimIds": ["c-baseline"]},
+             {"marker": "02", "title": "step:2", "claimIds": ["c-peak"]}]}
+]
+```
+
+**Optional module chrome (D6).** `chrome` is `card` (default, legacy frame), `minimal` (no card
+footer; a compact inline provenance trail) or `frameless` (no frame at all). Legacy `v3` bundles and
+non-flagship chapters keep `card`, so nothing changes for them. In lightweight chrome the source
+anchors stay on the block as compact, keyboard-reachable marks (`§1`, `⋯`, both ≥ 44px), and the
+feedback shortcode moves behind a disclosure — provenance is never hidden, only de-emphasized.
+
+`chrome` 取 `card`（默认，旧版外框）、`minimal`（去掉卡片页脚，改为紧贴区块的行内来源痕迹）或
+`frameless`（无外框）。旧 `v3` 包与非旗舰章保持 `card`；轻量模式下引用锚点仍贴在区块上，短码收进
+可键盘访问的折叠项，来源从不被隐藏。
+
+**Still 100% `Mark Go Go v3`.** Each container cell compiles to its own `Source`/`Col` module built
+from **existing upstream primitives** (dedicated v3 primitives do not exist), so the sidecar stays
+`version: 3`, `language: "openui-lang/1.0"`, `catalogId: "markgogo.dev:genui/v3"`, with a single
+`createSurface`, and passes the delivery gate unchanged. Layout-derived canvases are exempt from the
+single-column card-stack monotony rule only (`LAYOUT_*` codes validate the containers instead).
+
+每个容器单元都会编译成独立模块，且只使用 **上游 v3 已有原语**，因此 sidecar 仍是合法的 100% v3；
+版式画布只豁免「单列卡片堆」的单调性规则，改由 `LAYOUT_*` 校验容器本身。
+
+**Issue Map (`本期地图`).** A multi-chapter delivery opens with a section-grouped entrance: every
+`flagship` chapter shows its accent swatch, a deterministic inline-SVG signature thumbnail, and its
+primary `readerQuestions[0]`, while `standard` / `read_only` chapters stay compact tier entries. All
+entries are the same links the TOC uses (`data-chapter-link`), so chapter stepping, deep links,
+reload, browser history, and `--no-js` navigation keep one contract (`#21`).
+
+多章交付的入口升级为按栏目分组的「本期地图」：旗舰章显示自己的强调色、确定性的内联 SVG 签名缩略图与
+首要读者问题；标准/仅原文章为紧凑条目，链接与目录同源，`#21` 的导航、深链、刷新、前进后退与 `--no-js`
+行为完全不变。
+
 ---
 
 ## Single unified HTML (never five chapter files) / 单一 HTML 交付
@@ -562,6 +622,13 @@ to English), hand-typed wording that prints a figure contradicting the reviewed 
 A structured `meaning.value` may carry `unitLabels` keyed by language
 (`{"zh-CN": "百万合成信用单位"}`), so `{{value:<claim>}}` renders the reviewed unit in the delivered
 language instead of leaking an English unit into Chinese prose.
+
+`layout[]` (optional) is the chapter's Studio layout expression — `opener`, `spread`, `margin`,
+`split`, `steps` containers with an optional `chrome` — documented in section E above. `LAYOUT_*`
+codes (`LAYOUT_UNKNOWN_KIND`, `LAYOUT_INVALID_ID`, `LAYOUT_CHROME_UNKNOWN`, `LAYOUT_CLAIM_UNKNOWN`,
+`LAYOUT_CLAIM_DUPLICATE`, `LAYOUT_OPENER_INCOMPLETE`, `LAYOUT_SPREAD_EMPTY`, `LAYOUT_MARGIN_EMPTY`,
+`LAYOUT_SPLIT_INVALID`, `LAYOUT_STEPS_INCOMPLETE`) reject a container that references an unknown
+claim, places one claim twice, or lacks the structure its primitive needs.
 
 `requires[]` is never optional prose: the compiler emits it as a visible node immediately beside the
 claim, so a reader can never see the figure without the qualification. Formal `export`/`verify`

@@ -92,6 +92,7 @@ func Commit(docPath string, opts CommitOptions) (CommitResult, error) {
 		Now:            opts.Now,
 		FormalDelivery: true,
 		TargetLang:     compiled.Lang,
+		LayoutAware:    len(record.Layout) > 0,
 	})
 	if err != nil {
 		return CommitResult{}, err

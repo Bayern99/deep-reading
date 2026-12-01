@@ -25,12 +25,16 @@ const (
 	RoleIndicatorTable = "indicator_table"
 )
 
-// Block is one synthetic Markdown block. Kind is "h1", "h2", "p", or "table".
+// Block is one synthetic Markdown block. Kind is "h1", "h2", "p", "table", or
+// "image" (EN is then the chapter-relative asset path and Alt/AltZH carry the
+// accessible description).
 type Block struct {
-	Kind string
-	EN   string
-	ZH   string     // optional curated zh-CN rendering (mini fixtures)
-	Rows [][]string // table rows; Rows[0] is the header row.
+	Kind  string
+	EN    string
+	ZH    string     // optional curated zh-CN rendering (mini fixtures)
+	Rows  [][]string // table rows; Rows[0] is the header row.
+	Alt   string     // image blocks: the accessible description
+	AltZH string     // image blocks: the curated zh-CN description
 }
 
 // Module is one synthetic GenUI Source module. Children is the openui-lang
@@ -234,6 +238,8 @@ func renderMarkdown(spec ChapterSpec) string {
 			out.WriteString("# " + block.EN + "\n\n")
 		case "h2":
 			out.WriteString("## " + block.EN + "\n\n")
+		case "image":
+			out.WriteString("![" + block.Alt + "](" + block.EN + ")\n\n")
 		case "table":
 			for rowIndex, row := range block.Rows {
 				out.WriteString("| " + strings.Join(row, " | ") + " |\n")
@@ -356,6 +362,12 @@ func writeLegacyView(docPath, statements string, sources map[string]view.SourceR
 func blockOverrides(spec ChapterSpec) map[string]string {
 	overrides := map[string]string{}
 	for _, block := range spec.Blocks {
+		if block.Kind == "image" {
+			if block.AltZH != "" {
+				overrides[bundle.NormalizeBlockText(block.Alt)] = block.AltZH
+			}
+			continue
+		}
 		if block.ZH != "" {
 			overrides[bundle.NormalizeBlockText(block.EN)] = block.ZH
 		}

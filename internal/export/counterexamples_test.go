@@ -1547,6 +1547,58 @@ func counterexamples(t *testing.T, book *synthBook) []testkit.Counterexample {
 				}, nil
 			},
 		},
+		{
+			ID: "CX-36-01", Issue: "#36", Class: "editorial-design",
+			Trigger:  "deliver a reviewed flagship chapter whose layout blocks opt into frameless/minimal chrome",
+			Expected: "each claim-bound block carries the lightweight chrome it declared instead of the identical heavy card footer",
+			Run: func() (testkit.Outcome, error) {
+				isolated := exportBook(t, buildLayoutArchetypeBook(t), map[string]variantSpec{
+					variantTranslated: {mode: bundle.ReadModeTranslated},
+				})
+				prefix := isolated.prefix(t, profileArchetypeSlug)
+				chapter, found := isolated.chapter(variantTranslated, prefix)
+				if !found {
+					return testkit.Outcome{}, fmt.Errorf("no profile chapter %s in translated export", prefix)
+				}
+				frameless := strings.Count(chapter, `data-chrome="frameless"`)
+				heavyFooters := strings.Count(chapter, `class="dr-module-footer"`)
+				compactTrails := strings.Count(chapter, `class="dr-citations"`)
+				passing := frameless >= 2 && heavyFooters == 0 && compactTrails >= 2
+				return testkit.Outcome{
+					Reproduced: !passing,
+					Passing:    passing,
+					Detail:     fmt.Sprintf("frameless blocks=%d, heavy card footers=%d, inline citation trails=%d", frameless, heavyFooters, compactTrails),
+				}, nil
+			},
+		},
+		{
+			ID: "CX-36-02", Issue: "#36", Class: "editorial-design",
+			Trigger:  "open a multi-chapter book whose entrance lists two flagship and two lower-tier chapters",
+			Expected: "the Issue Map groups chapters by section and gives each flagship its signature thumbnail and reader question",
+			Run: func() (testkit.Outcome, error) {
+				isolated := exportBook(t, buildLayoutArchetypeBook(t), map[string]variantSpec{
+					variantTranslated: {mode: bundle.ReadModeTranslated},
+				})
+				doc := isolated.html[variantTranslated]
+				start := strings.Index(doc, `<section class="dr-issue-map"`)
+				end := strings.Index(doc, `<article class="dr-chapter"`)
+				if start < 0 || end <= start {
+					return testkit.Outcome{}, errors.New("translated book delivery carries no Issue Map entrance")
+				}
+				entrance := doc[start:end]
+				groups := strings.Count(entrance, `data-issue-group data-section=`)
+				flagships := strings.Count(entrance, `data-issue-flagship="true"`)
+				thumbs := strings.Count(entrance, `data-signature-thumb="true"`)
+				entries := strings.Count(entrance, `class="dr-issue-entry"`)
+				questions := strings.Count(entrance, `class="dr-issue-question"`)
+				passing := groups == 2 && flagships == 2 && thumbs == 2 && entries == 2 && questions == 2
+				return testkit.Outcome{
+					Reproduced: !passing,
+					Passing:    passing,
+					Detail:     fmt.Sprintf("groups=%d, flagship entries=%d, signature thumbnails=%d, compact entries=%d, reader questions=%d", groups, flagships, thumbs, entries, questions),
+				}, nil
+			},
+		},
 	}
 }
 
@@ -1750,6 +1802,8 @@ var expectedPassingIDs = []string{
 	"CX-27-01",
 	"CX-27-02",
 	"CX-27-04",
+	"CX-36-01",
+	"CX-36-02",
 	"CX-80-02",
 }
 

@@ -313,6 +313,43 @@ A theme or `artDirection` edit moves only the **presentation digest** — the re
 (`semanticDigest`) stay byte-identical, and a formal delivery still needs the presentation
 re-approved (`STALE_PRESENTATION_REVIEW`).
 
+### Studio layout containers, optional chrome, and the Issue Map
+
+A reviewed chapter is no longer a column of identical cards. `.deepread/review-record.json` accepts a
+`layout[]` array of five **Studio layout container primitives**, each bound to live claim ids only:
+
+| Container | Reader experience | Rule |
+| --- | --- | --- |
+| `opener` | headline, standfirst/deck, evidence-bound serif pull-quote, optional drop cap | needs `standfirst` or `pullQuote` |
+| `spread` | full-bleed editorial spread for a signature graphic or plate | at least one claim |
+| `margin` | main prose column + marginalia rail (dated claims render as a chronology) | `claimIds` + non-empty `aside` |
+| `split` | two-pane comparison on wide screens, stacked and sequential at 360/390px | exactly 2 non-empty `panes` |
+| `steps` | sticky visual stage + progressive step ladder, fully sequential without scripting | `stage` + ≥ 2 `steps` |
+
+The layout is **presentation only**: it enters the presentation digest, so rearranging a page never
+invalidates a reviewed claim, while a visual review still records which arrangement it approved.
+Invalid containers are rejected with stable `LAYOUT_*` codes (unknown claim, duplicate placement,
+missing structure). Each container cell compiles to its own `Source`/`Col` module built from
+**existing upstream primitives**, so the sidecar remains a 100% `Mark Go Go` v3 compiled fallback
+(`version: 3`, `openui-lang/1.0`, `markgogo.dev:genui/v3`, one `createSurface`); layout canvases are
+exempt from the single-column card-stack monotony rule only.
+
+**Optional module chrome (D6).** `chrome` is `card` (default, unchanged for legacy bundles),
+`minimal`, or `frameless`. Lightweight chrome drops the redundant card header/footer: the source
+anchors stay attached to the block as compact `§1` / `⋯` controls (44px targets, keyboard reachable)
+and the feedback shortcode moves behind a disclosure, so provenance is never hidden — only
+de-emphasized.
+
+**Issue Map (`本期地图`).** Every multi-chapter delivery opens with a section-grouped entrance. Flagship
+chapters show their accent swatch, a deterministic inline-SVG signature thumbnail (no external URL),
+and their primary `readerQuestions[0]`; standard and read-only chapters stay compact tier entries. The
+entrance links are the same `data-chapter-link` controls the TOC uses, so chapter stepping, deep
+links, reload, browser history, and `--no-js` navigation keep the single `#21` contract.
+
+All of it is verified in real Chrome at 360/390/768/1440px × translated/original/bilingual ×
+scripting on/off with zero findings; registry cases `CX-36-01`/`CX-36-02` pin the chrome and Issue
+Map shapes.
+
 ## Development & Verification
 
 ```bash
@@ -320,7 +357,7 @@ make check        # CGO_ENABLED=0 vet, test, -race, and staged distribution chec
 make cross-build  # Static binaries for darwin/arm64, linux/amd64, linux/arm64, windows/amd64
 ```
 
-The #21–#27 counterexample registry runs inside `go test ./...` and prints a `confirmed / reproduced / passing` report against original synthetic fixtures (`internal/testkit/`, `internal/export/counterexamples_test.go`). Real browsers are an optional developer/CI tool, never a runtime dependency:
+The #21–#36 counterexample registry runs inside `go test ./...` and prints a `confirmed / reproduced / passing` report against original synthetic fixtures (`internal/testkit/`, `internal/export/counterexamples_test.go`). Real browsers are an optional developer/CI tool, never a runtime dependency:
 
 ```bash
 go test -run TestCounterexampleRegistry -v ./internal/export/       # confirmed / reproduced / passing

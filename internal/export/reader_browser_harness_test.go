@@ -205,7 +205,8 @@ try {
   await evaluate("document.querySelector('#dr-toc').open=true");
   await sleep(40);
   await evaluate("(()=>{const input=document.querySelector('[data-toc-search]');input.value='第三';input.dispatchEvent(new Event('input',{bubbles:true}));})()");
-  await assert('TOC searches localized titles and hides empty groups', "(()=>{const visible=[...document.querySelectorAll('[data-chapter-link]')].filter(a=>!a.hidden);return visible.length===1&&visible[0].getAttribute('data-chapter-link')==='c03'&&document.querySelector('[data-toc-count]').textContent.trim()==='1 / 3';})()");
+  await assert('TOC searches localized titles and hides empty groups', "(()=>{const visible=[...document.querySelectorAll('#dr-toc [data-chapter-link]')].filter(a=>!a.hidden);return visible.length===1&&visible[0].getAttribute('data-chapter-link')==='c03'&&document.querySelector('[data-toc-count]').textContent.trim()==='1 / 3';})()");
+  await assert('issue map entrance groups chapters and keeps working links', "(()=>{const map=document.querySelector('#dr-issue-map');if(!map)return true;const links=[...map.querySelectorAll('[data-chapter-link]')];return links.length===document.querySelectorAll('article.dr-chapter[data-chapter]').length&&links.every(a=>a.getAttribute('href')==='#'+a.getAttribute('data-chapter-link'));})()");
   await evaluate("document.querySelector('[data-toc-search]').dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}))");
   await assert('Escape dismisses TOC', "!document.querySelector('#dr-toc').open");
   await evaluate("document.querySelector('#dr-toc').open=true");

@@ -472,11 +472,19 @@ MEASURE_JS = r"""
   const hiddenChain = (el) => {
     if (el.closest('[hidden]') || el.closest('.dr-sr-only')) return true;
     for (let node = el; node && node instanceof Element; node = node.parentElement) {
+      // A closed <details> hides its content through ::details-content, which
+      // never appears in an ancestor's computed display. Content behind a
+      // disclosure is deferred reading, not a touch target or a layout defect.
+      if (node.tagName === 'DETAILS' && !node.open) {
+        const summary = Array.prototype.find.call(node.children, (child) => child.tagName === 'SUMMARY');
+        if (!summary || !summary.contains(el)) return true;
+      }
       const style = cs(node);
       if (style.display === 'none' || style.visibility === 'hidden') return true;
       const opacity = parseFloat(style.opacity);
       if (isFinite(opacity) && opacity <= 0.01) return true;
     }
+    if (typeof el.checkVisibility === 'function' && !el.checkVisibility()) return true;
     return false;
   };
   const boxed = (el) => {
@@ -690,8 +698,11 @@ MEASURE_JS = r"""
 
   // Visible prose, used to prove a language switch changed what is read.
   const prose = [];
+  // Sample a bounded but representative set: the first six paragraphs can all
+  // belong to one branch, which would make the bilingual co-display check
+  // vacuous, so keep collecting until both branches are represented.
   document.querySelectorAll('article[data-chapter] p, main p').forEach((paragraph) => {
-    if (prose.length >= 6) return;
+    if (prose.length >= 24) return;
     if (!visible(paragraph)) return;
     const text = (paragraph.textContent || '').replace(/\s+/g, ' ').trim();
     if (!text) return;
@@ -906,10 +917,26 @@ FOCUS_PROBE_JS = r"""
 })()
 """
 
-PRINT_PROBE_JS = r"""
-// Emulated print media: every indicator image must still be rendered there.
+PRINT_BASELINE_JS = r"""
+// Screen-media baseline: an image the reader can see on screen must survive
+// print. A branch the delivery deliberately hides in the current language mode
+// is not a print regression, so it is not part of the baseline.
 (() => {
-  const images = Array.from(document.images).filter((image) => !image.closest('.dr-image-lightbox'));
+  document.querySelectorAll('img').forEach((image) => {
+    const style = getComputedStyle(image);
+    const rect = image.getBoundingClientRect();
+    const visible = style.display !== 'none' && style.visibility !== 'hidden' && rect.width > 0.5 && rect.height > 0.5;
+    image.setAttribute('data-dr-print-baseline', visible ? '1' : '0');
+  });
+  return document.querySelectorAll('img[data-dr-print-baseline="1"]').length;
+})()
+"""
+
+PRINT_PROBE_JS = r"""
+// Emulated print media: every image the screen showed must still be rendered.
+(() => {
+  const images = Array.from(document.querySelectorAll('img[data-dr-print-baseline="1"]'))
+    .filter((image) => !image.closest('.dr-image-lightbox'));
   return {
     total: images.length,
     visible: images.filter((image) => {
@@ -1189,8 +1216,11 @@ def verify_page(
                 }))
         if check_print and scripting == "on":
             cdp.drain()
-            cdp.call("Emulation.setEmulatedMedia", {"media": "print"})
+            cdp.call("Emulation.setEmulatedMedia", {"media": ""})
             cdp.navigate(uri)
+            cdp.evaluate(PREPARE_JS)
+            cdp.evaluate(PRINT_BASELINE_JS)
+            cdp.call("Emulation.setEmulatedMedia", {"media": "print"})
             probe = cdp.evaluate(PRINT_PROBE_JS) or {}
             cdp.call("Emulation.setEmulatedMedia", {"media": ""})
             first = results[measured_modes[0]]

@@ -32,6 +32,10 @@ type WriteOptions struct {
 	TargetLang string
 	// Mode overrides the bundle's recorded reading mode for this write.
 	Mode string
+	// LayoutAware marks a reviewed-record compilation whose canvas is composed
+	// from Studio layout containers, so the single-column monotony rules do not
+	// reject a legitimate editorial arrangement.
+	LayoutAware bool
 }
 
 // WriteResult summarizes a committed v3 view.
@@ -96,7 +100,7 @@ func Write(docPath string, opts WriteOptions) (WriteResult, error) {
 		}
 		validated, err := ValidateWithOptions(docPath, docBytes, SplitStatementStrings(opts.StatementsText), opts.Sources, ValidateOptions{
 			Profile: profile, TargetLang: targetLang, Mode: mode, StrictEditorial: true,
-			FormalDelivery: opts.FormalDelivery,
+			FormalDelivery: opts.FormalDelivery, LayoutAware: opts.LayoutAware,
 		})
 		if err != nil {
 			return err

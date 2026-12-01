@@ -120,6 +120,23 @@ func ComputeDigestsWithSurface(record Record, surface string) Digests {
 	for _, claim := range claims {
 		fmt.Fprintf(p, "framing=%s|%s|%s\n", claim.ID, claim.Module, claim.ModuleHeading)
 	}
+	// The Studio layout expression is presentation only: rearranging a chapter
+	// can never invalidate a reviewed fact, while a visual review still records
+	// the exact arrangement it approved.
+	for _, block := range record.Layout {
+		fmt.Fprintf(p, "layout=%s|%s|%s|%s|%s|%s|%s|%s|%t|%s\n",
+			block.ID, block.Kind, block.Chrome, block.Title, block.Standfirst,
+			block.Caption, block.AsideTitle, block.PullQuote, block.DropCap,
+			strings.Join(block.ClaimIDs, ","))
+		fmt.Fprintf(p, "layout-aside=%s|%s\n", block.ID, strings.Join(block.Aside, ","))
+		for _, pane := range block.Panes {
+			fmt.Fprintf(p, "layout-pane=%s|%s|%s\n", block.ID, pane.Title, strings.Join(pane.ClaimIDs, ","))
+		}
+		fmt.Fprintf(p, "layout-stage=%s|%s\n", block.ID, strings.Join(block.Stage, ","))
+		for _, step := range block.Steps {
+			fmt.Fprintf(p, "layout-step=%s|%s|%s|%s\n", block.ID, step.Marker, step.Title, strings.Join(step.ClaimIDs, ","))
+		}
+	}
 	for _, calculation := range calculations {
 		fmt.Fprintf(p, "display=%s|%s\n", calculation.ID, calculation.ExpectedDisplay)
 	}

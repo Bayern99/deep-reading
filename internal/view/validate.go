@@ -134,6 +134,13 @@ type ValidateOptions struct {
 	// `deepread verify` always set it; only an explicit --compat-upstream
 	// export may relax it.
 	FormalDelivery bool
+	// LayoutAware marks a canvas compiled from a reviewed record that carries
+	// Studio layout containers (opener, spread, margin, split, steps). Such a
+	// canvas is composed as editorial containers around claim-bound blocks, so
+	// the single-column card-stack monotony rules and the module budget would
+	// reject a legitimate design; the per-container structure is instead
+	// validated by the reviewed record's own layout contract.
+	LayoutAware bool
 }
 
 // ValidateStrict preserves the v0.2 margin validator for existing callers.
@@ -175,12 +182,21 @@ func ValidateForExport(docPath string, docBytes []byte, stmts []string, sourceMa
 // It is the default for `deepread export` and `deepread verify`; a legacy or
 // upstream bundle must opt in to ValidateForExport with --compat-upstream.
 func ValidateForDelivery(docPath string, docBytes []byte, stmts []string, sourceMap map[string]SourceSpec, profile, targetLang, mode string) (ValidationResult, error) {
+	return ValidateForDeliveryWithOptions(docPath, docBytes, stmts, sourceMap, profile, targetLang, mode, false)
+}
+
+// ValidateForDeliveryWithOptions is ValidateForDelivery with the reviewed-layout
+// scope: a chapter compiled from a record carrying Studio layout containers is
+// judged by the delivery rules of its own containers instead of the
+// single-column card-stack monotony rules.
+func ValidateForDeliveryWithOptions(docPath string, docBytes []byte, stmts []string, sourceMap map[string]SourceSpec, profile, targetLang, mode string, layoutAware bool) (ValidationResult, error) {
 	return ValidateWithOptions(docPath, docBytes, stmts, sourceMap, ValidateOptions{
 		Profile:         profile,
 		TargetLang:      targetLang,
 		Mode:            mode,
 		StrictEditorial: true,
 		FormalDelivery:  true,
+		LayoutAware:     layoutAware,
 	})
 }
 
@@ -456,6 +472,12 @@ func validateCanvasRoot(root *openuilang.Element, stmts []string, resolver *sour
 	if words > 2500 {
 		maxModules = 12
 	}
+	if opts.LayoutAware {
+		// A Studio layout container cell is its own module (a margin rail, a
+		// split pane, a step ladder stage), so the single-column budget does not
+		// apply; the reviewed record's layout contract bounds the real count.
+		maxModules = 24
+	}
 	if len(sourceModules) > maxModules {
 		return empty, &ValidationError{Code: "TOO_MANY_MODULES", Statement: "root", Message: fmt.Sprintf("%d Source modules exceeds canvas budget %d", len(sourceModules), maxModules), Hint: "Keep only high-leverage cognitive scaffolds and combine cross-section synthesis narrowly."}
 	}
@@ -485,8 +507,10 @@ func validateCanvasRoot(root *openuilang.Element, stmts []string, resolver *sour
 		return empty, &ValidationErrors{Errors: tableErrors}
 	}
 	if publication {
-		if err := validateMonotoneView(sourceModules); err != nil {
-			return empty, err
+		if !opts.LayoutAware {
+			if err := validateMonotoneView(sourceModules); err != nil {
+				return empty, err
+			}
 		}
 		if err := validateTranslatedCanvas(root, opts); err != nil {
 			return empty, err

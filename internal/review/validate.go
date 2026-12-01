@@ -126,6 +126,7 @@ func Validate(record Record, opts ValidateOptions) (*Report, error) {
 	checkExpressionLanguages(record, strings.TrimSpace(opts.Lang), findings)
 	checkExpressionValues(record, computed, findings)
 	checkVisualReviews(record, findings)
+	checkLayout(record, findings)
 
 	assets := opts.Assets
 	if assets == nil {

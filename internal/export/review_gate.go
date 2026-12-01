@@ -65,11 +65,10 @@ func assertSidecarMatchesRecord(docPath string, snap bundle.DocSnapshot, record 
 	if err != nil {
 		return fmt.Errorf("read GenUI view: %w", err)
 	}
-	target := normalizeViewStatement(findViewStatement(parsed.Statements, compiled.Module))
-	if target == "" {
+	if missing := compiledModuleMismatch(parsed.Statements, compiled); missing != "" {
 		return &VerificationError{
 			Code:    CodeStaleReviewRecord,
-			Message: fmt.Sprintf("chapter %s has a review record but its v3 sidecar has no compiled module %q", filepath.Base(docPath), compiled.Module),
+			Message: fmt.Sprintf("chapter %s has a review record but its v3 sidecar has no compiled module %q", filepath.Base(docPath), missing),
 			Hint:    "Run `deepread review compile <doc.md>` so the v3 fallback is compiled from the reviewed record.",
 		}
 	}
@@ -82,7 +81,7 @@ func assertSidecarMatchesRecord(docPath string, snap bundle.DocSnapshot, record 
 		if err != nil {
 			continue
 		}
-		if normalizeViewStatement(findViewStatement(attempt.Statements, attempt.Module)) == target {
+		if compiledModuleMismatch(parsed.Statements, attempt) == "" {
 			return nil
 		}
 	}
@@ -91,6 +90,23 @@ func assertSidecarMatchesRecord(docPath string, snap bundle.DocSnapshot, record 
 		Message: fmt.Sprintf("chapter %s: the v3 sidecar is not the compiled fallback of .deepread/review-record.json", filepath.Base(docPath)),
 		Hint:    "Run `deepread review compile <doc.md>` (or re-review and recompile) so the v3 sidecar, citations, and reader come from one record.",
 	}
+}
+
+// compiledModuleMismatch returns the first compiled module the sidecar does not
+// carry verbatim, or "" when every module matches. A chapter with Studio layout
+// containers compiles one module per container cell, so every one of them must
+// be present, not just the primary module.
+func compiledModuleMismatch(statements []string, compiled *review.Compiled) string {
+	modules := compiled.Modules
+	if len(modules) == 0 && compiled.Module != "" {
+		modules = []string{compiled.Module}
+	}
+	for _, name := range modules {
+		if normalizeViewStatement(findViewStatement(statements, name)) == "" {
+			return name
+		}
+	}
+	return ""
 }
 
 func findViewStatement(statements []string, name string) string {
