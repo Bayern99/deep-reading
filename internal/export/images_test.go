@@ -273,7 +273,7 @@ func writeImageBookFixture(t *testing.T) (string, []string, string) {
 	return bookDir, paths, base64.StdEncoding.EncodeToString(other)
 }
 
-func TestExportBookDeduplicatesImagesAcrossChapters(t *testing.T) {
+func TestExportBookDeduplicatesImageAssetsAndKeepsRealImages(t *testing.T) {
 	bookDir, _, otherBase64 := writeImageBookFixture(t)
 	out := filepath.Join(filepath.Dir(bookDir), "book.html")
 	result, err := ExportBook(bookDir, nil, out, ExportOptions{NoJS: true})
@@ -285,14 +285,17 @@ func TestExportBookDeduplicatesImagesAcrossChapters(t *testing.T) {
 	}
 	data, _ := os.ReadFile(out)
 	html := string(data)
-	if got := strings.Count(html, testPixelPNGBase64); got != 1 {
-		t.Fatalf("shared image payload occurs %d times, want once", got)
+	if got := strings.Count(html, `src="data:image/png;base64,`+testPixelPNGBase64+`"`); got != 2 {
+		t.Fatalf("shared real <img> references = %d, want 2", got)
 	}
 	if got := strings.Count(html, otherBase64); got != 1 {
 		t.Fatalf("distinct image payload occurs %d times, want once", got)
 	}
-	if !strings.Contains(html, "background-image:url(\"") || !strings.Contains(html, `role="img"`) || !strings.Contains(html, "aspect-ratio:") {
-		t.Fatalf("shared accessible image CSS missing")
+	if strings.Contains(html, "background-image:url(\"") || strings.Contains(html, `class="dr-image dr-img-`) {
+		t.Fatalf("shared images were degraded into CSS backgrounds")
+	}
+	if result.ImageCount != 2 {
+		t.Fatalf("content-addressed asset deduplication regressed: %+v", result)
 	}
 }
 

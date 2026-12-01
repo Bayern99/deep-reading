@@ -18,7 +18,6 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"unicode"
 
@@ -454,47 +453,6 @@ func (s *sharedImageStore) resolve(t *imageTransformer, rel string, data []byte,
 }
 
 func (s *sharedImageStore) uniqueCount() int { return len(s.assets) }
-
-func (s *sharedImageStore) inlineCSS() string {
-	if s == nil || s.external {
-		return ""
-	}
-	var out strings.Builder
-	for _, hash := range s.order {
-		asset := s.assets[hash]
-		if asset.refs < 2 {
-			continue
-		}
-		width, height := asset.width, asset.height
-		if width <= 0 || height <= 0 {
-			width, height = 16, 9
-		}
-		fmt.Fprintf(&out, ".dr-img-%s{display:block;width:100%%;max-width:100%%;aspect-ratio:%d / %d;background-image:url(\"%s\");background-size:contain;background-repeat:no-repeat;background-position:center;margin:1.5rem auto}", hash[:12], width, height, asset.inlineURI)
-	}
-	return out.String()
-}
-
-func (s *sharedImageStore) finalizeInlineHTML(rendered string) string {
-	if s == nil || s.external {
-		return rendered
-	}
-	for _, hash := range s.order {
-		asset := s.assets[hash]
-		if asset.refs < 2 {
-			continue
-		}
-		uri := stdhtml.EscapeString(asset.inlineURI)
-		pattern := regexp.MustCompile(`<img\b[^>]*src="` + regexp.QuoteMeta(uri) + `"[^>]*>`)
-		rendered = pattern.ReplaceAllStringFunc(rendered, func(tag string) string {
-			alt := ""
-			if match := regexp.MustCompile(`alt="([^"]*)"`).FindStringSubmatch(tag); len(match) == 2 {
-				alt = match[1]
-			}
-			return `<span class="dr-image dr-img-` + hash[:12] + `" role="img" aria-label="` + alt + `"></span>`
-		})
-	}
-	return rendered
-}
 
 func (s *sharedImageStore) allAssets() []imageAsset {
 	out := make([]imageAsset, 0, len(s.order))

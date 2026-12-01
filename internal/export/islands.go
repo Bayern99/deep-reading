@@ -185,6 +185,13 @@ func sliderDomain(el *openuilang.Element) ([]any, bool) {
 	return values, true
 }
 
+func chapterPrefixForIsland(id string) string {
+	if cut := strings.LastIndex(id, "-i"); cut > 0 {
+		return id[:cut]
+	}
+	return "dr"
+}
+
 func buildReactiveIsland(id string, defaultSource *openuilang.Element, defaultSession *openuilang.Session, evaluate islandEvaluator, images *imageTransformer, noJS bool, popoverSeq *int) (islandResult, error) {
 	var controls []*openuilang.Element
 	var actions []*openuilang.Element
@@ -340,7 +347,7 @@ func buildReactiveIsland(id string, defaultSource *openuilang.Element, defaultSe
 		if err != nil || source == nil {
 			return degrade("reactive rendering failed")
 		}
-		renderer := &genuiRenderer{images: images, session: session, island: view, skipControls: true, popoverSeq: popoverSeq}
+		renderer := &genuiRenderer{images: images, session: session, island: view, skipControls: true, popoverSeq: popoverSeq, popoverPrefix: chapterPrefixForIsland(id)}
 		content, err := renderer.renderNodeList(property(source.Props, "children"), false)
 		if err != nil {
 			return islandResult{}, err
@@ -374,7 +381,7 @@ func buildReactiveIsland(id string, defaultSource *openuilang.Element, defaultSe
 	if err != nil || defaultSourceState == nil {
 		return degrade("default state evaluation failed")
 	}
-	defaultRenderer := &genuiRenderer{images: images, session: defaultStateSession, island: view, skipControls: true, popoverSeq: popoverSeq}
+	defaultRenderer := &genuiRenderer{images: images, session: defaultStateSession, island: view, skipControls: true, popoverSeq: popoverSeq, popoverPrefix: chapterPrefixForIsland(id)}
 	defaultHTML, err := defaultRenderer.renderNodeList(property(defaultSourceState.Props, "children"), false)
 	if err != nil {
 		return islandResult{}, err
@@ -445,7 +452,7 @@ func populateIslandControlInfo(view *islandView, controls []*openuilang.Element,
 }
 
 func renderIslandControls(source *openuilang.Element, session *openuilang.Session, controls, actions []*openuilang.Element, view *islandView, images *imageTransformer, popoverSeq *int) (string, error) {
-	renderer := &genuiRenderer{images: images, session: session, island: view, disableControls: !view.enabled, popoverSeq: popoverSeq}
+	renderer := &genuiRenderer{images: images, session: session, island: view, disableControls: !view.enabled, popoverSeq: popoverSeq, popoverPrefix: chapterPrefixForIsland(view.id)}
 	var out strings.Builder
 	for _, control := range controls {
 		rendered, err := renderer.renderNode(control, false)
@@ -471,7 +478,7 @@ func staticIsland(id string, source *openuilang.Element, session *openuilang.Ses
 	}
 	populateIslandControlInfo(view, controls, dims, dimByTarget, session)
 	controlsHTML, controlErr := renderIslandControls(source, session, controls, actions, view, images, popoverSeq)
-	renderer := &genuiRenderer{images: images, session: session, island: view, skipControls: true, disableControls: !enabled, popoverSeq: popoverSeq}
+	renderer := &genuiRenderer{images: images, session: session, island: view, skipControls: true, disableControls: !enabled, popoverSeq: popoverSeq, popoverPrefix: chapterPrefixForIsland(id)}
 	content, renderErr := renderer.renderNodeList(property(source.Props, "children"), false)
 	if controlErr != nil || renderErr != nil {
 		return islandResult{reactive: true, html: `<span class="dr-caption">Interactive view unavailable</span>`}
