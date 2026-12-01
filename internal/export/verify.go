@@ -20,6 +20,7 @@ import (
 	"unicode"
 
 	"deepread/internal/bundle"
+	"deepread/internal/design"
 	"deepread/internal/ingest"
 	"deepread/internal/review"
 	"deepread/internal/view"
@@ -333,21 +334,28 @@ func chapterReviewBindings(bookDir string, metadata bookManifest, scope *verifyS
 			continue
 		}
 		docPath := filepath.Join(bookDir, filepath.FromSlash(chapter.DocPath))
-		record, found, loadErr := review.Load(docPath)
-		if loadErr != nil {
-			return nil, loadErr
-		}
-		if !found {
-			continue
-		}
 		tier := bundle.DefaultTierForRole(chapter.Role)
 		if hasPlan && plan.ConfirmedByUser {
 			if planned, ok := plan.TierFor(0, chapter.Index, chapter.StableID, chapter.Slug, chapter.Title); ok {
 				tier = planned.Tier
 			}
 		}
+		if tier == bundle.TierExclude {
+			continue
+		}
+		record, found, loadErr := review.Load(docPath)
+		if loadErr != nil {
+			return nil, loadErr
+		}
+		presentationSurface, briefErr := verifyChapterDesignBrief(docPath, record, found, tier == bundle.TierFlagship, scope.compatUpstream)
+		if briefErr != nil {
+			return nil, briefErr
+		}
+		if !found {
+			continue
+		}
 		binding, bindErr := buildReviewBinding(docPath, record, tier == bundle.TierFlagship, []string{scope.lang},
-			firstNonEmptyString(chapter.Slug, chapter.StableID))
+			firstNonEmptyString(chapter.Slug, chapter.StableID), presentationSurface)
 		if bindErr != nil {
 			return nil, bindErr
 		}
@@ -407,6 +415,11 @@ func verifyDocContext(docPaths []string, scan *htmlScan, scope *verifyScope) err
 		if err != nil {
 			return fmt.Errorf("verify --doc: %w", err)
 		}
+		isFlagship := docChapterIsFlagship(snap.DocPath, snap, scope.provenance)
+		presentationSurface, briefErr := verifyChapterDesignBrief(snap.DocPath, record, found, isFlagship, scope.compatUpstream)
+		if briefErr != nil {
+			return briefErr
+		}
 		if !found {
 			continue
 		}
@@ -420,7 +433,7 @@ func verifyDocContext(docPaths []string, scan *htmlScan, scope *verifyScope) err
 		}
 		// A reviewed chapter must stay approved, semantically fresh, and
 		// wording-fresh for any formal delivery.
-		binding, err := buildReviewBinding(snap.DocPath, record, true, []string{scope.lang}, prefix)
+		binding, err := buildReviewBinding(snap.DocPath, record, true, []string{scope.lang}, prefix, presentationSurface)
 		if err != nil {
 			return fmt.Errorf("verify --doc: %w", err)
 		}
@@ -617,9 +630,69 @@ func identityMatches(candidates []string, key string) bool {
 	return false
 }
 
+// verifyChapterDesignBrief loads and validates a chapter's .deepread/design-brief.json
+// when present, enforcing the same signature/claim and contrast rules as export
+// and returning the brief's presentation surface for review digest verification.
+func verifyChapterDesignBrief(docPath string, record review.Record, hasRecord, isFlagship, compat bool) (string, error) {
+	brief, hasBrief, err := design.Load(docPath)
+	if err != nil {
+		return "", err
+	}
+	if !hasBrief {
+		return "", nil
+	}
+	liveClaims := make([]string, 0, len(record.Claims))
+	for _, claim := range record.Claims {
+		liveClaims = append(liveClaims, claim.ID)
+	}
+	if err := design.Validate(brief, design.Options{
+		Flagship:        isFlagship,
+		LiveClaimIDs:    liveClaims,
+		HasReviewRecord: hasRecord,
+		CompatUpstream:  compat,
+	}); err != nil {
+		return "", err
+	}
+	return brief.PresentationSurface(), nil
+}
+
+// docChapterIsFlagship checks whether a --doc input was exported as a flagship
+// chapter (from provenance or its governing book reading plan).
+func docChapterIsFlagship(docPath string, snap bundle.DocSnapshot, provenance *RunProvenance) bool {
+	candidates := chapterIdentityCandidates(docPath, snap)
+	if provenance != nil {
+		for _, chapter := range provenance.Chapters {
+			if identityMatches(candidates, chapter.Slug) || identityMatches(candidates, chapter.StableID) ||
+				identityMatches(candidates, chapter.BundleID) {
+				return chapter.Tier == bundle.TierFlagship
+			}
+		}
+	}
+	if metadata, ok := bookManifestFor(docPath); ok {
+		bookDir := bookManifestDir(docPath)
+		if root, err := os.OpenRoot(bookDir); err == nil {
+			defer root.Close()
+			if plan, hasPlan, err := bundle.ReadReadingPlanInRoot(root); err == nil && hasPlan && plan.ConfirmedByUser {
+				for _, chapter := range metadata.Chapters {
+					entry := chapter.DocPath
+					if !filepath.IsAbs(entry) {
+						entry = filepath.Join(bookDir, filepath.FromSlash(entry))
+					}
+					if samePath(entry, docPath) {
+						if planned, ok := plan.TierFor(0, chapter.Index, chapter.StableID, chapter.Slug, chapter.Title); ok {
+							return planned.Tier == bundle.TierFlagship
+						}
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
 // buildReviewBinding validates one record against its live chapter and records
 // the visible text the delivery must contain in every candidate language.
-func buildReviewBinding(docPath string, record review.Record, requireApproved bool, langs []string, key string) (ReviewBinding, error) {
+func buildReviewBinding(docPath string, record review.Record, requireApproved bool, langs []string, key, presentationSurface string) (ReviewBinding, error) {
 	docBytes, err := os.ReadFile(docPath)
 	if err != nil {
 		return ReviewBinding{}, err
@@ -630,9 +703,10 @@ func buildReviewBinding(docPath string, record review.Record, requireApproved bo
 	}
 	blocks := bundle.ExtractBlocks(docBytes, manifest)
 	report, err := review.Validate(record, review.ValidateOptions{
-		Input:           review.Input{DocBytes: docBytes, Manifest: manifest, Blocks: blocks, ChapterDir: filepath.Dir(docPath)},
-		RequireApproved: requireApproved,
-		Lang:            firstNonEmptyString(langs...),
+		Input:               review.Input{DocBytes: docBytes, Manifest: manifest, Blocks: blocks, ChapterDir: filepath.Dir(docPath)},
+		RequireApproved:     requireApproved,
+		Lang:                firstNonEmptyString(langs...),
+		PresentationSurface: presentationSurface,
 	})
 	if err != nil {
 		return ReviewBinding{}, err
@@ -1738,7 +1812,7 @@ var remoteResourceAttributes = map[string]bool{
 // opening the single offline file never triggers a network request (and never
 // reports the reader's reading habits to a third party).
 func externalResourceIssues(rendered []byte) []VerifyIssue {
-	if !bytes.Contains(rendered, []byte("http")) && !bytes.Contains(rendered, []byte("//")) {
+	if !bytes.Contains(rendered, []byte(":")) && !bytes.Contains(rendered, []byte("//")) {
 		return nil
 	}
 	doc, err := xhtml.Parse(bytes.NewReader(rendered))
@@ -1750,16 +1824,38 @@ func externalResourceIssues(rendered []byte) []VerifyIssue {
 	walk = func(node *xhtml.Node) {
 		if node.Type == xhtml.ElementNode {
 			name := strings.ToLower(node.Data)
-			if remoteResourceElements[name] {
-				for _, attr := range node.Attr {
-					key := strings.ToLower(attr.Key)
-					if !remoteResourceAttributes[key] || !isRemoteResourceURL(attr.Val) {
-						continue
+			for _, attr := range node.Attr {
+				key := strings.ToLower(attr.Key)
+				if key == "style" {
+					for _, rawURL := range extractStyleURLs(attr.Val) {
+						if isRemoteResourceURL(rawURL) {
+							issues = append(issues, VerifyIssue{Code: CodeExternalResource, ID: name, Mark: "style",
+								Message: fmt.Sprintf("the delivery loads the remote resource %q from <%s style>", truncateForMessage(rawURL, 120), name),
+								Hint:    "A delivery is one offline file: inline the asset, or remove the remote reference."})
+						}
 					}
-					issues = append(issues, VerifyIssue{Code: CodeExternalResource, ID: name, Mark: key,
-						Message: fmt.Sprintf("the delivery loads the remote resource %q from <%s %s>", truncateForMessage(attr.Val, 120), name, key),
-						Hint:    "A delivery is one offline file: inline the asset, or remove the remote reference."})
+					continue
 				}
+				if !remoteResourceElements[name] || !remoteResourceAttributes[key] {
+					continue
+				}
+				if key == "srcset" {
+					for _, candidate := range strings.Split(attr.Val, ",") {
+						fields := strings.Fields(candidate)
+						if len(fields) > 0 && isRemoteResourceURL(fields[0]) {
+							issues = append(issues, VerifyIssue{Code: CodeExternalResource, ID: name, Mark: key,
+								Message: fmt.Sprintf("the delivery loads the remote resource %q from <%s %s>", truncateForMessage(fields[0], 120), name, key),
+								Hint:    "A delivery is one offline file: inline the asset, or remove the remote reference."})
+						}
+					}
+					continue
+				}
+				if !isRemoteResourceURL(attr.Val) {
+					continue
+				}
+				issues = append(issues, VerifyIssue{Code: CodeExternalResource, ID: name, Mark: key,
+					Message: fmt.Sprintf("the delivery loads the remote resource %q from <%s %s>", truncateForMessage(attr.Val, 120), name, key),
+					Hint:    "A delivery is one offline file: inline the asset, or remove the remote reference."})
 			}
 		}
 		for child := node.FirstChild; child != nil; child = child.NextSibling {
@@ -1770,12 +1866,43 @@ func externalResourceIssues(rendered []byte) []VerifyIssue {
 	return issues
 }
 
+// extractStyleURLs returns every argument inside url(...) in an inline style.
+func extractStyleURLs(style string) []string {
+	var out []string
+	lower := strings.ToLower(style)
+	for pos := 0; pos < len(lower); {
+		at := strings.Index(lower[pos:], "url(")
+		if at < 0 {
+			break
+		}
+		start := pos + at + len("url(")
+		end := strings.IndexByte(lower[start:], ')')
+		if end < 0 {
+			break
+		}
+		raw := strings.TrimSpace(style[start : start+end])
+		raw = strings.Trim(raw, `"'`)
+		if raw != "" {
+			out = append(out, raw)
+		}
+		pos = start + end + 1
+	}
+	return out
+}
+
 // isRemoteResourceURL reports whether a subresource URL leaves the delivery.
 // Same-document fragments (#id), inline data: payloads, and relative paths stay
 // inside the file; http(s):, protocol-relative //host, and every other scheme
-// (ftp:, ws:, …) do not.
+// (ftp:, ws:, …) do not. ASCII tab/CR/LF are stripped before scheme parsing to
+// match the WHATWG URL parser (preventing ht&#9;tps:// bypasses).
 func isRemoteResourceURL(value string) bool {
-	trimmed := strings.TrimLeftFunc(value, func(r rune) bool { return r <= ' ' })
+	cleaned := strings.Map(func(r rune) rune {
+		if r == '\t' || r == '\n' || r == '\r' {
+			return -1
+		}
+		return r
+	}, value)
+	trimmed := strings.TrimLeftFunc(cleaned, func(r rune) bool { return r <= ' ' })
 	lower := strings.ToLower(trimmed)
 	if strings.HasPrefix(lower, "data:") || strings.HasPrefix(lower, "#") {
 		return false

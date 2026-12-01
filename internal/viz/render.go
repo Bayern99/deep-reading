@@ -79,11 +79,15 @@ func RenderFigure(figure Figure) string {
 				width = 600
 			}
 			out.WriteString(`<div class="dr-fig-scroll" style="--dr-fig-min-width:` + itoa(width) + `px">` + svg + `</div>`)
-		} else {
+		} else if strings.TrimSpace(figure.WideSVG) != "" {
 			// Two measured layouts, one static document: the phone column gets the
 			// narrow figure and the desktop column gets the wide one, so type is
 			// never scaled below the reading minimum at any width.
 			out.WriteString(`<div class="dr-fig-canvas dr-fig-narrow">` + svg + `</div>`)
+		} else {
+			// A single-layout figure (such as Art) has no wide twin, so it must stay
+			// visible across every viewport width instead of hiding at >=600px.
+			out.WriteString(`<div class="dr-fig-canvas">` + svg + `</div>`)
 		}
 	}
 	if wide := strings.TrimSpace(figure.WideSVG); wide != "" {

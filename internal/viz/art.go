@@ -20,6 +20,7 @@ import (
 	"io"
 	"math"
 	"regexp"
+	"strconv"
 	"strings"
 	"unicode"
 )
@@ -551,6 +552,23 @@ func sanitizeArt(id, body string, rules []ArtRule, bindingsByText map[string]str
 							"Design the artwork at its final size: a scale()/matrix() transform would shrink type below the 12px reading floor without the measured gate seeing it.")
 						return "", scoped, facts, issues
 					}
+				case key == "font-size":
+					if name != "text" {
+						add(CodeArtUnsafeSVG, name, "", fmt.Sprintf("art %q sets font-size on <%s>, which can bypass text measurement via inheritance", id, name),
+							"Set explicit numeric px font-size directly on <text> elements only (never on <g> or <tspan>).")
+						return "", scoped, facts, issues
+					}
+					if !artValidAbsoluteFontSize(value) {
+						add(CodeArtUnsafeSVG, name, "", fmt.Sprintf("art %q uses non-px font-size %q on <text>", id, value),
+							"Use a positive numeric px font-size (such as 14 or 14px) on <text>, never relative %/em/rem units.")
+						return "", scoped, facts, issues
+					}
+				case key == "letter-spacing":
+					if artNegativeLength(value) {
+						add(CodeArtUnsafeSVG, name, "", fmt.Sprintf("art %q uses negative letter-spacing %q", id, value),
+							"Use non-negative letter-spacing so characters do not collapse onto each other.")
+						return "", scoped, facts, issues
+					}
 				case key == "aria-label", key == "data-label", key == "title":
 					labelled = append(labelled, value)
 				}
@@ -787,9 +805,35 @@ func artCSSUnsafeValue(property, value string) (string, bool) {
 			return "", false
 		}
 		return "a dash list that is not plain numbers", !artCSSNumericList(lower)
+	case "letter-spacing":
+		if lower == "normal" {
+			return "", false
+		}
+		if !artCSSNumericValue(lower) || artNegativeLength(lower) {
+			return "a negative or invalid letter-spacing", true
+		}
+		return "", false
 	default:
 		return "a value that is not a plain number, percentage, or px length", !artCSSNumericValue(lower)
 	}
+}
+
+// artValidAbsoluteFontSize accepts only positive plain numbers or px lengths so
+// relative units (% / em / rem) cannot shrink text below the 12px floor.
+func artValidAbsoluteFontSize(raw string) bool {
+	trimmed := strings.ToLower(strings.TrimSpace(raw))
+	trimmed = strings.TrimSuffix(trimmed, "px")
+	trimmed = strings.TrimSpace(trimmed)
+	if trimmed == "" || strings.HasPrefix(trimmed, "-") {
+		return false
+	}
+	parsed, err := strconv.ParseFloat(trimmed, 64)
+	return err == nil && !math.IsNaN(parsed) && !math.IsInf(parsed, 0) && parsed > 0
+}
+
+// artNegativeLength reports a leading negative sign on a length/spacing value.
+func artNegativeLength(raw string) bool {
+	return strings.HasPrefix(strings.TrimSpace(raw), "-")
 }
 
 // artCSSFunctionsAllowed proves every function call in the value is allowlisted.

@@ -63,13 +63,17 @@ func signalIntegrityIssues(rendered []byte) []VerifyIssue {
 	payloads := map[string]bool{}
 	scripts := 0
 	hitPlates := 0
-	var walk func(node *xhtml.Node, inSVG, inArt bool, figureID string, artRoot *xhtml.Node)
-	walk = func(node *xhtml.Node, inSVG, inArt bool, figureID string, artRoot *xhtml.Node) {
+	var walk func(node *xhtml.Node, inSVG, inArt bool, figureID string, artRoot *xhtml.Node, inheritedClaim string)
+	walk = func(node *xhtml.Node, inSVG, inArt bool, figureID string, artRoot *xhtml.Node, inheritedClaim string) {
+		nextClaim := inheritedClaim
 		if node.Type == xhtml.ElementNode {
 			name := strings.ToLower(node.Data)
 			attributes := map[string]string{}
 			for _, attr := range node.Attr {
 				attributes[strings.ToLower(attr.Key)] = attr.Val
+			}
+			if c := strings.TrimSpace(attributes["data-claim"]); c != "" {
+				nextClaim = c
 			}
 			switch name {
 			case "script":
@@ -176,6 +180,9 @@ func signalIntegrityIssues(rendered []byte) []VerifyIssue {
 				if textBearing {
 					text := strings.TrimSpace(nodeText(node))
 					claim := strings.TrimSpace(attributes["data-claim"])
+					if claim == "" && name == "tspan" {
+						claim = inheritedClaim
+					}
 					if viz.HasFactualNumeral(text) && claim == "" {
 						issues = append(issues, VerifyIssue{Code: CodeArtUnboundFact, ID: figureID, Label: text,
 							Message: "a delivered SVG text run prints a number without a live claim binding",
@@ -224,10 +231,10 @@ func signalIntegrityIssues(rendered []byte) []VerifyIssue {
 			}
 		}
 		for child := node.FirstChild; child != nil; child = child.NextSibling {
-			walk(child, inSVG, inArt, figureID, artRoot)
+			walk(child, inSVG, inArt, figureID, artRoot, nextClaim)
 		}
 	}
-	walk(doc, false, false, "", nil)
+	walk(doc, false, false, "", nil, "")
 	for _, target := range targets {
 		if drawers[target] {
 			continue

@@ -311,10 +311,11 @@ func ParseSVG(markup string) (Geometry, bool) {
 		textDepth int
 	)
 	// scales tracks the cumulative scale()/matrix() factor of the open element
-	// chain. A delivered figure may carry a scaling transform, so the measured
-	// type size is the *rendered* size: a scale(0.3) group cannot hide a 14px
-	// label behind a 12px gate that only reads the authored font-size attribute.
+	// chain, and fontSizes tracks inherited font-size (resolving %, em, rem, pt,
+	// px) so <g font-size="4"><text> or <tspan font-size="20%"> can never slip
+	// past the 12px reading floor.
 	scales := []float64{1}
+	fontSizes := []float64{14}
 	for {
 		token, err := decoder.Token()
 		if err == io.EOF {
@@ -340,6 +341,9 @@ func ParseSVG(markup string) (Geometry, bool) {
 				scale = 1e-6
 			}
 			scales = append(scales, scale)
+			parentFont := fontSizes[len(fontSizes)-1]
+			fontSize := parseFontSize(attrs["font-size"], parentFont)
+			fontSizes = append(fontSizes, fontSize)
 			switch name {
 			case "svg":
 				if geo.HasViewBox {
@@ -376,7 +380,7 @@ func ParseSVG(markup string) (Geometry, bool) {
 				textBuf.Reset()
 				current = TextMark{
 					MarkID:  firstNonEmpty(attrs["data-mark"], attrs["id"], attrs["class"]),
-					Size:    parseNumber(attrs["font-size"], 14) * scale,
+					Size:    fontSize * scale,
 					Anchor:  attrs["text-anchor"],
 					Bold:    strings.EqualFold(attrs["font-weight"], "bold") || parseNumber(attrs["font-weight"], 0) >= 600,
 					Fill:    attrs["fill"],
@@ -389,6 +393,9 @@ func ParseSVG(markup string) (Geometry, bool) {
 				}
 			case "tspan":
 				if inText {
+					if spanSize := fontSize * scale; spanSize > 0 && (current.Size == 0 || spanSize < current.Size) {
+						current.Size = spanSize
+					}
 					continue
 				}
 			case "rect", "circle", "ellipse":
@@ -428,6 +435,9 @@ func ParseSVG(markup string) (Geometry, bool) {
 			if len(scales) > 1 {
 				scales = scales[:len(scales)-1]
 			}
+			if len(fontSizes) > 1 {
+				fontSizes = fontSizes[:len(fontSizes)-1]
+			}
 			if inText && depth == textDepth {
 				current.Text = strings.Join(strings.Fields(textBuf.String()), " ")
 				if current.Text != "" && current.Size > 0 {
@@ -463,6 +473,60 @@ func parseNumber(raw string, fallback float64) float64 {
 		return fallback
 	}
 	return parsed
+}
+
+// parseFontSize resolves an SVG font-size attribute against its inherited
+// parent size, handling px, %, em, rem, and pt units.
+func parseFontSize(raw string, parent float64) float64 {
+	trimmed := strings.ToLower(strings.TrimSpace(raw))
+	if trimmed == "" || trimmed == "inherit" {
+		return parent
+	}
+	switch {
+	case strings.HasSuffix(trimmed, "%"):
+		if v, err := strconv.ParseFloat(strings.TrimSpace(strings.TrimSuffix(trimmed, "%")), 64); err == nil && !math.IsNaN(v) && !math.IsInf(v, 0) {
+			if v <= 0 {
+				return 1e-6
+			}
+			return parent * (v / 100.0)
+		}
+	case strings.HasSuffix(trimmed, "rem"):
+		if v, err := strconv.ParseFloat(strings.TrimSpace(strings.TrimSuffix(trimmed, "rem")), 64); err == nil && !math.IsNaN(v) && !math.IsInf(v, 0) {
+			if v <= 0 {
+				return 1e-6
+			}
+			return 16.0 * v
+		}
+	case strings.HasSuffix(trimmed, "em"):
+		if v, err := strconv.ParseFloat(strings.TrimSpace(strings.TrimSuffix(trimmed, "em")), 64); err == nil && !math.IsNaN(v) && !math.IsInf(v, 0) {
+			if v <= 0 {
+				return 1e-6
+			}
+			return parent * v
+		}
+	case strings.HasSuffix(trimmed, "pt"):
+		if v, err := strconv.ParseFloat(strings.TrimSpace(strings.TrimSuffix(trimmed, "pt")), 64); err == nil && !math.IsNaN(v) && !math.IsInf(v, 0) {
+			if v <= 0 {
+				return 1e-6
+			}
+			return v * (4.0 / 3.0)
+		}
+	case strings.HasSuffix(trimmed, "px"):
+		if v, err := strconv.ParseFloat(strings.TrimSpace(strings.TrimSuffix(trimmed, "px")), 64); err == nil && !math.IsNaN(v) && !math.IsInf(v, 0) {
+			if v <= 0 {
+				return 1e-6
+			}
+			return v
+		}
+	default:
+		if v, err := strconv.ParseFloat(trimmed, 64); err == nil && !math.IsNaN(v) && !math.IsInf(v, 0) {
+			if v <= 0 {
+				return 1e-6
+			}
+			return v
+		}
+	}
+	return parent
 }
 
 // transformScale multiplies every scale() factor and every matrix() axis scale in
