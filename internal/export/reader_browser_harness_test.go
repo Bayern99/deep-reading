@@ -8,8 +8,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-const [chrome, htmlPath, inlinePath, hybridPath, frenchPath, widePath, noJSPath] = process.argv.slice(2);
-if (!chrome || !htmlPath || !inlinePath || !hybridPath || !frenchPath || !widePath || !noJSPath) throw new Error('usage: reader_runtime_browser_test.mjs <chrome> <reader.html> <inline.html> <hybrid.html> <french.html> <wide.html> <nojs.html>');
+const [chrome, htmlPath, inlinePath, hybridPath, frenchPath, widePath, noJSPath, interactivePath] = process.argv.slice(2);
+if (!chrome || !htmlPath || !inlinePath || !hybridPath || !frenchPath || !widePath || !noJSPath || !interactivePath) throw new Error('usage: reader_runtime_browser_test.mjs <chrome> <reader.html> <inline.html> <hybrid.html> <french.html> <wide.html> <nojs.html> <interactive.html>');
 const profile = mkdtempSync(join(tmpdir(), 'deepread-chrome-'));
 const browser = spawn(chrome, [
   '--headless=new', '--disable-gpu', '--no-sandbox', '--no-first-run',
@@ -140,6 +140,7 @@ try {
   await assert('reload canonicalizes initial history state', "history.state && history.state.drReader && history.state.chapter==='c02' && history.state.face==='genui' && history.state.hash==='#c02'");
   await hash('#c03-g-mod3'); await active('c03', 'genui');
   const blockID = await evaluate("document.querySelector('#c02 .dr-reading-block').id");
+  const headingBlockID = await evaluate("document.querySelector('#c02 .dr-block-anchor').id");
   await hash('#' + blockID); await active('c02', 'read');
   await assert('block navigation restores focus after reveal', 'document.activeElement.id===' + JSON.stringify(blockID));
 
@@ -154,6 +155,7 @@ try {
   await historyBack(); await active('c02', 'genui');
   await assert('history Back restores GenUI and hides return control', "document.querySelector('[data-back-genui]').hidden && history.state.face==='genui'");
   await historyForward(); await active('c02', 'read');
+  await assert('history Forward restores citation origin and return control', "!document.querySelector('[data-back-genui]').hidden && history.state.origin==='#c02-g-mod2'");
   await click('[data-language="original"]');
   await reload(); await active('c02', 'read');
   await assert('reload restores saved read/original state', "document.documentElement.getAttribute('data-lang-mode')==='original' && history.state.face==='read' && history.state.language==='original' && history.state.chapter==='c02'");
@@ -251,6 +253,19 @@ try {
     await assert(item.name + ' prose view hides modules without changing layout', "document.documentElement.getAttribute('data-face')==='" + item.name + "' && document.documentElement.getAttribute('data-inline-view')==='prose' && document.querySelector('#c02 .dr-sec-prose .dr-reading-block').getClientRects().length>0 && document.querySelector('#c02 .dr-module').getClientRects().length===0");
     await click('[data-inline-view-target="genui"]');
     await assert(item.name + ' GenUI view hides prose without changing layout', "document.documentElement.getAttribute('data-face')==='" + item.name + "' && document.documentElement.getAttribute('data-inline-view')==='genui' && document.querySelector('#c02 .dr-module').getClientRects().length>0 && document.querySelector('#c02 .dr-sec-prose .dr-reading-block').getClientRects().length===0");
+    await send('Emulation.setEmulatedMedia', { media: 'print' });
+    await assert(item.name + ' print in GenUI view reveals all prose images and charts', "(()=>{const images=[...document.querySelectorAll('.dr-sec-prose img')],chart=document.querySelector('#c02 .dr-chart svg');return images.length===4&&images.every(img=>img.getClientRects().length>0&&img.getBoundingClientRect().width>0)&&chart.getClientRects().length>0&&chart.getBoundingClientRect().width>0;})()");
+    await send('Emulation.setEmulatedMedia', { media: '' });
+    await click('[data-inline-view-target="prose"]');
+    await send('Emulation.setEmulatedMedia', { media: 'print' });
+    await assert(item.name + ' print in prose view reveals GenUI modules and charts', "(()=>{const module=document.querySelector('#c02 .dr-module'),chart=document.querySelector('#c02 .dr-chart svg');return module.getClientRects().length>0&&chart.getClientRects().length>0&&chart.getBoundingClientRect().width>0&&[...document.querySelectorAll('.dr-sec-prose img')].every(img=>img.getBoundingClientRect().width>0);})()");
+    await send('Emulation.setEmulatedMedia', { media: '' });
+    await click('[data-inline-view-target="genui"]');
+    await hash('#' + headingBlockID);
+    await assert(item.name + ' heading block anchor reveals hidden prose on navigation', "document.documentElement.getAttribute('data-inline-view')==='prose' && document.getElementById(" + JSON.stringify(headingBlockID) + ").getClientRects().length>0");
+    await click('[data-inline-view-target="genui"]');
+    await reload();
+    await assert(item.name + ' heading block anchor reveals hidden prose after reload', "location.hash===" + JSON.stringify('#' + headingBlockID) + " && document.documentElement.getAttribute('data-inline-view')==='prose' && document.getElementById(" + JSON.stringify(headingBlockID) + ").getClientRects().length>0");
     await hash('#' + blockID);
     await assert(item.name + ' prose citation hash reveals its hidden target', "document.documentElement.getAttribute('data-inline-view')==='prose' && document.getElementById(" + JSON.stringify(blockID) + ").getClientRects().length>0");
     await click('[data-inline-view-target="mixed"]');
@@ -268,6 +283,20 @@ try {
   await assert('French bilingual status is language-derived', "document.querySelector('[data-language-status]').textContent==='预览语言：FR / EN'");
   await click('[data-language="translated"]');
   await assert('French translated status is FR', "document.querySelector('[data-language-status]').textContent==='预览语言：FR'");
+
+  await navigate(pathToFileURL(interactivePath).href);
+  await click('.dr-island [data-control][data-value-index="1"]');
+  await assert('interactive island enters alternate state', "document.querySelector('.dr-island').getAttribute('data-state')==='1' && !document.querySelector('.dr-island-output img')");
+  await click('.dr-island [data-control][data-value-index="0"]');
+  await evaluate("(()=>{const img=document.querySelector('.dr-island-output img');return img.complete?true:new Promise(resolve=>{img.addEventListener('load',resolve,{once:true});img.addEventListener('error',resolve,{once:true});});})()");
+  await assert('island 0-1-0 restores cached image payload', "(()=>{const img=document.querySelector('.dr-island-output img');return document.querySelector('.dr-island').getAttribute('data-state')==='0'&&img&&img.getAttribute('src').startsWith('data:image/png;base64,')&&img.naturalWidth===1;})()");
+  await evaluate("document.querySelector('.dr-island-output .dr-popover-trigger').scrollIntoView({block:'center',behavior:'instant'})");
+  await click('.dr-island-output .dr-popover-trigger');
+  await assert('delegated popover aligns after island replacement', "(()=>{const trigger=document.querySelector('.dr-island-output .dr-popover-trigger'),popover=document.getElementById(trigger.getAttribute('popovertarget'));if(!popover.matches(':popover-open'))return false;const a=trigger.getBoundingClientRect(),b=popover.getBoundingClientRect(),expectedLeft=Math.max(8,Math.min(a.left,innerWidth-b.width-8));return Math.abs(b.left-expectedLeft)<2&&Math.min(Math.abs(b.top-a.bottom),Math.abs(a.top-b.bottom))<12;})()");
+  await click('.dr-island-output .dr-popover-trigger');
+  await click('.dr-island-output img');
+  await assert('restored island image fills the lightbox', "(()=>{const source=document.querySelector('.dr-island-output img'),dialog=document.querySelector('#dr-image-lightbox'),image=dialog.querySelector('[data-lightbox-image]');return dialog.open&&image.src===source.src&&image.naturalWidth===1;})()");
+  await click('[data-dialog-close]');
 
   await navigate(pathToFileURL(noJSPath).href);
   await assert('no-js Chrome keeps links chapters and direct images usable', "!document.querySelector('script') && document.querySelectorAll('#c01 a[href=\"https://example.org/search?id=\"]').length===2 && document.querySelectorAll('article.dr-chapter:not([hidden])').length===3 && [...document.querySelectorAll('article img')].every(i=>i.getAttribute('src').startsWith('data:image/png;base64,')) && !document.querySelector('#dr-image-lightbox')");

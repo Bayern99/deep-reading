@@ -50,15 +50,48 @@ type exportChapter struct {
 	mode      string
 }
 
+// sectionPath accepts both the legacy string representation and the array
+// representation emitted by book ingestion. Its string value is the clean,
+// display-ready TOC group label.
+type sectionPath string
+
+func (p *sectionPath) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "null" {
+		*p = ""
+		return nil
+	}
+	if strings.HasPrefix(trimmed, `"`) {
+		var legacy string
+		if err := json.Unmarshal(data, &legacy); err != nil {
+			return err
+		}
+		*p = sectionPath(strings.TrimSpace(legacy))
+		return nil
+	}
+	var segments []string
+	if err := json.Unmarshal(data, &segments); err != nil {
+		return fmt.Errorf("sectionPath must be a string or an array of strings: %w", err)
+	}
+	clean := make([]string, 0, len(segments))
+	for _, segment := range segments {
+		if segment = strings.TrimSpace(segment); segment != "" {
+			clean = append(clean, segment)
+		}
+	}
+	*p = sectionPath(strings.Join(clean, " / "))
+	return nil
+}
+
 type bookChapterManifest struct {
-	Index       int    `json:"index"`
-	Slug        string `json:"slug"`
-	Title       string `json:"title"`
-	DocPath     string `json:"docPath"`
-	Section     string `json:"section,omitempty"`
-	SectionPath string `json:"sectionPath,omitempty"`
-	Topic       string `json:"topic,omitempty"`
-	Group       string `json:"group,omitempty"`
+	Index       int         `json:"index"`
+	Slug        string      `json:"slug"`
+	Title       string      `json:"title"`
+	DocPath     string      `json:"docPath"`
+	Section     string      `json:"section,omitempty"`
+	SectionPath sectionPath `json:"sectionPath,omitempty"`
+	Topic       string      `json:"topic,omitempty"`
+	Group       string      `json:"group,omitempty"`
 }
 
 type bookManifest struct {
@@ -310,7 +343,7 @@ func exportChapters(input docPathsWithTitle, outPath string, opts ExportOptions,
 		if i < len(input.chapterInfo) {
 			info := input.chapterInfo[i]
 			chapter.tocTitle = strings.TrimSpace(info.Title)
-			chapter.group = firstNonEmptyString(info.Section, info.SectionPath, info.Topic, info.Group)
+			chapter.group = firstNonEmptyString(string(info.SectionPath), info.Section, info.Topic, info.Group)
 			chapter.number = info.Index
 		}
 		if chapter.tocTitle == "" {
@@ -342,7 +375,7 @@ func exportChapters(input docPathsWithTitle, outPath string, opts ExportOptions,
 		}
 	}
 	plainStaticRead := face == "read" && len(chapters) == 1 && chapters[0].mode == bundle.ReadModeOriginal && chapters[0].parsed == nil
-	store := &sharedImageStore{external: opts.ExternalAssets, dedupeInline: !opts.NoJS && face != "margin" && !plainStaticRead, assets: map[string]*imageAsset{}}
+	store := &sharedImageStore{external: opts.ExternalAssets, dedupeInline: !opts.NoJS && face != "margin", assets: map[string]*imageAsset{}}
 	store.preserveExternalNames = plainStaticRead && !input.aggregate
 	for _, chapter := range chapters {
 		chapter.images = newImageTransformer(imageOptions{docPath: chapter.docPath, docDir: filepath.Dir(chapter.docPath), external: opts.ExternalAssets, maxImageBytes: opts.MaxImageBytes, shared: store, protectedDocs: protectedDocs, protectedPaths: extraProtected})
@@ -528,7 +561,16 @@ func renderExportDocument(chapters []*exportChapter, input docPathsWithTitle, ou
 		lang = "en"
 	}
 	plainStaticRead := face == "read" && len(chapters) == 1 && chapters[0].mode == bundle.ReadModeOriginal && chapters[0].parsed == nil
-	runtimeEnabled := !opts.NoJS && face != "margin" && !plainStaticRead
+	repeatedStaticReadImages := false
+	if plainStaticRead && !opts.NoJS && !opts.ExternalAssets {
+		for _, asset := range store.assets {
+			if asset.refs > 1 && asset.inlineURI != "" {
+				repeatedStaticReadImages = true
+				break
+			}
+		}
+	}
+	runtimeEnabled := !opts.NoJS && face != "margin" && (!plainStaticRead || repeatedStaticReadImages)
 	if runtimeEnabled && strings.Contains(body.String(), "<img") {
 		body.WriteString(`<dialog class="dr-image-lightbox" id="dr-image-lightbox" data-zoom="fit" aria-label="图片放大预览"><button type="button" class="dr-dialog-zoom" data-lightbox-zoom aria-pressed="false">1:1 原尺寸</button><button type="button" class="dr-dialog-close" data-dialog-close aria-label="关闭图片预览">关闭 ×</button><figure><div class="dr-image-viewport" data-lightbox-viewport><img data-lightbox-image alt=""></div><figcaption data-lightbox-caption></figcaption></figure></dialog>`)
 	}
@@ -537,7 +579,7 @@ func renderExportDocument(chapters []*exportChapter, input docPathsWithTitle, ou
 		return ExportResult{}, err
 	}
 	csp := exportContentSecurityPolicy(opts.ExternalAssets, !runtimeEnabled)
-	if plainStaticRead && !opts.NoJS {
+	if plainStaticRead && !opts.NoJS && !runtimeEnabled {
 		csp = contentSecurityPolicy
 		if opts.ExternalAssets {
 			csp = externalContentSecurityPolicy

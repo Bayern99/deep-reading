@@ -270,6 +270,15 @@ html:not(.dr-js) .dr-source-popover:popover-open, html:not(.dr-js) .dr-popover-c
   .dr-topbar, .dr-back-genui, .dr-chapter-nav, .dr-island-controls, .dr-image-lightbox { display: none !important; }
   .dr-face, .dr-orig, .dr-translated, article.dr-chapter[data-chapter] { display: block !important; }
   article.dr-chapter[data-chapter][hidden] { display: block !important; }
+  .dr-js[data-face="inline"] .dr-inline-module,
+  .dr-js[data-face="hybrid"] .dr-inline-module,
+  .dr-js[data-face="hybrid"] .dr-hybrid-hero,
+  .dr-js[data-face="inline"] .dr-sec-prose > .dr-translated > :not(h1),
+  .dr-js[data-face="inline"] .dr-sec-prose > .dr-orig > .dr-orig-full > :not(h1),
+  .dr-js[data-face="inline"] .dr-sec-prose > :not(h1):not(.dr-translated):not(.dr-orig),
+  .dr-js[data-face="hybrid"] .dr-sec-prose > .dr-translated > :not(h1),
+  .dr-js[data-face="hybrid"] .dr-sec-prose > .dr-orig > .dr-orig-full > :not(h1),
+  .dr-js[data-face="hybrid"] .dr-sec-prose > :not(h1):not(.dr-translated):not(.dr-orig) { display: revert !important; }
   .dr-module, .dr-quote, .dr-chart, .dr-table-wrap, figure, img, svg { break-inside: avoid; }
   .dr-table-wrap, .dr-chart, .dr-svg-frame { overflow-x: visible; }
   .dr-chart svg, .dr-svg { min-width: 0 !important; }

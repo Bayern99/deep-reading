@@ -3,12 +3,16 @@ package export
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/json"
 	"image"
 	"image/png"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"deepread/internal/bundle"
+	"deepread/internal/view"
 )
 
 func writeWideImageDocument(t *testing.T) (string, string) {
@@ -45,10 +49,85 @@ func writeWideImageBrowserFixture(t *testing.T) string {
 	t.Helper()
 	doc, _ := writeWideImageDocument(t)
 	out := filepath.Join(filepath.Dir(doc), "wide.html")
-	if _, err := Export(doc, out, ExportOptions{Face: "dual"}); err != nil {
+	if _, err := Export(doc, out, ExportOptions{Face: "read"}); err != nil {
 		t.Fatalf("wide image browser fixture: %v", err)
 	}
 	return out
+}
+
+func writeInteractiveImageBrowserFixture(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	doc := filepath.Join(dir, "interactive.md")
+	raw := "# Interactive image\n\n## Scenario\n\nProse evidence.\n"
+	if err := os.WriteFile(doc, []byte(raw), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	manifest := bundle.Manifest{BundleID: "IA", Profile: bundle.ProfileCanvas}
+	if err := bundle.SaveManifest(doc, manifest); err != nil {
+		t.Fatal(err)
+	}
+	writeImageFixture(t, doc, "assets/pixel.png", testPixelPNG(t))
+	statements := "root = Col([mod])\n$mode = \"0\"\nmod = Source([\"s1\"], [SegmentedControl($mode, [\"0\", \"1\"]), $mode == \"0\" ? Col([Image(\"assets/pixel.png\", \"Reactive pixel\"), Popover(Button(\"Open\"), Text(\"Reactive detail\"))]) : Text(\"Alternate state\")])"
+	writeExportView(t, doc, statements, map[string]view.SourceRef{"s1": {Heading: "Scenario", Occurrence: 1}})
+	out := filepath.Join(dir, "interactive.html")
+	if _, err := Export(doc, out, ExportOptions{Face: "dual"}); err != nil {
+		t.Fatalf("interactive image browser fixture: %v", err)
+	}
+	return out
+}
+
+func TestBookManifestSectionPathCompatibility(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{name: "nested array", raw: `{"chapters":[{"section":"Science","sectionPath":[" Science ","AI"," "]}]}`, want: "Science / AI"},
+		{name: "legacy string", raw: `{"chapters":[{"sectionPath":"Science"}]}`, want: "Science"},
+		{name: "flat book", raw: `{"chapters":[{}]}`, want: ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var metadata bookManifest
+			if err := json.Unmarshal([]byte(tc.raw), &metadata); err != nil {
+				t.Fatalf("sectionPath compatibility unmarshal: %v", err)
+			}
+			chapter := metadata.Chapters[0]
+			if got := firstNonEmptyString(string(chapter.SectionPath), chapter.Section); got != tc.want {
+				t.Fatalf("TOC group = %q, want %q", got, tc.want)
+			}
+		})
+	}
+	var metadata bookManifest
+	if err := json.Unmarshal([]byte(`{"chapters":[{"sectionPath":42}]}`), &metadata); err == nil {
+		t.Fatal("numeric sectionPath was accepted")
+	}
+}
+
+func TestReaderSingleDocReadRepeatedImagesUseDeduplicatedRuntime(t *testing.T) {
+	doc, payload := writeWideImageDocument(t)
+	out := filepath.Join(filepath.Dir(doc), "wide-read.html")
+	result, err := Export(doc, out, ExportOptions{Face: "read"})
+	if err != nil {
+		t.Fatalf("single-doc read with 12 repeated images exceeded its budget: %v", err)
+	}
+	if result.Bytes >= 1<<20 {
+		t.Fatalf("single-doc read HTML size = %d, want under 1 MiB", result.Bytes)
+	}
+	rendered := readReaderOutput(t, out)
+	if got := strings.Count(rendered, payload); got != 1 {
+		t.Fatalf("single-doc read Base64 payload copies = %d, want 1", got)
+	}
+	if got := strings.Count(rendered, `data-img-hash=`); got != 12 {
+		t.Fatalf("single-doc read real image references = %d, want 12", got)
+	}
+	if got := strings.Count(rendered, "<script>"); got != 1 {
+		t.Fatalf("single-doc read script count = %d, want 1", got)
+	}
+	if !strings.Contains(rendered, "script-src 'sha256-"+runtimeCSPHash()+"'") || !strings.Contains(rendered, `id="dr-image-lightbox"`) {
+		t.Fatal("single-doc read deduplication runtime is not CSP-pinned or lacks image hydration UI")
+	}
 }
 
 func TestReaderRepeatedQueryLinksAndInertTemplateIDs(t *testing.T) {
@@ -146,6 +225,11 @@ func TestReaderRuntimeNavigationInlinePopoverAndZoomContracts(t *testing.T) {
 		`function positionPopover(trigger)`,
 		`function setLightboxZoom(natural)`,
 		`function hydrateImages(scope)`,
+		`var imgSrcByHash={}`,
+		`cacheImageSources(d)`,
+		`origin:origin,originInlineView:originInlineView`,
+		`function proseTarget(el)`,
+		`d.addEventListener('toggle'`,
 	} {
 		if !strings.Contains(runtimeJS, want) {
 			t.Errorf("constant reader runtime missing regression contract %q", want)

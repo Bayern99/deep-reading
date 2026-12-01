@@ -102,6 +102,9 @@ func writeReaderBookFixtureWithLang(t *testing.T, targetLang string) readerBookF
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Chapter two exercises the #30 array representation; chapter three keeps
+	// the legacy string representation and must join the same TOC group.
+	rawMetadata = []byte(strings.Replace(string(rawMetadata), `"sectionPath":"Analysis"`, `"sectionPath":["Analysis"]`, 1))
 	if err := os.WriteFile(filepath.Join(bookDir, "book.json"), rawMetadata, 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -278,13 +281,14 @@ func TestReaderRuntimeBrowserBehavior(t *testing.T) {
 	}
 	frenchFixture := writeReaderBookFixtureWithLang(t, "fr")
 	widePath := writeWideImageBrowserFixture(t)
+	interactivePath := writeInteractiveImageBrowserFixture(t)
 	harnessPath := filepath.Join(t.TempDir(), "reader_runtime_browser_test.mjs")
 	if err := os.WriteFile(harnessPath, []byte(readerBrowserHarness), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
-	command := exec.CommandContext(ctx, node, harnessPath, chrome, fixture.outPath, inlinePath, hybridPath, frenchFixture.outPath, widePath, noJSPath)
+	command := exec.CommandContext(ctx, node, harnessPath, chrome, fixture.outPath, inlinePath, hybridPath, frenchFixture.outPath, widePath, noJSPath, interactivePath)
 	output, err := command.CombinedOutput()
 	if ctx.Err() != nil {
 		t.Fatalf("browser behavior test timed out: %v\n%s", ctx.Err(), output)
