@@ -17,6 +17,7 @@ type htmlConversion struct {
 	FirstHeading  string
 	DocumentTitle string
 	WordCount     int
+	TableCount    int
 }
 
 type htmlRenderer struct {
@@ -39,6 +40,7 @@ func convertHTMLToMarkdown(data []byte, resolve chapterImageResolver) (htmlConve
 		FirstHeading:  r.firstHeading,
 		DocumentTitle: cleanInline(findElementText(doc, "title")),
 		WordCount:     plainWordCount(visibleProseText(doc)),
+		TableCount:    countElements(doc, "table"),
 	}, nil
 }
 
@@ -220,7 +222,11 @@ func (r *htmlRenderer) renderImage(n *html.Node) (string, error) {
 	if src == "" || r.resolveImage == nil {
 		return alt, nil
 	}
-	ref, err := r.resolveImage(strings.TrimSpace(src), alt)
+	caption := alt
+	if figcaption := figureCaption(n); figcaption != "" {
+		caption = figcaption
+	}
+	ref, err := r.resolveImage(strings.TrimSpace(src), caption)
 	if err != nil {
 		return "", err
 	}
@@ -228,6 +234,28 @@ func (r *htmlRenderer) renderImage(n *html.Node) (string, error) {
 		return alt, nil
 	}
 	return "![" + strings.ReplaceAll(alt, "]", "\\]") + "](" + ref + ")", nil
+}
+
+func figureCaption(image *html.Node) string {
+	for parent := image.Parent; parent != nil; parent = parent.Parent {
+		if parent.Type != html.ElementNode || !strings.EqualFold(parent.Data, "figure") {
+			continue
+		}
+		var find func(*html.Node) string
+		find = func(node *html.Node) string {
+			if node.Type == html.ElementNode && strings.EqualFold(node.Data, "figcaption") {
+				return cleanInline(nodeText(node))
+			}
+			for child := node.FirstChild; child != nil; child = child.NextSibling {
+				if caption := find(child); caption != "" {
+					return caption
+				}
+			}
+			return ""
+		}
+		return find(parent)
+	}
+	return ""
 }
 
 func (r *htmlRenderer) renderList(n *html.Node, depth int) (string, error) {
@@ -383,6 +411,17 @@ func nodeText(n *html.Node) string {
 		out.WriteString(nodeText(child))
 	}
 	return out.String()
+}
+
+func countElements(n *html.Node, name string) int {
+	count := 0
+	if n.Type == html.ElementNode && strings.EqualFold(n.Data, name) {
+		count++
+	}
+	for child := n.FirstChild; child != nil; child = child.NextSibling {
+		count += countElements(child, name)
+	}
+	return count
 }
 
 func findElementText(n *html.Node, name string) string {

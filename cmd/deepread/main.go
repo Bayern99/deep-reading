@@ -28,7 +28,7 @@ deepread — 为一篇 Markdown 文章或一本 EPUB 电子书生成原文保真
 Usage / 用法:
   deepread <command> [flags] <doc.md>
 
-Commands (10) / 命令:
+Commands (11) / 命令:
   ingest   <src.md|book.epub> -o <out-dir>
            [--lang <bcp47>] [--source-lang <bcp47>] [--mode original|translated|bilingual]
       Import a Markdown file or EPUB into a new document bundle directory.
@@ -37,6 +37,11 @@ Commands (10) / 命令:
   inspect  <doc.md> [--heading <text> [--occurrence <n>]] [--lines <start>:<end>]
       Report bundle state (revision, viewHash, reader contract, translation
       coverage, sections, open notes) and an optional excerpt.
+
+  plan     <book-dir> [--init|--show|--confirm] [--scope <scope>]
+           [--flagship <chapters>] [--standard <chapters>]
+           [--read-only <chapters>] [--exclude <chapters>] [--note <text>]
+      Propose, inspect, assign tiers to, or confirm .deepread/reading-plan.json.
 
   prepare  <doc.md> --breaks <file|->
       Insert synthetic H2 anchors (JSON array of {beforeLine, title}).
@@ -72,12 +77,13 @@ Commands (10) / 命令:
 
   export   <doc.md> -o <out.html> [flags]
   export   <doc1.md> <doc2.md> ... -o <out.html> [--title <t>] [flags]
-  export   --book <book-dir> [--chapters <spec>] -o <out.html> [--title <t>] [flags]
+  export   --book <book-dir> [--chapters <spec>] [--all-chapters] [--scope <scope>]
+           [--allow-stale-clean] -o <out.html> [--title <t>] [flags]
       Render one unified offline reader page (single doc, chapter list, or book).
       Flags: --face inline|dual|genui|read|margin  --lang auto|original|<bcp47>
              --mode auto|original|translated|bilingual  --no-js
              --allow-partial-translation  --external-assets
-             --max-bytes <n>  --max-image-bytes <n>
+             --allow-stale-clean  --max-bytes <n>  --max-image-bytes <n>
 
 Global / 全局:
   --help, -h    Show this help / 显示帮助.
@@ -145,6 +151,8 @@ func execute(stdin io.Reader, argv []string, stdout io.Writer) error {
 		return runPrepare(stdin, args, stdout)
 	case "inspect":
 		return runInspect(args, stdout)
+	case "plan":
+		return runPlan(args, stdout)
 	case "catalog":
 		return runCatalog(args, stdout)
 	case "blocks":
@@ -320,6 +328,70 @@ func runInspect(args []string, stdout io.Writer) error {
 		return err
 	}
 	return writeJSON(stdout, report)
+}
+
+func runPlan(args []string, stdout io.Writer) error {
+	fl, err := parseFlags(args, map[string]flagKind{
+		"init":      flagBool,
+		"show":      flagBool,
+		"confirm":   flagBool,
+		"scope":     flagString,
+		"flagship":  flagCommaSlice,
+		"standard":  flagCommaSlice,
+		"read-only": flagCommaSlice,
+		"exclude":   flagCommaSlice,
+		"note":      flagString,
+		"help":      flagBool,
+	})
+	if err != nil {
+		return err
+	}
+	if fl.bool("help") {
+		fmt.Fprint(stdout, usageText)
+		return nil
+	}
+	bookDir, err := fl.singleArg("<book-dir>")
+	if err != nil {
+		return err
+	}
+	actions := 0
+	for _, selected := range []bool{fl.bool("init"), fl.bool("show"), fl.bool("confirm")} {
+		if selected {
+			actions++
+		}
+	}
+	if actions > 1 {
+		return &usageError{message: "plan accepts only one of --init, --show, or --confirm"}
+	}
+	assignments := map[string][]string{
+		bundle.TierFlagship: fl.list("flagship"),
+		bundle.TierStandard: fl.list("standard"),
+		bundle.TierReadOnly: fl.list("read-only"),
+		bundle.TierExclude:  fl.list("exclude"),
+	}
+	hasAssignments := false
+	for _, selectors := range assignments {
+		if len(selectors) > 0 {
+			hasAssignments = true
+			break
+		}
+	}
+	showByDefault := actions == 0 && !hasAssignments && strings.TrimSpace(fl.str("scope")) == ""
+	plan, err := bundle.ConfigureReadingPlan(bookDir, bundle.ReadingPlanOptions{
+		Init:          fl.bool("init"),
+		Show:          fl.bool("show") || showByDefault,
+		Confirm:       fl.bool("confirm"),
+		Scope:         fl.str("scope"),
+		ConfirmedNote: fl.str("note"),
+		Assignments:   assignments,
+	})
+	if err != nil {
+		if errors.Is(err, bundle.ErrInvalidReadingPlan) {
+			return &rejectionError{code: "INVALID_READING_PLAN", message: err.Error(), hint: "Run `deepread plan <book-dir> --init`, assign valid tiers, then confirm with --confirm."}
+		}
+		return err
+	}
+	return writeJSON(stdout, plan)
 }
 
 func runCatalog(args []string, stdout io.Writer) error {
@@ -749,6 +821,9 @@ func runExport(args []string, stdout io.Writer) error {
 		"mode":                      flagString,
 		"book":                      flagString,
 		"chapters":                  flagCommaSlice,
+		"all-chapters":              flagBool,
+		"scope":                     flagString,
+		"allow-stale-clean":         flagBool,
 		"no-js":                     flagBool,
 		"allow-partial-translation": flagBool,
 		"external-assets":           flagBool,
@@ -773,6 +848,9 @@ func runExport(args []string, stdout io.Writer) error {
 		if len(chapters) > 0 {
 			return &usageError{message: "--chapters requires --book <book-dir>"}
 		}
+		if fl.bool("all-chapters") || strings.TrimSpace(fl.str("scope")) != "" || fl.bool("allow-stale-clean") {
+			return &usageError{message: "--all-chapters, --scope, and --allow-stale-clean require --book <book-dir>"}
+		}
 		if len(fl.pos) == 0 {
 			return &usageError{message: "missing <doc.md> argument (or pass --book <book-dir>)"}
 		}
@@ -785,7 +863,13 @@ func runExport(args []string, stdout io.Writer) error {
 		Face:                    strings.TrimSpace(fl.str("face")),
 		NoJS:                    fl.bool("no-js"),
 		AllowPartialTranslation: fl.bool("allow-partial-translation"),
+		AllowStaleClean:         fl.bool("allow-stale-clean"),
 		ExternalAssets:          fl.bool("external-assets"),
+		Scope:                   strings.TrimSpace(fl.str("scope")),
+		AllChapters:             fl.bool("all-chapters"),
+	}
+	if opts.AllChapters && len(chapters) == 0 {
+		chapters = []string{"all"}
 	}
 	switch opts.Face {
 	case "", "inline", "hybrid", "dual", "genui", "read", "margin":
@@ -1195,6 +1279,30 @@ func writeError(w io.Writer, err error) int {
 			Message: err.Error(),
 			Hint:    "Pass a BCP 47 tag such as zh-CN, en, ja, or pt-BR.",
 		}
+	case errors.Is(err, export.ErrReadingPlanRequired):
+		code = 3
+		body = errorBody{
+			Code:    "READING_PLAN_REQUIRED",
+			Message: err.Error(),
+			Hint:    "Run `deepread plan <book-dir> --init`, review section groups and tiers, confirm with `deepread plan <book-dir> --confirm --scope <scope>`, or pass an explicit --chapters/--all-chapters/--scope override.",
+		}
+	case errors.Is(err, export.ErrStaleCleanRules):
+		code = 3
+		body = errorBody{
+			Code:    "STALE_CLEAN_RULES",
+			Message: err.Error(),
+			Hint:    "Re-ingest the EPUB with the current deepread binary so cleaning, post-clean word counts, roles, and media inventory are refreshed; use --allow-stale-clean only for an explicit legacy preview.",
+		}
+	case errors.Is(err, export.ErrChapterSelection):
+		code = 3
+		body = errorBody{
+			Code:    "CHAPTER_SELECTION_EMPTY",
+			Message: err.Error(),
+			Hint:    "Choose an existing chapter, section, title, slug, or role; use --scope all or --all-chapters for the full book.",
+		}
+	case errors.Is(err, bundle.ErrInvalidReadingPlan):
+		code = 3
+		body = errorBody{Code: "INVALID_READING_PLAN", Message: err.Error(), Hint: "Inspect or rebuild the plan with `deepread plan <book-dir> --init`, then confirm valid tiers and scope."}
 	case errors.Is(err, export.ErrAssetBudgetExceeded):
 		code = 3
 		body = errorBody{

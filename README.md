@@ -150,17 +150,18 @@ Reply concisely with:
 
 Read [SKILL.md](SKILL.md) in full before running your first real deep-reading task. Core invariants:
 
-- **Step 0 reading contract**: decide `targetLang`, `mode`, `scope`, and delivery (**one** unified offline HTML) before writing anything. If the user already named a language, adopt it immediately and do not ask again.
+- **Step 0 reading contract**: decide `targetLang`, `mode`, `scope`, and delivery (**one** unified offline HTML) before writing anything. If the user already named a language, adopt it immediately and do not ask again. For more than 5 content chapters without an explicit chapter/topic/all scope, present the ingested section groups and proposed tiers, then wait for user confirmation before editing.
 - **One document per bundle directory**: Every article or EPUB chapter owns its own directory (`<doc>.md`, `assets/`, `.deepread/`). Never mix two documents in one directory.
 - **Prose-by-Reference**: Original prose paragraphs are never rewritten, and translations never overwrite them; GenUI scaffolds live in `.<doc>.genui.json` (full 50-component canvas by default, `--profile margin` for the legacy 10 primitives) and translations live in `.deepread/translations/<lang>.json`.
 - **Parallel translation layer**: `deepread blocks` lists the live units, `deepread translate` stores `{id, sourceHash, text}` batches from JSON, `{"entries":[…]}` or JSONL, and `inspect` reports `coveragePct`/`staleBlocks`. Export refuses translated/bilingual output until coverage is 100% with zero stale blocks.
-- **Two-phase EPUB, one unified HTML**: `deepread ingest book.epub -o <dir>` extracts `index.md`, `book.json`, and isolated chapter bundles under `chapters/<NN>-<slug>/chapter.md`; deliver with `deepread export --book <dir> --chapters <spec> -o <one>.html`.
+- **Two-phase EPUB, one unified HTML**: `deepread ingest book.epub -o <dir>` extracts `index.md`, `book.json` (section hierarchy, stable IDs, post-clean counts, roles, and source-image occurrences), and isolated chapter bundles under `chapters/<NN>-<slug>/chapter.md`. Confirm `.deepread/reading-plan.json` with `deepread plan`; deliver with `deepread export --book <dir> --chapters <spec> -o <one>.html`.
 - **Dual-face offline reader**: `深读 ↔ 原文` switching, `查看原文 ↗` paragraph anchors from `--cite`, reactive islands pre-rendered by Go, and a single constant runtime script pinned by a SHA-256 CSP hash (`--no-js` for a static page). Images inline under hard byte budgets (512 KiB/image, 1.5 MiB page) or ship beside the HTML with `--external-assets`.
 - **Short-code feedback loop**: Every module shows `<bundleId>·<statement>@r<rev>` so readers can reply in chat and trigger idempotent `note add` + compacted CAS `patch`.
 
 ```bash
 deepread ingest    <article.md|book.epub> -o <bundle-dir> [--lang <bcp47>] [--source-lang <bcp47>] [--mode original|translated|bilingual]
 deepread inspect   <doc.md> [--heading <h> [--occurrence <n>] | --lines <a:b>]
+deepread plan      <book-dir> [--init|--show|--confirm] [--scope <scope>] [--flagship <spec>] [--standard <spec>] [--read-only <spec>] [--exclude <spec>]
 deepread prepare   <doc.md> --breaks <file|->
 deepread catalog   [--profile canvas|margin]
 deepread blocks    <doc.md>
@@ -169,6 +170,7 @@ deepread translate <doc.md> --lang <bcp47> --input <file|-> [--mode translated|b
 deepread note add  <doc.md> (--node <stmt> [--source <srcId>] | --heading <h>) --text "<note>" [--rev <r>] [--msg-id <id>]
 deepread patch     <doc.md> --replace <stmt> --expect-hash <sha256> --statements <file|-> [--resolve-note <id>]
 deepread export    <doc.md> -o <out.html>                     # or: <doc1.md> <doc2.md> … / --book <dir> --chapters <spec>
+# Large books require a confirmed plan unless --chapters, --all-chapters, or --scope is explicit.
 ```
 
 ## Development & Verification

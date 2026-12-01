@@ -29,6 +29,9 @@ const (
 
 var ErrAssetBudgetExceeded = errors.New("asset budget exceeded")
 var ErrUnsafeAssetPath = errors.New("unsafe asset path")
+var ErrReadingPlanRequired = errors.New("confirmed reading plan required")
+var ErrStaleCleanRules = errors.New("stale clean rules")
+var ErrChapterSelection = errors.New("chapter selection matched no exportable chapters")
 
 // ExportOptions configures an HTML export. Empty Face, Lang and Mode preserve
 // the bundle's reading contract while selecting the v0.3 dual-face reader.
@@ -42,24 +45,36 @@ type ExportOptions struct {
 	Mode                    string // auto | original | translated | bilingual
 	NoJS                    bool
 	AllowPartialTranslation bool
+	AllowStaleClean         bool
+	Scope                   string
+	AllChapters             bool
 }
 
 // ExportResult describes the generated standalone HTML document.
+type ChapterExportInfo struct {
+	DocPath  string `json:"docPath"`
+	StableID string `json:"stableId,omitempty"`
+	Title    string `json:"title"`
+	Role     string `json:"role,omitempty"`
+	Tier     string `json:"tier"`
+}
+
 type ExportResult struct {
-	DocPath      string   `json:"docPath"`
-	OutPath      string   `json:"outPath"`
-	BundleID     string   `json:"bundleId"`
-	Revision     int      `json:"revision"`
-	Bytes        int      `json:"bytes"`
-	ModuleCount  int      `json:"moduleCount"`
-	ImageCount   int      `json:"imageCount"`
-	AssetMode    string   `json:"assetMode"`
-	Warnings     []string `json:"warnings,omitempty"`
-	Face         string   `json:"face"`
-	Lang         string   `json:"lang"`
-	Mode         string   `json:"mode"`
-	ChapterCount int      `json:"chapterCount"`
-	IslandCount  int      `json:"islandCount"`
+	DocPath      string              `json:"docPath"`
+	OutPath      string              `json:"outPath"`
+	BundleID     string              `json:"bundleId"`
+	Revision     int                 `json:"revision"`
+	Bytes        int                 `json:"bytes"`
+	ModuleCount  int                 `json:"moduleCount"`
+	ImageCount   int                 `json:"imageCount"`
+	AssetMode    string              `json:"assetMode"`
+	Warnings     []string            `json:"warnings,omitempty"`
+	Face         string              `json:"face"`
+	Lang         string              `json:"lang"`
+	Mode         string              `json:"mode"`
+	ChapterCount int                 `json:"chapterCount"`
+	IslandCount  int                 `json:"islandCount"`
+	Chapters     []ChapterExportInfo `json:"chapters,omitempty"`
 }
 
 // Export reads one DeepRead bundle and atomically publishes its reader.

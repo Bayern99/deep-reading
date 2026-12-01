@@ -119,13 +119,16 @@ func ingestMarkdown(srcPath, outDir string, opts Options) (Result, error) {
 	cleanupStage = false
 
 	return Result{
-		Kind:       "markdown",
-		Title:      markdownTitle(rewritten, filepath.Base(srcPath)),
-		OutDir:     outDir,
-		DocPath:    filepath.Base(srcPath),
-		BundleID:   manifest.BundleID,
-		ImageCount: len(images),
-		Reader:     manifest.Reader,
+		Kind:              "markdown",
+		Title:             markdownTitle(rewritten, filepath.Base(srcPath)),
+		OutDir:            outDir,
+		DocPath:           filepath.Base(srcPath),
+		BundleID:          manifest.BundleID,
+		ImageCount:        len(images),
+		IngestVersion:     CurrentIngestVersion,
+		CleanRulesVersion: CurrentCleanRulesVersion,
+		InputDigest:       bundle.SHA256Hex(raw),
+		Reader:            manifest.Reader,
 	}, nil
 }
 

@@ -17,6 +17,7 @@ import (
 
 	"deepread/internal/bundle"
 	"deepread/internal/genuikit"
+	"deepread/internal/ingest"
 	"deepread/internal/markdown"
 	"deepread/internal/openuilang"
 	"deepread/internal/view"
@@ -33,6 +34,10 @@ type exportChapter struct {
 	docPath   string
 	prefix    string
 	title     string
+	stableID  string
+	section   string
+	role      string
+	tier      string
 	snap      bundle.DocSnapshot
 	parsed    *view.ParsedView
 	validated view.ValidationResult
@@ -44,14 +49,28 @@ type exportChapter struct {
 	mode      string
 }
 
+const MultiChapterPlanThreshold = 5
+
 type bookManifest struct {
-	Title    string `json:"title"`
-	Chapters []struct {
-		Index   int    `json:"index"`
-		Slug    string `json:"slug"`
-		Title   string `json:"title"`
-		DocPath string `json:"docPath"`
+	Title             string `json:"title"`
+	CleanRulesVersion *int   `json:"cleanRulesVersion"`
+	Chapters          []struct {
+		Index       int      `json:"index"`
+		StableID    string   `json:"stableId"`
+		Slug        string   `json:"slug"`
+		Title       string   `json:"title"`
+		Section     string   `json:"section"`
+		SectionPath []string `json:"sectionPath"`
+		Role        string   `json:"role"`
+		DocPath     string   `json:"docPath"`
 	} `json:"chapters"`
+}
+
+type bookChapterRouting struct {
+	stableID string
+	section  string
+	role     string
+	tier     string
 }
 
 func exportDocument(docPath, outPath string, opts ExportOptions) (ExportResult, error) {
@@ -67,6 +86,7 @@ func exportDocument(docPath, outPath string, opts ExportOptions) (ExportResult, 
 type docPathsWithTitle struct {
 	paths     []string
 	relPaths  []string
+	routing   []bookChapterRouting
 	bookRoot  *os.Root
 	title     string
 	docPath   string
@@ -100,7 +120,7 @@ func ExportBook(bookDir string, chapterSelectors []string, outPath string, opts 
 		return ExportResult{}, fmt.Errorf("open book directory: %w", err)
 	}
 	defer root.Close()
-	raw, err := readBookRegularFile(root, "book.json", 1<<20)
+	raw, err := readBookRegularFile(root, "book.json", bundle.MaxBookMetadataBytes)
 	if err != nil {
 		return ExportResult{}, err
 	}
@@ -110,6 +130,42 @@ func ExportBook(bookDir string, chapterSelectors []string, outPath string, opts 
 	}
 	if len(metadata.Chapters) == 0 {
 		return ExportResult{}, fmt.Errorf("book.json contains no chapters")
+	}
+	contentChapters := 0
+	for _, chapter := range metadata.Chapters {
+		switch chapter.Role {
+		case "cover", "promo", "section_divider":
+		default:
+			contentChapters++
+		}
+	}
+	if !opts.AllowStaleClean {
+		if metadata.CleanRulesVersion != nil && *metadata.CleanRulesVersion < ingest.CurrentCleanRulesVersion {
+			return ExportResult{}, fmt.Errorf("%w: book.json cleanRulesVersion=%d, current=%d", ErrStaleCleanRules, *metadata.CleanRulesVersion, ingest.CurrentCleanRulesVersion)
+		}
+		// Pre-version small books remain readable for backwards compatibility;
+		// a large unversioned book is precisely the unsafe legacy path this gate
+		// is designed to stop.
+		if metadata.CleanRulesVersion == nil && contentChapters > MultiChapterPlanThreshold {
+			return ExportResult{}, fmt.Errorf("%w: book.json has no cleanRulesVersion; current=%d", ErrStaleCleanRules, ingest.CurrentCleanRulesVersion)
+		}
+	}
+	plan, hasPlan, err := bundle.ReadReadingPlanInRoot(root)
+	if err != nil {
+		return ExportResult{}, err
+	}
+	if hasPlan && plan.ConfirmedByUser {
+		identities := make([]bundle.ReadingPlanBookChapter, len(metadata.Chapters))
+		for i, chapter := range metadata.Chapters {
+			identities[i] = bundle.ReadingPlanBookChapter{Index: chapter.Index, StableID: chapter.StableID, Slug: chapter.Slug, Title: chapter.Title, Role: chapter.Role}
+		}
+		if err := bundle.ValidateReadingPlanForBook(plan, identities); err != nil {
+			return ExportResult{}, err
+		}
+	}
+	explicitScope := len(chapterSelectors) > 0 || opts.AllChapters || strings.TrimSpace(opts.Scope) != ""
+	if contentChapters > MultiChapterPlanThreshold && !explicitScope && (!hasPlan || !plan.ConfirmedByUser) {
+		return ExportResult{}, fmt.Errorf("%w: %d content chapters exceed the %d-chapter threshold", ErrReadingPlanRequired, contentChapters, MultiChapterPlanThreshold)
 	}
 	allPaths := make([]string, len(metadata.Chapters))
 	allRels := make([]string, len(metadata.Chapters))
@@ -137,21 +193,71 @@ func ExportBook(bookDir string, chapterSelectors []string, outPath string, opts 
 			return ExportResult{}, err
 		}
 	}
-	selectedIdx, err := selectBookChapterIndices(metadata, chapterSelectors)
+	if opts.AllChapters && len(chapterSelectors) == 0 {
+		chapterSelectors = []string{"all"}
+	}
+	selectedIdx, err := selectBookChapterIndices(metadata, chapterSelectors, opts.Scope)
 	if err != nil {
 		return ExportResult{}, err
 	}
-	selected := make([]string, len(selectedIdx))
-	selectedRels := make([]string, len(selectedIdx))
-	for i, idx := range selectedIdx {
-		selected[i] = allPaths[idx]
-		selectedRels[i] = allRels[idx]
+	// A divider contributes its title as a TOC group for following chapters
+	// only in a sequential fallback book. In a structured TOC, an empty
+	// sectionPath denotes a root-level chapter and must terminate the group.
+	hasStructuredSections := false
+	for _, chapter := range metadata.Chapters {
+		if chapter.Section != "" || len(chapter.SectionPath) > 0 {
+			hasStructuredSections = true
+			break
+		}
+	}
+	routing := make([]bookChapterRouting, len(metadata.Chapters))
+	currentDivider := ""
+	applyPlan := hasPlan && (plan.ConfirmedByUser || !explicitScope)
+	for i, chapter := range metadata.Chapters {
+		section := chapter.Section
+		if section == "" && len(chapter.SectionPath) > 0 {
+			section = chapter.SectionPath[len(chapter.SectionPath)-1]
+		}
+		if chapter.Role == "section_divider" {
+			currentDivider = chapter.Title
+			if section == "" {
+				section = currentDivider
+			}
+		} else if section == "" && !hasStructuredSections {
+			section = currentDivider
+		}
+		role := chapter.Role
+		tier := bundle.DefaultTierForRole(role)
+		if applyPlan {
+			if planned, ok := plan.TierFor(i, chapter.Index, chapter.StableID, chapter.Slug, chapter.Title); ok {
+				tier = planned.Tier
+				if role == "" {
+					role = planned.Role
+				}
+			}
+		}
+		routing[i] = bookChapterRouting{stableID: chapter.StableID, section: section, role: role, tier: tier}
+	}
+	selected := make([]string, 0, len(selectedIdx))
+	selectedRels := make([]string, 0, len(selectedIdx))
+	selectedRouting := make([]bookChapterRouting, 0, len(selectedIdx))
+	for _, idx := range selectedIdx {
+		route := routing[idx]
+		if route.tier == bundle.TierExclude || route.role == "promo" || route.role == "section_divider" {
+			continue
+		}
+		selected = append(selected, allPaths[idx])
+		selectedRels = append(selectedRels, allRels[idx])
+		selectedRouting = append(selectedRouting, route)
+	}
+	if len(selected) == 0 {
+		return ExportResult{}, fmt.Errorf("%w: the selected chapters are empty after applying roles and tiers", ErrChapterSelection)
 	}
 	if strings.TrimSpace(opts.Title) == "" {
 		opts.Title = metadata.Title
 	}
 	extraProtected := []string{filepath.Join(bookDir, "book.json"), filepath.Join(bookDir, "index.md"), bookMetaDir}
-	return exportChapters(docPathsWithTitle{paths: selected, relPaths: selectedRels, bookRoot: root, title: opts.Title, docPath: filepath.Join(bookDir, "book.json"), aggregate: true}, outPath, opts, extraProtected, allPaths)
+	return exportChapters(docPathsWithTitle{paths: selected, relPaths: selectedRels, routing: selectedRouting, bookRoot: root, title: opts.Title, docPath: filepath.Join(bookDir, "book.json"), aggregate: true}, outPath, opts, extraProtected, allPaths)
 }
 
 func readBookRegularFile(root *os.Root, name string, limit int64) ([]byte, error) {
@@ -197,13 +303,28 @@ func resolveBookChapter(root *os.Root, bookDir, docPath string) (string, string,
 	return clean, resolved, nil
 }
 
-func selectBookChapterIndices(metadata bookManifest, selectors []string) ([]int, error) {
-	if len(selectors) == 0 || len(selectors) == 1 && strings.EqualFold(strings.TrimSpace(selectors[0]), "all") {
+func selectBookChapterIndices(metadata bookManifest, selectors []string, scope string) ([]int, error) {
+	selectAll := func() []int {
 		out := make([]int, len(metadata.Chapters))
 		for i := range metadata.Chapters {
 			out[i] = i
 		}
-		return out, nil
+		return out
+	}
+	if len(selectors) == 0 || len(selectors) == 1 && strings.EqualFold(strings.TrimSpace(selectors[0]), "all") {
+		if scope = normalizeScope(scope); scope == "" || scope == "all" || len(selectors) > 0 {
+			return selectAll(), nil
+		}
+		selected := make([]int, 0, len(metadata.Chapters))
+		for i, chapter := range metadata.Chapters {
+			if bookChapterMatchesScope(chapter, scope) {
+				selected = append(selected, i)
+			}
+		}
+		if len(selected) == 0 {
+			return nil, fmt.Errorf("%w: scope %q matched no chapter section, title, slug, or role", ErrChapterSelection, strings.TrimSpace(scope))
+		}
+		return selected, nil
 	}
 	wanted := map[int]bool{}
 	for _, selector := range selectors {
@@ -222,7 +343,7 @@ func selectBookChapterIndices(metadata bookManifest, selectors []string) ([]int,
 			}
 		} else {
 			for i, chapter := range metadata.Chapters {
-				if selector == chapter.Slug || selector == filepath.Base(chapter.DocPath) || selector == strings.TrimSuffix(filepath.Base(chapter.DocPath), filepath.Ext(chapter.DocPath)) || selector == chapter.Title {
+				if selector == chapter.StableID || selector == chapter.Slug || selector == filepath.Base(chapter.DocPath) || selector == strings.TrimSuffix(filepath.Base(chapter.DocPath), filepath.Ext(chapter.DocPath)) || selector == chapter.Title {
 					wanted[i] = true
 					matched = true
 				}
@@ -239,6 +360,35 @@ func selectBookChapterIndices(metadata bookManifest, selectors []string) ([]int,
 		}
 	}
 	return selected, nil
+}
+
+func normalizeScope(scope string) string {
+	return strings.ToLower(strings.Join(strings.Fields(strings.TrimSpace(scope)), " "))
+}
+
+func bookChapterMatchesScope(chapter struct {
+	Index       int      `json:"index"`
+	StableID    string   `json:"stableId"`
+	Slug        string   `json:"slug"`
+	Title       string   `json:"title"`
+	Section     string   `json:"section"`
+	SectionPath []string `json:"sectionPath"`
+	Role        string   `json:"role"`
+	DocPath     string   `json:"docPath"`
+}, scope string) bool {
+	scope = normalizeScope(scope)
+	if scope == "" {
+		return false
+	}
+	candidates := []string{chapter.StableID, chapter.Slug, chapter.Title, chapter.Section, chapter.Role}
+	candidates = append(candidates, chapter.SectionPath...)
+	for _, candidate := range candidates {
+		normalized := normalizeScope(candidate)
+		if normalized != "" && (normalized == scope || strings.Contains(normalized, scope)) {
+			return true
+		}
+	}
+	return false
 }
 
 func parseChapterRange(raw string) (int, int, bool) {
@@ -288,7 +438,11 @@ func exportChapters(input docPathsWithTitle, outPath string, opts ExportOptions,
 		if i < len(input.relPaths) {
 			relPath = input.relPaths[i]
 		}
-		chapter, err := prepareExportChapter(input.bookRoot, relPath, docPath, i, opts)
+		route := bookChapterRouting{}
+		if i < len(input.routing) {
+			route = input.routing[i]
+		}
+		chapter, err := prepareExportChapter(input.bookRoot, relPath, docPath, i, opts, route)
 		if err != nil {
 			return ExportResult{}, err
 		}
@@ -316,7 +470,7 @@ func exportChapters(input docPathsWithTitle, outPath string, opts ExportOptions,
 	}
 	if face == "genui" {
 		for _, chapter := range chapters {
-			if chapter.parsed == nil {
+			if chapter.tier != bundle.TierReadOnly && chapter.parsed == nil {
 				return ExportResult{}, fmt.Errorf("GenUI face requested but %s has no view", chapter.docPath)
 			}
 		}
@@ -329,7 +483,7 @@ func exportChapters(input docPathsWithTitle, outPath string, opts ExportOptions,
 	return renderExportDocument(chapters, input, outPath, opts, explicitMaxHTML, face, store)
 }
 
-func prepareExportChapter(bookRoot *os.Root, relDocPath, docPath string, index int, opts ExportOptions) (*exportChapter, error) {
+func prepareExportChapter(bookRoot *os.Root, relDocPath, docPath string, index int, opts ExportOptions, route bookChapterRouting) (*exportChapter, error) {
 	targetLang := strings.TrimSpace(opts.Lang)
 	if targetLang == "" || strings.EqualFold(targetLang, "auto") || strings.EqualFold(targetLang, "original") {
 		targetLang = ""
@@ -385,7 +539,20 @@ func prepareExportChapter(bookRoot *os.Root, relDocPath, docPath string, index i
 	if mode == bundle.ReadModeOriginal || lang == "" {
 		lang = sourceLang
 	}
-	chapter := &exportChapter{docPath: docPath, prefix: fmt.Sprintf("c%02d", index+1), title: inferTitle(docPath, string(snap.DocBytes)), snap: snap, lang: lang, mode: mode}
+	if route.tier == "" {
+		route.tier = bundle.TierStandard
+	}
+	chapter := &exportChapter{docPath: docPath, prefix: fmt.Sprintf("c%02d", index+1), title: inferTitle(docPath, string(snap.DocBytes)), stableID: route.stableID, section: route.section, role: route.role, tier: route.tier, snap: snap, lang: lang, mode: mode}
+	if mode != bundle.ReadModeOriginal && snap.Translation != nil {
+		for _, block := range bundle.ExtractBlocks(snap.DocBytes, snap.Manifest) {
+			if block.Kind == bundle.BlockKindHeading && block.HeadingLevel == 1 {
+				if translated, ok := snap.Translation.Entries[block.ID]; ok && translated.SourceHash == block.SourceHash && strings.TrimSpace(translated.Text) != "" {
+					chapter.title = translated.Text
+				}
+				break
+			}
+		}
+	}
 	if mode == bundle.ReadModeTranslated || mode == bundle.ReadModeBilingual {
 		status := snap.TranslationStatus
 		if !opts.AllowPartialTranslation {
@@ -403,7 +570,7 @@ func prepareExportChapter(bookRoot *os.Root, relDocPath, docPath string, index i
 			}
 		}
 	}
-	if snap.ViewExists {
+	if snap.ViewExists && chapter.tier != bundle.TierReadOnly {
 		parsed, err := view.ReadView(snap.ViewBytes)
 		if err != nil {
 			return nil, fmt.Errorf("read GenUI view: %w", err)
@@ -450,10 +617,16 @@ func renderExportDocument(chapters []*exportChapter, input docPathsWithTitle, ou
 	}
 	var body strings.Builder
 	body.WriteString(renderReaderChrome(chapters, face, totalModules))
+	chapterInfo := make([]ChapterExportInfo, 0, len(chapters))
 	for _, chapter := range chapters {
 		moduleCount += len(chapter.validated.Modules)
-		body.WriteString(`<article class="dr-chapter" id="` + chapter.prefix + `" data-chapter="` + chapter.prefix + `">`)
-		switch face {
+		chapterInfo = append(chapterInfo, ChapterExportInfo{DocPath: chapter.docPath, StableID: chapter.stableID, Title: chapter.title, Role: chapter.role, Tier: chapter.tier})
+		chapterFace := face
+		if chapter.tier == bundle.TierReadOnly && chapterFace != "margin" {
+			chapterFace = "read"
+		}
+		body.WriteString(`<article class="dr-chapter" id="` + chapter.prefix + `" data-chapter="` + chapter.prefix + `" data-role="` + html.EscapeString(chapter.role) + `" data-tier="` + html.EscapeString(chapter.tier) + `">`)
+		switch chapterFace {
 		case "margin":
 			margin, _, err := renderLegacyBody(string(chapter.snap.DocBytes), chapter.snap.Manifest, chapter.parsed, chapter.title, chapter.images, true, chapter.prefix, chapter.root)
 			if err != nil {
@@ -469,7 +642,7 @@ func renderExportDocument(chapters []*exportChapter, input docPathsWithTitle, ou
 			islandCount += islands
 			warnings = append(warnings, chapterWarnings...)
 		default:
-			if face == "dual" || face == "genui" {
+			if chapterFace == "dual" || chapterFace == "genui" {
 				body.WriteString(`<div class="dr-face dr-face-genui" data-face-panel="genui">`)
 				if chapter.parsed != nil {
 					rendered, islands, chapterWarnings, err := renderChapterGenUI(chapter, opts)
@@ -482,7 +655,7 @@ func renderExportDocument(chapters []*exportChapter, input docPathsWithTitle, ou
 				}
 				body.WriteString(`</div>`)
 			}
-			if face == "dual" || face == "read" || chapter.parsed == nil {
+			if chapterFace == "dual" || chapterFace == "read" || chapter.parsed == nil {
 				reading, err := renderChapterReading(chapter)
 				if err != nil {
 					return ExportResult{}, fmt.Errorf("render reading face %s: %w", chapter.prefix, err)
@@ -547,7 +720,7 @@ func renderExportDocument(chapters []*exportChapter, input docPathsWithTitle, ou
 	if opts.ExternalAssets {
 		assetMode = "external"
 	}
-	return ExportResult{DocPath: input.docPath, OutPath: outPath, BundleID: chapters[0].snap.Manifest.BundleID, Revision: chapters[0].snap.Manifest.Revision, Bytes: len([]byte(rendered)), ModuleCount: moduleCount, ImageCount: store.uniqueCount(), AssetMode: assetMode, Warnings: warnings, Face: face, Lang: lang, Mode: chapters[0].mode, ChapterCount: len(chapters), IslandCount: islandCount}, nil
+	return ExportResult{DocPath: input.docPath, OutPath: outPath, BundleID: chapters[0].snap.Manifest.BundleID, Revision: chapters[0].snap.Manifest.Revision, Bytes: len([]byte(rendered)), ModuleCount: moduleCount, ImageCount: store.uniqueCount(), AssetMode: assetMode, Warnings: warnings, Face: face, Lang: lang, Mode: chapters[0].mode, ChapterCount: len(chapters), IslandCount: islandCount, Chapters: chapterInfo}, nil
 }
 
 func renderReaderChrome(chapters []*exportChapter, face string, totalModules int) string {
@@ -560,8 +733,21 @@ func renderReaderChrome(chapters []*exportChapter, face string, totalModules int
 	}
 	if len(chapters) > 1 {
 		out.WriteString(`<details class="dr-toc" id="dr-toc"><summary>目录</summary><div class="dr-toc-drawer">`)
+		currentSection := ""
 		for _, chapter := range chapters {
-			out.WriteString(`<a href="#` + chapter.prefix + `" data-chapter-link="` + chapter.prefix + `">` + html.EscapeString(chapter.title) + `</a>`)
+			if chapter.section != currentSection {
+				if currentSection != "" {
+					out.WriteString(`</div>`)
+				}
+				if chapter.section != "" {
+					out.WriteString(`<div class="dr-toc-section" data-section="` + html.EscapeString(chapter.section) + `"><h2>` + html.EscapeString(chapter.section) + `</h2>`)
+				}
+				currentSection = chapter.section
+			}
+			out.WriteString(`<a href="#` + chapter.prefix + `" data-chapter-link="` + chapter.prefix + `" data-tier="` + html.EscapeString(chapter.tier) + `">` + html.EscapeString(chapter.title) + `</a>`)
+		}
+		if currentSection != "" {
+			out.WriteString(`</div>`)
 		}
 		out.WriteString(`</div></details>`)
 	}
