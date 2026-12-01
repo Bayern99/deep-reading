@@ -492,9 +492,6 @@ func runWrite(stdin io.Reader, args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if citations, err = mergeCitations(docPath, citations); err != nil {
-		return err
-	}
 	statements, err := readInput(stdin, statementsPath)
 	if err != nil {
 		return err
@@ -569,6 +566,8 @@ func translateError(err error) error {
 	switch {
 	case errors.Is(err, bundle.ErrConflict), errors.Is(err, bundle.ErrInvalidLang), errors.Is(err, fs.ErrNotExist):
 		return err
+	case errors.Is(err, bundle.ErrHalfTranslated):
+		return &rejectionError{code: "HALF_TRANSLATED", message: err.Error(), hint: "Translate lowercase English prose, retain legitimate proper nouns/acronyms, or add a bilingual parenthetical gloss such as 黑粉（black mass）."}
 	}
 	return &rejectionError{
 		code:    "VALIDATION_FAILED",
@@ -781,9 +780,6 @@ func runPatch(stdin io.Reader, args []string, stdout io.Writer) error {
 	}
 	citations, err := parseCitations(fl.list("cite"))
 	if err != nil {
-		return err
-	}
-	if citations, err = mergeCitations(docPath, citations); err != nil {
 		return err
 	}
 	expectSourceHashes, err := parseSourceHashes(fl.list("expect-source-hash"))
@@ -1154,39 +1150,6 @@ func parseCitations(specs []string) (bundle.CitationMap, error) {
 	return citations, nil
 }
 
-// mergeCitations overlays new --cite anchors onto the citations already stored
-// for the bundle, so editing one module never strips another module's
-// 查看原文 anchors.
-func mergeCitations(docPath string, provided bundle.CitationMap) (bundle.CitationMap, error) {
-	if provided == nil {
-		return nil, nil
-	}
-	existing, err := bundle.LoadCitations(docPath)
-	if err != nil {
-		return nil, err
-	}
-	if len(existing) == 0 {
-		return provided, nil
-	}
-	merged := bundle.CitationMap{}
-	for statement, sources := range existing {
-		copied := make(map[string][]string, len(sources))
-		for sourceID, blockIDs := range sources {
-			copied[sourceID] = blockIDs
-		}
-		merged[statement] = copied
-	}
-	for statement, sources := range provided {
-		if merged[statement] == nil {
-			merged[statement] = map[string][]string{}
-		}
-		for sourceID, blockIDs := range sources {
-			merged[statement][sourceID] = blockIDs
-		}
-	}
-	return merged, nil
-}
-
 func parseLineRange(raw string) (int, int, error) {
 	parts := strings.Split(raw, ":")
 	if len(parts) != 2 {
@@ -1241,6 +1204,7 @@ type errorEnvelope struct {
 func writeError(w io.Writer, err error) int {
 	var usage *usageError
 	var invalid *view.ValidationError
+	var citation *bundle.CitationError
 	var rejection *rejectionError
 
 	body := errorBody{}
@@ -1258,6 +1222,9 @@ func writeError(w io.Writer, err error) int {
 			Message:   invalid.Message,
 			Hint:      invalid.Hint,
 		}
+	case errors.As(err, &citation):
+		code = 3
+		body = errorBody{Code: citation.Code, Statement: citation.Statement, Path: citation.Path, Message: citation.Message, Hint: "Run `deepread blocks` and `deepread inspect` to bind every citation to a live statement, one of its sources, and a block in that source's declared section."}
 	case errors.As(err, &rejection):
 		code = 3
 		body = errorBody{Code: rejection.code, Message: rejection.message, Hint: rejection.hint}

@@ -159,7 +159,13 @@ func Prepare(docPath string, breaks []BreakSpec) (PrepareResult, error) {
 		var syn []SyntheticSection
 		for _, s := range sections {
 			if s.Level == 2 && insertedSet[markdown.NormalizeHeadingText(s.Heading)] {
-				syn = append(syn, SyntheticSection{Heading: s.Heading, Occurrence: s.Occurrence})
+				metadata := SyntheticSection{Heading: s.Heading, Occurrence: s.Occurrence, Generated: true}
+				if manifest.Reader != nil {
+					metadata.Language = manifest.Reader.TargetLang
+					metadata.SourceLang = manifest.Reader.SourceLang
+					metadata.TargetLang = manifest.Reader.TargetLang
+				}
+				syn = append(syn, metadata)
 			}
 		}
 		manifest.SyntheticSections = append(manifest.SyntheticSections, syn...)

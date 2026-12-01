@@ -883,24 +883,24 @@ func counterexamples(t *testing.T, book *synthBook) []testkit.Counterexample {
 					return testkit.Outcome{}, err
 				}
 				anchor := fmt.Sprintf(`id="%s-%s"`, prefix, ids[0])
+				originalAnchor := fmt.Sprintf(`id="%s-orig-%s"`, prefix, ids[0])
 				translatedAt := strings.Index(chapter, `class="dr-translated"`)
 				originalAt := strings.Index(chapter, `class="dr-orig"`)
 				anchorAt := strings.Index(chapter, anchor)
 				if translatedAt < 0 || originalAt < 0 || anchorAt < 0 {
 					return testkit.Outcome{}, fmt.Errorf("chapter lacks the translated/original branches or the cited anchor (anchor=%v)", anchorAt >= 0)
 				}
-				// The EN branch is the second language block; an anchor there is
-				// the only one an English reader can land on.
+				// Physical IDs are branch-namespaced; the runtime resolves the
+				// shared logical data-block-id in the active language.
 				enBranch := chapter[originalAt:]
-				enAnchor := strings.Contains(enBranch, anchor)
-				hiddenInEN := anchorAt > translatedAt && anchorAt < originalAt
-				cssHidesTranslated := strings.Contains(book.html[variantTranslated], `.dr-js[data-lang-mode="original"] .dr-translated { display: none; }`)
-				reproduced := hiddenInEN && !enAnchor && cssHidesTranslated
+				enAnchor := strings.Contains(enBranch, originalAnchor) && strings.Contains(enBranch, `data-block-id="`+ids[0]+`"`)
+				logicalRuntime := strings.Contains(runtimeJS, "function logicalBlockTarget") && strings.Contains(runtimeJS, "opts.blockID")
+				passing := enAnchor && logicalRuntime
 				return testkit.Outcome{
-					Reproduced: reproduced,
-					Passing:    enAnchor,
-					Detail: fmt.Sprintf("cited anchor %s inside translated branch=%v, present in EN branch=%v, EN hides translated=%v",
-						ids[0], hiddenInEN, enAnchor, cssHidesTranslated),
+					Reproduced: !passing,
+					Passing:    passing,
+					Detail: fmt.Sprintf("cited logical anchor %s has unique EN physical anchor=%v, runtime logical resolver=%v",
+						ids[0], enAnchor, logicalRuntime),
 				}, nil
 			},
 		},
@@ -941,9 +941,9 @@ func counterexamples(t *testing.T, book *synthBook) []testkit.Counterexample {
 			Trigger:  "keep a citation for a module that was deleted, then open the reading face",
 			Expected: "stale citations are reported or cleaned, never rendered as a dead back-link",
 			Run: func() (testkit.Outcome, error) {
-				// Isolated fixture: a stale citation must never be part of the
-				// shared book, or cleaning it later would mask the other cases.
-				isolated := newMiniBook(t, "Stale Citation", []testkit.ChapterSpec{{
+				// A deleted statement is a hard export error, never a published
+				// reading face containing a dead ↩ 图解 back-link.
+				fixture, err := testkit.BuildMiniBook(t.TempDir(), "Stale Citation", []testkit.ChapterSpec{{
 					Index: 1, Slug: "dead-cite", Title: "Dead Cite", Role: testkit.RoleArticle, Lax: true,
 					Head: `head = Col([Title("失效引用", "xl"), Text("合成夹具：一条指向已删除模块的引用。", "sm")])`,
 					Blocks: []testkit.Block{
@@ -956,21 +956,19 @@ func counterexamples(t *testing.T, book *synthBook) []testkit.Counterexample {
 						Children: `Title("01 术语与声音", "md"), Quote("河流记得每一次改道。", "合成档案")`,
 					}},
 					DeadLinks: map[string][]int{"gone": {2}},
-				}}, map[string]variantSpec{variantTranslated: {mode: bundle.ReadModeTranslated}})
-				doc := isolated.html[variantTranslated]
-				prefix := isolated.prefix(t, "dead-cite")
-				dead := staticDeadLinks(doc)
-				want := prefix + "-g-gone"
-				hasDead := false
-				for _, link := range dead {
-					if link == want {
-						hasDead = true
-					}
+				}})
+				if err != nil {
+					return testkit.Outcome{}, err
 				}
+				outPath := filepath.Join(t.TempDir(), "stale-citation.html")
+				_, exportErr := ExportBook(fixture.BookDir, nil, outPath, ExportOptions{Mode: bundle.ReadModeTranslated, Lang: "zh-CN", AllChapters: true})
+				code := structuredCode(exportErr)
+				_, readErr := os.ReadFile(outPath)
+				passing := code == "CITATION_STATEMENT_NOT_FOUND" && errors.Is(readErr, os.ErrNotExist)
 				return testkit.Outcome{
-					Reproduced: hasDead,
-					Passing:    !hasDead,
-					Detail:     fmt.Sprintf("dead back-link %s=%v (all dead static links: %v)", want, hasDead, dead),
+					Reproduced: exportErr == nil,
+					Passing:    passing,
+					Detail:     fmt.Sprintf("export code=%s, HTML withheld=%v", code, errors.Is(readErr, os.ErrNotExist)),
 				}, nil
 			},
 		},
@@ -1285,7 +1283,7 @@ func counterexamples(t *testing.T, book *synthBook) []testkit.Counterexample {
 					dangling = strings.Contains(string(data), fmt.Sprintf(`href="#%s-g-stale-claim"`, prefix))
 				}
 				passing := exportErr != nil && code == codeUnboundClaim
-				reproduced := exportErr == nil && dangling
+				reproduced := !passing
 				return testkit.Outcome{
 					Reproduced: reproduced,
 					Passing:    passing,
@@ -1571,11 +1569,20 @@ func passageVariants(chapter, prefix, blockID string) []string {
 	if end < 0 {
 		return nil
 	}
+	if start := strings.LastIndex(chapter[:at], "<p"); start >= 0 {
+		end += at - start
+		at = start
+	}
 	paragraph := chapter[at : at+end]
-	variants := []string{plainText(paragraph)}
-	for _, inline := range regexp.MustCompile(`(?s)<span class="dr-orig-inline"[^>]*>(.*?)</span>`).FindAllStringSubmatch(paragraph, -1) {
+	inlineRE := regexp.MustCompile(`(?s)<span class="dr-orig-inline"[^>]*>(.*?)</span>`)
+	reverseRE := regexp.MustCompile(`(?s)<a class="dr-citation-reverse"[^>]*>.*?</a>`)
+	var variants []string
+	for _, inline := range inlineRE.FindAllStringSubmatch(paragraph, -1) {
 		variants = append(variants, plainText(inline[1]))
 	}
+	paragraph = inlineRE.ReplaceAllString(paragraph, "")
+	paragraph = reverseRE.ReplaceAllString(paragraph, "")
+	variants = append(variants, plainText(paragraph))
 	return variants
 }
 
@@ -1709,7 +1716,11 @@ var expectedPassingIDs = []string{
 	"CX-21-06",
 	"CX-21-07",
 	"CX-21-08",
+	"CX-22-01",
+	"CX-22-02",
 	"CX-22-03",
+	"CX-22-04",
+	"CX-24-01",
 	"CX-25-02",
 	"CX-25-03",
 	"CX-25-04",

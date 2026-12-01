@@ -41,7 +41,7 @@ func writeReaderBookFixtureWithLang(t *testing.T, targetLang string) readerBookF
 	}}
 	rawChapters := []string{
 		"# Cover\n\nCover prose with a [standard link](https://example.com), [first lookup](https://example.org/search?id=), and [second lookup](https://example.org/search?id=).\n\n![Shared chart](assets/pixel.png)\n",
-		"# Second\n\n## Topic\n\nSecond prose used as citation evidence.\n",
+		"# Second\n\n## Topic\n\nSecond prose used as citation evidence.\n\nSecond paragraph of citation evidence.\n\nThird paragraph of citation evidence.\n",
 		"# Third\n\n## Topic\n\nThird prose used as citation evidence.\n\n![Shared chart](assets/pixel.png)\n",
 	}
 	localizedTitles := []string{"封面", "第二章", "第三章"}
@@ -76,13 +76,14 @@ func writeReaderBookFixtureWithLang(t *testing.T, targetLang string) readerBookF
 				statements = "root = Col([" + statement + "])\n" + statement + " = Source([\"s1\"], [Title(\"Third canvas\"), Popover(Text(\"Third term\"), Text(\"Third detail\"))])"
 			}
 			writeExportView(t, doc, statements, map[string]view.SourceRef{"s1": {Heading: "Topic", Occurrence: 1}})
+			var cited []string
 			for _, block := range bundle.ExtractBlocks([]byte(rawChapters[i]), manifest) {
 				if block.Kind == bundle.BlockKindParagraph {
-					if err := bundle.SaveCitations(doc, bundle.CitationMap{statement: {"s1": {block.ID}}}); err != nil {
-						t.Fatal(err)
-					}
-					break
+					cited = append(cited, block.ID)
 				}
+			}
+			if err := bundle.SaveCitations(doc, bundle.CitationMap{statement: {"s1": cited}}); err != nil {
+				t.Fatal(err)
 			}
 		}
 		blocks := bundle.ExtractBlocks([]byte(rawChapters[i]), manifest)

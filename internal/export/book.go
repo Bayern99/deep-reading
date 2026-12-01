@@ -653,6 +653,9 @@ func prepareExportChapter(bookRoot *os.Root, relDocPath, docPath string, index i
 		}
 		chapter.parsed, chapter.validated, chapter.program, chapter.session, chapter.root = parsed, validated, program, session, root
 	}
+	if err := bundle.ValidateCitations(snap.DocBytes, snap.Manifest, snap.Citations, view.CitationBindings(chapter.validated.Modules)); err != nil {
+		return nil, fmt.Errorf("validate citations for export: %w", err)
+	}
 	return chapter, nil
 }
 
@@ -713,7 +716,7 @@ func renderExportDocument(chapters []*exportChapter, input docPathsWithTitle, ou
 				}
 			}
 			if chapterFace == "dual" || chapterFace == "genui" || chapterFace == "read" || chapter.parsed == nil {
-				reading, err := renderChapterReading(chapter)
+				reading, err := renderChapterReading(chapter, chapterFace == "dual" || chapterFace == "genui")
 				if err != nil {
 					return ExportResult{}, fmt.Errorf("render reading face %s: %w", chapter.prefix, err)
 				}
@@ -750,6 +753,9 @@ func renderExportDocument(chapters []*exportChapter, input docPathsWithTitle, ou
 	}
 	bodyString := dedupeInlineImagePayloads(body.String(), store)
 	if err := validateUniqueDOMIDs(bodyString); err != nil {
+		return ExportResult{}, err
+	}
+	if err := validateCitationTargets(bodyString); err != nil {
 		return ExportResult{}, err
 	}
 	csp := exportContentSecurityPolicy(opts.ExternalAssets, !runtimeEnabled)
@@ -1175,7 +1181,7 @@ func renderChapterInline(chapter *exportChapter, opts ExportOptions, hybrid bool
 	originalBytes := []byte(originalRaw)
 	sections := markdown.ExtractSections(originalRaw)
 	blocks := bundle.ExtractBlocks(chapter.snap.DocBytes, chapter.snap.Manifest)
-	reverse := reverseCitations(chapter.snap.Citations)
+	reverse := reverseCitations(chapter.snap.Citations, chapter.validated.Modules)
 
 	referenceParser := goldmark.New(goldmark.WithExtensions(extension.GFM), goldmark.WithParserOptions(parser.WithASTTransformers(util.Prioritized(safeLinkTransformer{}, 900)))).Parser()
 	fullPC := parser.NewContext()
@@ -1311,21 +1317,27 @@ func renderChapterInline(chapter *exportChapter, opts ExportOptions, hybrid bool
 				sliceBlocks = append(sliceBlocks, shifted)
 			}
 		}
-		originalHTML, err := renderMarkdownWithImagesAndRefs(sliceRaw, chapter.images, globalRefs)
+		originalHTML, err := renderReadingMarkdown(sliceRaw, chapter.images, globalRefs, readingAnchorOptions{
+			sections: sliceSections, sectionOffset: sectionOffset, blocks: sliceBlocks,
+			prefix: chapter.prefix, manifest: chapter.snap.Manifest, reverse: reverse,
+			originalBranch: true, dualLanguage: chapter.mode != bundle.ReadModeOriginal, sourceLang: chapterSourceLang(chapter),
+		})
 		if err != nil {
 			return "", err
 		}
 		if chapter.mode == bundle.ReadModeOriginal {
-			anchored := anchorReadingHTMLWithOffset(originalHTML, sliceSections, sliceBlocks, sectionOffset, chapter.prefix, chapter.snap.Manifest, reverse, false)
-			return `<div class="dr-sec-prose" data-prose-block>` + anchored + `</div>`, nil
+			return `<div class="dr-sec-prose" data-prose-block>` + originalHTML + `</div>`, nil
 		}
 		translatedRaw := translatedMarkdownSlice(sliceRaw, sliceStart, sliceSections, sliceBlocks, chapter.snap.Translation, chapter.snap.Manifest)
-		translatedHTML, err := renderMarkdownWithImagesAndRefs(translatedRaw, chapter.images, globalRefs)
+		translatedHTML, err := renderReadingMarkdown(translatedRaw, chapter.images, globalRefs, readingAnchorOptions{
+			sections: sliceSections, sectionOffset: sectionOffset, blocks: sliceBlocks,
+			prefix: chapter.prefix, manifest: chapter.snap.Manifest, reverse: reverse,
+			bilingual: true, dualLanguage: true, sourceLang: chapterSourceLang(chapter),
+		})
 		if err != nil {
 			return "", err
 		}
-		primary := anchorReadingHTMLWithOffset(translatedHTML, sliceSections, sliceBlocks, sectionOffset, chapter.prefix, chapter.snap.Manifest, reverse, true)
-		return `<div class="dr-sec-prose" data-prose-block><div class="dr-translated" lang="` + html.EscapeString(chapter.lang) + `">` + primary + `</div><div class="dr-orig" lang="en"><div class="dr-orig-full">` + originalHTML + `</div></div></div>`, nil
+		return `<div class="dr-sec-prose" data-prose-block><div class="dr-translated" lang="` + html.EscapeString(chapter.lang) + `">` + translatedHTML + `</div><div class="dr-orig" lang="` + html.EscapeString(chapterSourceLang(chapter)) + `"><div class="dr-orig-full">` + originalHTML + `</div></div></div>`, nil
 	}
 
 	var out strings.Builder
@@ -1382,13 +1394,24 @@ func renderDualModule(chapter *exportChapter, module view.ValidatedModule, conte
 	out.WriteString(content)
 	out.WriteString(`<footer class="dr-module-footer"><div class="dr-source-chips">`)
 	for _, source := range module.Sections {
-		target, excerpt, translatedExcerpt := chapterCitationTarget(chapter, module.Statement, source)
-		popoverID := nextChapterPopoverID(chapter.prefix, popoverSeq)
-		preview := `<span class="dr-preview-text">` + html.EscapeString(excerpt) + `</span>`
-		if translatedExcerpt != "" {
-			preview = `<span class="dr-preview-text dr-translated" lang="` + html.EscapeString(chapter.lang) + `">` + html.EscapeString(translatedExcerpt) + `</span><span class="dr-preview-text dr-orig" lang="` + html.EscapeString(chapterSourceLang(chapter)) + `">` + html.EscapeString(excerpt) + `</span>`
+		targets := chapterCitationTargets(chapter, module.Statement, source)
+		for i, target := range targets {
+			popoverID := nextChapterPopoverID(chapter.prefix, popoverSeq)
+			preview := `<span class="dr-preview-text">` + html.EscapeString(target.excerpt) + `</span>`
+			if target.translatedExcerpt != "" {
+				preview = `<span class="dr-preview-text dr-translated" lang="` + html.EscapeString(chapter.lang) + `">` + html.EscapeString(target.translatedExcerpt) + `</span><span class="dr-preview-text dr-orig" lang="` + html.EscapeString(chapterSourceLang(chapter)) + `">` + html.EscapeString(target.excerpt) + `</span>`
+			}
+			label, previewLabel := "查看原文 ↗", "预览原文"
+			if len(targets) > 1 {
+				label = fmt.Sprintf("查看原文 %d ↗", i+1)
+				previewLabel = fmt.Sprintf("预览第 %d 段", i+1)
+			}
+			logical := ""
+			if target.blockID != "" {
+				logical = ` data-jump-block="` + target.blockID + `" data-jump-chapter="` + chapter.prefix + `"`
+			}
+			out.WriteString(`<span class="dr-source-chip-wrap" data-citation-block="` + target.blockID + `"><a class="dr-source-chip" href="#` + target.domID + `" data-jump-target="#` + target.domID + `"` + logical + ` data-origin="#` + moduleAnchor + `">` + label + `</a><button type="button" class="dr-preview-button" popovertarget="` + popoverID + `" aria-label="` + previewLabel + `">预览</button><span class="dr-source-popover" popover id="` + popoverID + `">` + preview + `</span></span>`)
 		}
-		out.WriteString(`<span class="dr-source-chip-wrap"><a class="dr-source-chip" href="#` + target + `" data-jump-target="#` + target + `" data-origin="#` + moduleAnchor + `">查看原文 ↗</a><button type="button" class="dr-preview-button" popovertarget="` + popoverID + `" aria-label="预览原文">预览</button><span class="dr-source-popover" popover id="` + popoverID + `">` + preview + `</span></span>`)
 	}
 	out.WriteString(`</div><details class="dr-feedback"><summary>反馈码</summary><button type="button" data-copy-code="` + html.EscapeString(shortCode) + `"><code class="dr-shortcode">` + html.EscapeString(shortCode) + `</code><span class="dr-copy-status" data-copy-status aria-live="polite"></span></button></details></footer></section>` + "\n")
 	return out.String()
@@ -1412,61 +1435,86 @@ func translatedBlockExcerpt(chapter *exportChapter, block bundle.Block) string {
 	return strings.TrimSpace(entry.Text)
 }
 
-func chapterCitationTarget(chapter *exportChapter, statement string, source view.ValidatedSourceRef) (string, string, string) {
-	blocks := bundle.ExtractBlocks(chapter.snap.DocBytes, chapter.snap.Manifest)
-	if citations := chapter.snap.Citations[statement]; citations != nil {
-		if ids := citations[source.SourceID]; len(ids) > 0 {
-			for _, block := range blocks {
-				if block.ID == ids[0] {
-					return chapter.prefix + "-" + block.ID, block.Text, translatedBlockExcerpt(chapter, block)
-				}
-			}
-		}
-	}
-	sections := markdown.ExtractSections(string(chapter.snap.DocBytes))
-	key := sectionKey{markdown.NormalizeHeadingText(source.Section.Heading), source.Section.Occurrence}
-	for i, section := range sections {
-		if (sectionKey{markdown.NormalizeHeadingText(section.Heading), section.Occurrence}) == key {
-			excerpt := ""
-			translated := ""
-			for _, block := range blocks {
-				if markdown.NormalizeHeadingText(block.SectionHeading) == key.heading && block.SectionOccurrence == key.occurrence && block.Kind != bundle.BlockKindHeading {
-					excerpt = block.Text
-					translated = translatedBlockExcerpt(chapter, block)
-					break
-				}
-			}
-			if excerpt == "" {
-				excerpt = section.Heading
-			}
-			return fmt.Sprintf("%s-s%02d", chapter.prefix, i+1), excerpt, translated
-		}
-	}
-	return chapter.prefix, source.Section.Heading, ""
+type chapterCitationTarget struct {
+	blockID           string
+	domID             string
+	excerpt           string
+	translatedExcerpt string
 }
 
-var proseOpeningTagRE = regexp.MustCompile(`<(/?)(h[1-6]|p|li|t[dh])(?:\s[^>]*)?>`)
+// chapterCitationTargets preserves every explicitly cited block in order. A
+// module without block citations gets a link to its declared section heading,
+// never a silent substitute citation to that section's first paragraph.
+func chapterCitationTargets(chapter *exportChapter, statement string, source view.ValidatedSourceRef) []chapterCitationTarget {
+	blocks := bundle.ExtractBlocks(chapter.snap.DocBytes, chapter.snap.Manifest)
+	byID := make(map[string]bundle.Block, len(blocks))
+	for _, block := range blocks {
+		byID[block.ID] = block
+	}
+	if citations := chapter.snap.Citations[statement]; citations != nil {
+		if ids := citations[source.SourceID]; len(ids) > 0 {
+			out := make([]chapterCitationTarget, 0, len(ids))
+			for _, id := range ids {
+				block, ok := byID[id]
+				if !ok {
+					continue // shared export validation rejects this before rendering
+				}
+				out = append(out, chapterCitationTarget{blockID: id, domID: chapter.prefix + "-" + id, excerpt: block.Text, translatedExcerpt: translatedBlockExcerpt(chapter, block)})
+			}
+			return out
+		}
+	}
+	key := sectionKey{markdown.NormalizeHeadingText(source.Section.Heading), source.Section.Occurrence}
+	for _, block := range blocks {
+		if block.Kind == bundle.BlockKindHeading && markdown.NormalizeHeadingText(block.SectionHeading) == key.heading && block.SectionOccurrence == key.occurrence {
+			return []chapterCitationTarget{{blockID: block.ID, domID: chapter.prefix + "-" + block.ID, excerpt: block.Text, translatedExcerpt: translatedBlockExcerpt(chapter, block)}}
+		}
+	}
+	for _, section := range markdown.ExtractSections(string(chapter.snap.DocBytes)) {
+		if (sectionKey{markdown.NormalizeHeadingText(section.Heading), section.Occurrence}) != key {
+			continue
+		}
+		if chapter.snap.Manifest.IsSynthetic(section.Heading, section.Occurrence) {
+			id := syntheticSectionBlockID(section)
+			translated := ""
+			metadata := syntheticSectionMetadata(chapter.snap.Manifest, section)
+			if chapter.mode != bundle.ReadModeOriginal {
+				translated = metadata.TranslatedHeading
+			}
+			return []chapterCitationTarget{{blockID: id, domID: chapter.prefix + "-" + id, excerpt: section.Heading, translatedExcerpt: translated}}
+		}
+	}
+	return nil
+}
 
-func renderChapterReading(chapter *exportChapter) (string, error) {
+func renderChapterReading(chapter *exportChapter, includeGenUI bool) (string, error) {
 	originalRaw := markdown.StripNotes(string(chapter.snap.DocBytes))
 	sections := markdown.ExtractSections(originalRaw)
 	blocks := bundle.ExtractBlocks(chapter.snap.DocBytes, chapter.snap.Manifest)
-	reverse := reverseCitations(chapter.snap.Citations)
-	originalHTML, err := renderMarkdownWithImages(originalRaw, chapter.images)
+	reverse := map[string][]string{}
+	if includeGenUI {
+		reverse = reverseCitations(chapter.snap.Citations, chapter.validated.Modules)
+	}
+	dualLanguage := chapter.mode != bundle.ReadModeOriginal
+	originalHTML, err := renderReadingMarkdown(originalRaw, chapter.images, nil, readingAnchorOptions{
+		sections: sections, blocks: blocks, prefix: chapter.prefix, manifest: chapter.snap.Manifest,
+		reverse: reverse, originalBranch: true, dualLanguage: dualLanguage, sourceLang: chapterSourceLang(chapter),
+	})
 	if err != nil {
 		return "", err
 	}
 	if chapter.mode == bundle.ReadModeOriginal {
-		return anchorReadingHTML(originalHTML, sections, blocks, chapter.prefix, chapter.snap.Manifest, reverse, false), nil
+		return originalHTML, nil
 	}
 	translatedRaw := translatedMarkdown(originalRaw, blocks, chapter.snap.Translation, chapter.snap.Manifest)
-	translatedHTML, err := renderMarkdownWithImages(translatedRaw, chapter.images)
+	translatedHTML, err := renderReadingMarkdown(translatedRaw, chapter.images, nil, readingAnchorOptions{
+		sections: sections, blocks: blocks, prefix: chapter.prefix, manifest: chapter.snap.Manifest,
+		reverse: reverse, bilingual: true, dualLanguage: true, sourceLang: chapterSourceLang(chapter),
+	})
 	if err != nil {
 		return "", err
 	}
-	primary := anchorReadingHTML(translatedHTML, sections, blocks, chapter.prefix, chapter.snap.Manifest, reverse, true)
-	original := originalHTML
-	return `<div class="dr-translated" lang="` + html.EscapeString(chapter.lang) + `">` + primary + `</div><div class="dr-orig" lang="en"><div class="dr-orig-full">` + original + `</div></div>`, nil
+	return `<div class="dr-translated" lang="` + html.EscapeString(chapter.lang) + `">` + translatedHTML + `</div><div class="dr-orig" lang="` + html.EscapeString(chapterSourceLang(chapter)) + `"><div class="dr-orig-full">` + originalHTML + `</div></div>`, nil
 }
 
 var markdownImageAltRE = regexp.MustCompile(`!\[[^\]]*\]`)
@@ -1537,142 +1585,36 @@ func translatedMarkdownSlice(sliceRaw string, sliceStart int, sliceSections []ma
 	return out
 }
 
-func reverseCitations(citations bundle.CitationMap) map[string][]string {
+func reverseCitations(citations bundle.CitationMap, modules []view.ValidatedModule) map[string][]string {
+	live := make(map[string]bool, len(modules))
+	for _, module := range modules {
+		live[module.Statement] = true
+	}
 	out := map[string][]string{}
 	for statement, sources := range citations {
+		if !live[statement] {
+			continue
+		}
 		for _, ids := range sources {
 			for _, id := range ids {
+				if len(out[id]) > 0 && out[id][len(out[id])-1] == statement {
+					continue
+				}
 				out[id] = append(out[id], statement)
 			}
 		}
 	}
 	for id := range out {
 		sort.Strings(out[id])
+		unique := out[id][:0]
+		for _, statement := range out[id] {
+			if len(unique) == 0 || unique[len(unique)-1] != statement {
+				unique = append(unique, statement)
+			}
+		}
+		out[id] = unique
 	}
 	return out
-}
-
-func anchorReadingHTML(rendered string, sections []markdown.Section, blocks []bundle.Block, prefix string, manifest bundle.Manifest, reverse map[string][]string, bilingual bool) string {
-	return anchorReadingHTMLWithOffset(rendered, sections, blocks, 0, prefix, manifest, reverse, bilingual)
-}
-
-var htmlTagStripRE = regexp.MustCompile(`<[^>]*>`)
-
-// isImageOnlyParagraphHTML reports whether the inner HTML of a <p> element
-// contains only rendered image markup (e.g. `<span class="dr-image ..."></span>`
-// or `<img ...>`) with no visible prose text.
-func isImageOnlyParagraphHTML(inner string) bool {
-	if !strings.Contains(inner, "dr-image") && !strings.Contains(inner, "<img") {
-		return false
-	}
-	return strings.TrimSpace(htmlTagStripRE.ReplaceAllString(inner, "")) == ""
-}
-
-func anchorReadingHTMLWithOffset(rendered string, sections []markdown.Section, blocks []bundle.Block, sectionOffset int, prefix string, manifest bundle.Manifest, reverse map[string][]string, bilingual bool) string {
-	sectionIndex, blockIndex, listDepth := 0, 0, 0
-	openBlocks := map[string][]bundle.Block{}
-	reverseHTML := func(blockID string) string {
-		var out strings.Builder
-		for _, statement := range reverse[blockID] {
-			target := prefix + "-g-" + safeAnchorToken(statement)
-			out.WriteString(`<a class="dr-citation-reverse" href="#` + target + `" data-jump-genui="#` + target + `">↩ 图解</a>`)
-		}
-		return out.String()
-	}
-	matches := proseOpeningTagRE.FindAllStringSubmatchIndex(rendered, -1)
-	if len(matches) == 0 {
-		return rendered
-	}
-	var out strings.Builder
-	out.Grow(len(rendered) + 256)
-	pos := 0
-	for _, m := range matches {
-		start, end := m[0], m[1]
-		out.WriteString(rendered[pos:start])
-		pos = end
-		tag := rendered[start:end]
-		closing := m[2] != m[3]
-		name := rendered[m[4]:m[5]]
-		if closing {
-			if name == "li" && listDepth > 0 {
-				listDepth--
-			}
-			if stack := openBlocks[name]; len(stack) > 0 {
-				block := stack[len(stack)-1]
-				openBlocks[name] = stack[:len(stack)-1]
-				if bilingual && block.Kind != bundle.BlockKindImageAlt {
-					out.WriteString(`<span class="dr-orig-inline" lang="en">` + html.EscapeString(block.Text) + `</span>`)
-				}
-			}
-			out.WriteString(tag)
-			continue
-		}
-		if name == "p" && listDepth > 0 {
-			out.WriteString(tag)
-			continue
-		}
-		if strings.HasPrefix(name, "h") {
-			if sectionIndex >= len(sections) {
-				out.WriteString(tag)
-				continue
-			}
-			section := sections[sectionIndex]
-			sectionIndex++
-			class := ""
-			if manifest.IsSynthetic(section.Heading, section.Occurrence) {
-				class = ` class="dr-sec-break"`
-			}
-			prefixAnchor := ""
-			dataBlock, citations := "", ""
-			if blockIndex < len(blocks) && blocks[blockIndex].Kind == bundle.BlockKindHeading {
-				block := blocks[blockIndex]
-				blockIndex++
-				openBlocks[name] = append(openBlocks[name], block)
-				prefixAnchor = `<span id="` + prefix + `-` + block.ID + `" class="dr-block-anchor" aria-hidden="true"></span>`
-				dataBlock = ` data-block="` + block.ID + `"`
-				citations = reverseHTML(block.ID)
-			}
-			out.WriteString(prefixAnchor + strings.TrimSuffix(tag, ">") + ` id="` + fmt.Sprintf("%s-s%02d", prefix, sectionOffset+sectionIndex) + `"` + dataBlock + class + `>` + citations)
-			continue
-		}
-		if blockIndex >= len(blocks) {
-			if name == "li" {
-				listDepth++
-			}
-			out.WriteString(tag)
-			continue
-		}
-		block := blocks[blockIndex]
-		matched := false
-		switch name {
-		case "p":
-			imgOnly := false
-			if closeIdx := strings.Index(rendered[end:], "</p>"); closeIdx >= 0 {
-				imgOnly = isImageOnlyParagraphHTML(rendered[end : end+closeIdx])
-			}
-			if imgOnly {
-				matched = block.Kind == bundle.BlockKindImageAlt
-			} else {
-				matched = block.Kind == bundle.BlockKindParagraph || block.Kind == bundle.BlockKindQuote
-			}
-		case "li":
-			matched = block.Kind == bundle.BlockKindListItem
-		case "td", "th":
-			matched = block.Kind == bundle.BlockKindTableCell
-		}
-		if name == "li" {
-			listDepth++
-		}
-		if !matched {
-			out.WriteString(tag)
-			continue
-		}
-		blockIndex++
-		openBlocks[name] = append(openBlocks[name], block)
-		out.WriteString(strings.TrimSuffix(tag, ">") + ` id="` + prefix + `-` + block.ID + `" data-block="` + block.ID + `" class="dr-reading-block">` + reverseHTML(block.ID))
-	}
-	out.WriteString(rendered[pos:])
-	return out.String()
 }
 
 func runtimeCSPHash() string {

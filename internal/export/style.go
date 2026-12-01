@@ -111,6 +111,8 @@ table, figure, .dr-module, .dr-chart, .dr-table-wrap { max-width: 100%; }
 .dr-language-status { align-self: center; color: var(--muted); font-size: .75rem; white-space: nowrap; }
 .dr-sec-break { display: flex; align-items: center; gap: .85rem; margin: 4rem 0 1.75rem; color: var(--muted); font-family: var(--sans); font-size: .875rem; font-weight: 500; letter-spacing: .06em; line-height: 1.5; }
 .dr-sec-break::before, .dr-sec-break::after { content: ""; height: 1px; background: var(--rule); flex: 1; }
+.dr-synthetic-placeholder { display: block; height: 0; min-height: 0; margin: 0; padding: 0; overflow: hidden; border: 0; }
+.dr-synthetic-placeholder::before, .dr-synthetic-placeholder::after { content: none; display: none; }
 .dr-module { margin: 2.75rem 0 3.5rem; padding: 1.5rem 0 0; border-top: 1px solid var(--rule); }
 .dr-module-meta { display: flex; flex-wrap: wrap; align-items: baseline; gap: .45rem .75rem; margin-bottom: 1.6rem; color: var(--muted); font-family: var(--sans); font-size: .875rem; }
 .dr-shortcode { display: inline; padding: 0; background: none; color: var(--accent); font-size: .8rem; font-weight: 600; user-select: text; -webkit-user-select: text; }

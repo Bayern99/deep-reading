@@ -283,6 +283,15 @@ func Patch(docPath string, opts PatchOptions) (PatchResult, error) {
 
 		previousManifest := manifest
 		nextRev := manifest.Revision + 1
+		moduleBindings := validatedModuleBindings(validated.Modules, validated.Sources, manifest.BundleID, nextRev)
+		inheritedCitations, err := bundle.LoadCitations(docPath)
+		if err != nil {
+			return err
+		}
+		citations, err := bundle.MergeCitationsForCommit(docBytes, manifest, inheritedCitations, opts.Citations, CitationBindings(validated.Modules))
+		if err != nil {
+			return err
+		}
 		now := opts.Now
 		if now.IsZero() {
 			now = time.Now()
@@ -316,14 +325,11 @@ func Patch(docPath string, opts PatchOptions) (PatchResult, error) {
 			rollbackView()
 			return err
 		}
-		rollbackCitations := func() {}
-		if opts.Citations != nil {
-			rollbackCitations, err = saveCitationsWithRollback(docPath, opts.Citations)
-			if err != nil {
-				rollbackView()
-				restoreManifest(docPath, previousManifest, hadManifest)
-				return err
-			}
+		rollbackCitations, err := saveCitationsWithRollback(docPath, citations)
+		if err != nil {
+			rollbackView()
+			restoreManifest(docPath, previousManifest, hadManifest)
+			return err
 		}
 		if len(opts.ResolveNotes) > 0 {
 			if err := bundle.SaveLedger(docPath, ledger); err != nil {
@@ -341,7 +347,7 @@ func Patch(docPath string, opts PatchOptions) (PatchResult, error) {
 			ViewHash:      bundle.SHA256Hex(compacted),
 			Replaced:      append([]string(nil), replaced...),
 			ResolvedNotes: append([]string(nil), opts.ResolveNotes...),
-			Modules:       validatedModuleBindings(validated.Modules, validated.Sources, manifest.BundleID, nextRev),
+			Modules:       moduleBindings,
 		}
 		return nil
 	})

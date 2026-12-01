@@ -940,9 +940,10 @@ func validateMonotoneView(sources []sourceModule) error {
 }
 
 type renderedTextNode struct {
-	text      string
-	statement string
-	title     bool
+	text              string
+	statement         string
+	title             bool
+	englishOnlyExempt bool
 }
 
 func validateTranslatedCanvas(root *openuilang.Element, opts ValidateOptions) error {
@@ -953,7 +954,10 @@ func validateTranslatedCanvas(root *openuilang.Element, opts ValidateOptions) er
 	collectRenderedText(root, &nodes)
 	english := 0
 	for _, node := range nodes {
-		if isEnglishOnly(node.text) {
+		if word := bundle.UnglossedLowercaseLatin(node.text); word != "" {
+			return &ValidationError{Code: "UNTRANSLATED_GENUI", Statement: node.statement, Message: fmt.Sprintf("Text %q contains unglossed English word %q mixed into Chinese prose", node.text, word), Hint: "Translate the word, keep a legitimate proper noun/acronym, or add a bilingual parenthetical gloss such as 黑粉（black mass）."}
+		}
+		if !node.englishOnlyExempt && isEnglishOnly(node.text) {
 			if node.title {
 				return &ValidationError{Code: "UNTRANSLATED_GENUI", Statement: node.statement, Message: fmt.Sprintf("Title %q remains English-only in a %s %s view", node.text, opts.TargetLang, opts.Mode), Hint: "Translate editorial GenUI text while leaving original quotations and code unchanged."}
 			}
@@ -961,7 +965,7 @@ func validateTranslatedCanvas(root *openuilang.Element, opts ValidateOptions) er
 		}
 	}
 	if len(nodes) >= 2 && english*2 > len(nodes) {
-		return &ValidationError{Code: "UNTRANSLATED_GENUI", Statement: "root", Message: fmt.Sprintf("%d of %d eligible rendered text nodes remain English-only", english, len(nodes)), Hint: "Translate GenUI analysis into the target language; Quote, Code, URLs, and short Badge/Label acronyms are exempt."}
+		return &ValidationError{Code: "UNTRANSLATED_GENUI", Statement: "root", Message: fmt.Sprintf("%d of %d eligible rendered text nodes remain English-only", english, len(nodes)), Hint: "Translate GenUI analysis into the target language; fully original Quote, Code, URLs, and short Badge/Label acronyms are exempt, but mixed-language half translations are not."}
 	}
 	return nil
 }
@@ -988,7 +992,7 @@ func collectRenderedText(value any, nodes *[]renderedTextNode) {
 			}
 		}
 	case *openuilang.Element:
-		if typed == nil || typed.Type == "Quote" || typed.Type == "Code" || typed.Props == nil {
+		if typed == nil || typed.Type == "Code" || typed.Props == nil {
 			return
 		}
 		add := func(text string, title, shortExempt bool) {
@@ -1027,6 +1031,14 @@ func collectRenderedText(value any, nodes *[]renderedTextNode) {
 			rows, _ := typed.Props.Values["rows"].([]any)
 			for _, row := range rows {
 				addDirectStrings(row, false, false)
+			}
+		case "Quote":
+			before := len(*nodes)
+			for _, key := range []string{"text", "attribution"} {
+				addDirectStrings(typed.Props.Values[key], false, false)
+			}
+			for i := before; i < len(*nodes); i++ {
+				(*nodes)[i].englishOnlyExempt = true
 			}
 		case "Image":
 			addDirectStrings(typed.Props.Values["alt"], false, false)

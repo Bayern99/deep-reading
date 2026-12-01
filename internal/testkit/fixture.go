@@ -457,7 +457,7 @@ func syntheticBook() []ChapterSpec {
 					Children: `Title("05 术语", "md"), Popover(Badge("术语", "info"), Text("观测期：数据覆盖的时间范围。")), Text("术语条目保存为合成词汇表内容。")`,
 				},
 				{
-					Name: "m6", Heading: "What remains uncertain", Cites: []int{2, 3, 4},
+					Name: "m6", Heading: "Where the water went", Cites: []int{2, 3, 4},
 					Children: `Title("06 资金限定", "md"), Text("新增资金大多来自强制会费。")`,
 				},
 			},

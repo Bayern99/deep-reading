@@ -408,8 +408,8 @@ func TestExportReadingAnchorsCoverListsTablesQuotesAndSyntheticSections(t *testi
 			t.Errorf("block %s (%s) anchor count = %d", block.ID, block.Kind, got)
 		}
 	}
-	if !strings.Contains(html, `<h2 id="c01-s02" class="dr-sec-break">`) {
-		t.Fatalf("synthetic section is not a semantic anchored h2")
+	if !strings.Contains(html, `<h2 id="c01-s02" data-block-id=`) || !strings.Contains(html, `class="dr-sec-break" data-synthetic-heading="true"`) {
+		t.Fatalf("synthetic section is not a semantic AST-anchored h2")
 	}
 }
 

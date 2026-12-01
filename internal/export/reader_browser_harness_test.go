@@ -220,6 +220,23 @@ try {
   await click('[data-language="bilingual"]');
   await assert('bilingual GenUI preview has both branches', "getComputedStyle(document.querySelector('#c02 .dr-source-popover .dr-orig')).display!=='none' && getComputedStyle(document.querySelector('#c02 .dr-source-popover .dr-translated')).display!=='none' && document.querySelector('[data-chapter-link=\"c02\"] [data-toc-title]').textContent.includes('Second')");
 
+  const citedLogicalIDs = await evaluate("[...document.querySelectorAll('#c02 [data-jump-block]')].map(a=>a.getAttribute('data-jump-block'))");
+  await assert('all three cited paragraphs have independent controls', String(citedLogicalIDs.length)+'===3 && '+String(new Set(citedLogicalIDs).size)+'===3');
+  for (const mode of ['translated', 'original', 'bilingual']) {
+    await click('[data-language="' + mode + '"]');
+    for (let index=0; index<citedLogicalIDs.length; index++) {
+      await assert(mode + ' localized preview ' + (index+1), "(()=>{const popover=document.querySelectorAll('#c02 .dr-source-popover')[" + index + "],translated=popover.querySelector('.dr-translated'),original=popover.querySelector('.dr-orig'),mode=document.documentElement.getAttribute('data-lang-mode');return translated.textContent.includes('中文：') && original.textContent.includes('citation evidence') && getComputedStyle(mode==='original'?original:translated).display!=='none';})()");
+      await evaluate("document.querySelectorAll('#c02 [data-jump-block]')[" + index + "].click()");
+      await sleep(110);
+      await active('c02', 'read');
+      const physicalID = (mode==='original'?'c02-orig-':'c02-') + citedLogicalIDs[index];
+      await assert(mode + ' exact visible citation target ' + (index+1), "location.hash==='" + '#' + physicalID + "' && document.getElementById('" + physicalID + "').getClientRects().length>0 && document.getElementById('" + physicalID + "').classList.contains('dr-highlight')");
+      await click('[data-back-genui]');
+      await active('c02', 'genui');
+      await assert(mode + ' citation returns to exact module ' + (index+1), "location.hash==='#c02-g-mod2' && document.querySelector('[data-back-genui]').hidden");
+    }
+  }
+
   await toc('c03'); await click('[data-face-target="read"]');
   await click('#c03 .dr-face-read img');
   await assert('real image opens native dialog with same source', "(()=>{const source=document.querySelector('#c03 .dr-face-read img');const dialog=document.querySelector('#dr-image-lightbox');return dialog.open && dialog.querySelector('[data-lightbox-image]').src===source.src;})()");

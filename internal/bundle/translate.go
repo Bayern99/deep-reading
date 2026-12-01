@@ -75,6 +75,11 @@ func ApplyTranslations(docPath, lang string, entries []TranslationEntry) (Transl
 			if err := validateTranslatedBlock(block.Kind, text); err != nil {
 				return fmt.Errorf("block %s: %w", id, err)
 			}
+			if strings.HasPrefix(strings.ToLower(canon), "zh") {
+				if word := UnglossedLowercaseLatin(text); word != "" {
+					return fmt.Errorf("block %s: %w: unglossed English word %q; translate it or add a bilingual parenthetical gloss", id, ErrHalfTranslated, word)
+				}
+			}
 			pending = append(pending, TranslationEntry{
 				ID:         id,
 				SourceHash: block.SourceHash,

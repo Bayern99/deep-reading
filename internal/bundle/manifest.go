@@ -31,6 +31,10 @@ type SyntheticSection struct {
 	Heading           string `json:"heading"`
 	Occurrence        int    `json:"occurrence"`
 	TranslatedHeading string `json:"translatedHeading,omitempty"`
+	Generated         bool   `json:"generated,omitempty"`
+	Language          string `json:"language,omitempty"`
+	SourceLang        string `json:"sourceLang,omitempty"`
+	TargetLang        string `json:"targetLang,omitempty"`
 }
 
 // ManifestPath returns the path to .deepread/manifest.json for docPath.

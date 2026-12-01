@@ -86,6 +86,15 @@ func Write(docPath string, opts WriteOptions) (WriteResult, error) {
 
 		previousManifest := manifest
 		nextRev := manifest.Revision + 1
+		moduleBindings := validatedModuleBindings(validated.Modules, validated.Sources, manifest.BundleID, nextRev)
+		inheritedCitations, err := bundle.LoadCitations(docPath)
+		if err != nil {
+			return err
+		}
+		citations, err := bundle.MergeCitationsForCommit(docBytes, manifest, inheritedCitations, opts.Citations, CitationBindings(validated.Modules))
+		if err != nil {
+			return err
+		}
 		rawView, err := BuildCompactedEnvelope(validated.Statements, validated.Sources, opts.Model, opts.Request, opts.Now)
 		if err != nil {
 			return err
@@ -102,14 +111,11 @@ func Write(docPath string, opts WriteOptions) (WriteResult, error) {
 			rollbackView()
 			return err
 		}
-		rollbackCitations := func() {}
-		if opts.Citations != nil {
-			rollbackCitations, err = saveCitationsWithRollback(docPath, opts.Citations)
-			if err != nil {
-				rollbackView()
-				restoreManifest(docPath, previousManifest, hadManifest)
-				return err
-			}
+		rollbackCitations, err := saveCitationsWithRollback(docPath, citations)
+		if err != nil {
+			rollbackView()
+			restoreManifest(docPath, previousManifest, hadManifest)
+			return err
 		}
 		_ = rollbackCitations // no fallible operation follows a successful citation write
 
@@ -119,25 +125,24 @@ func Write(docPath string, opts WriteOptions) (WriteResult, error) {
 			Revision:    nextRev,
 			ViewHash:    bundle.SHA256Hex(rawView),
 			ModuleCount: len(validated.Modules),
-			Modules:     validatedModuleBindings(validated.Modules, validated.Sources, manifest.BundleID, nextRev),
+			Modules:     moduleBindings,
 		}
 		return nil
 	})
 	return out, err
 }
 
-func validatedModuleBindings(modules []ValidatedModule, sources map[string]SourceRef, bundleID string, revision int) []bundle.ModuleBinding {
+// CitationBindings converts live validated modules to the shared citation
+// validator's section ownership contract.
+func CitationBindings(modules []ValidatedModule) []bundle.ModuleBinding {
 	bindings := make([]bundle.ModuleBinding, 0, len(modules))
 	for _, module := range modules {
-		shortCode := fmt.Sprintf("%s·%s@r%d", bundleID, module.Statement, revision)
-		module.ShortCode = shortCode
 		sections := make([]bundle.SourceBinding, 0, len(module.Sections))
 		for _, ref := range module.Sections {
 			sections = append(sections, bundle.SourceBinding{
 				SourceID:   ref.SourceID,
 				Heading:    ref.Section.Heading,
 				Occurrence: ref.Section.Occurrence,
-				SourceHash: sources[ref.SourceID].Hash,
 			})
 		}
 		bindings = append(bindings, bundle.ModuleBinding{
@@ -146,8 +151,19 @@ func validatedModuleBindings(modules []ValidatedModule, sources map[string]Sourc
 			Heading:    module.Section.Heading,
 			Occurrence: module.Section.Occurrence,
 			Sections:   sections,
-			ShortCode:  shortCode,
 		})
+	}
+	return bindings
+}
+
+func validatedModuleBindings(modules []ValidatedModule, sources map[string]SourceRef, bundleID string, revision int) []bundle.ModuleBinding {
+	bindings := CitationBindings(modules)
+	for i := range bindings {
+		bindings[i].ShortCode = fmt.Sprintf("%s·%s@r%d", bundleID, bindings[i].Statement, revision)
+		for j := range bindings[i].Sections {
+			sourceID := bindings[i].Sections[j].SourceID
+			bindings[i].Sections[j].SourceHash = sources[sourceID].Hash
+		}
 	}
 	return bindings
 }

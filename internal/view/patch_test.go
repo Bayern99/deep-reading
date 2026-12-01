@@ -224,6 +224,7 @@ func TestPatchCanvasMultiSourceAndVariableCompactsWithCitations(t *testing.T) {
 	if err := os.WriteFile(doc, []byte(sampleDoc), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	blocks := bundle.ExtractBlocks([]byte(sampleDoc), bundle.Manifest{})
 	initialStatements := strings.Join([]string{
 		`root = Col([Title("资本与队列", "xl"), synthesis])`,
 		`$months = 6`,
@@ -236,7 +237,7 @@ func TestPatchCanvasMultiSourceAndVariableCompactsWithCitations(t *testing.T) {
 			"s1": {Heading: "§1 · Capital Surge", Occurrence: 1},
 			"s2": {Heading: "§2 · Grid Queues", Occurrence: 1},
 		},
-		Citations: bundle.CitationMap{"synthesis": {"s1": {"b1"}, "s2": {"b2"}}},
+		Citations: bundle.CitationMap{"synthesis": {"s1": {blocks[3].ID}, "s2": {blocks[5].ID}}},
 	})
 	if err != nil {
 		t.Fatalf("canvas Write failed: %v", err)
@@ -264,7 +265,7 @@ func TestPatchCanvasMultiSourceAndVariableCompactsWithCitations(t *testing.T) {
 		Replace:        []string{"synthesis", "$months"},
 		ExpectHash:     written.ViewHash,
 		StatementsText: "$months = 12\nsynthesis = Source([\"s1\", \"s2\"], [Grid([Card([Slider($months, 6, 12, 1, \"Months\")]), Popover(Badge(\"GW\"), Text(\"Queued capacity\"))])])",
-		Citations:      bundle.CitationMap{"synthesis": {"s1": {"b1-new"}, "s2": {"b2-new"}}},
+		Citations:      bundle.CitationMap{"synthesis": {"s1": {blocks[2].ID}, "s2": {blocks[4].ID}}},
 	})
 	if err != nil {
 		t.Fatalf("multi-source + variable Patch failed: %v", err)
@@ -288,7 +289,7 @@ func TestPatchCanvasMultiSourceAndVariableCompactsWithCitations(t *testing.T) {
 		t.Fatalf("undo backup mismatch: err=%v", err)
 	}
 	citations, err = bundle.LoadCitations(doc)
-	if err != nil || citations["synthesis"]["s1"][0] != "b1-new" {
+	if err != nil || citations["synthesis"]["s1"][0] != blocks[2].ID {
 		t.Fatalf("patched citations not persisted: %#v, err=%v", citations, err)
 	}
 }
