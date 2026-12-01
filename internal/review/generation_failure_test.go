@@ -44,10 +44,12 @@ func TestGenerationPublishRollsBackEveryFailureStep(t *testing.T) {
 			historyBefore := listFiles(t, filepath.Join(bundle.MetaDir(fixture.DocPath), "history"))
 
 			_, err := review.Revise(fixture.DocPath, review.ReviseOptions{
-				Patch:   mustParseRevisionPatch(t),
-				MsgID:   "msg-fail-" + strings.ReplaceAll(step, ":", "-"),
-				NoteIDs: []string{"n1"},
-				Now:     zeroTime(),
+				Patch:    mustParseRevisionPatch(t),
+				MsgID:    "msg-fail-" + strings.ReplaceAll(step, ":", "-"),
+				NoteIDs:  []string{"n1"},
+				Now:      zeroTime(),
+				Approve:  true,
+				Reviewer: "synthetic-reviewer",
 				Hook: func(current string) error {
 					if current == step {
 						return errors.New("injected write failure")
@@ -84,10 +86,12 @@ func TestGenerationPublishRollsBackEveryFailureStep(t *testing.T) {
 				t.Fatalf("failed publish at %s moved the recorded generation: %#v", step, record.Generation)
 			}
 			retry, err := review.Revise(fixture.DocPath, review.ReviseOptions{
-				Patch:   mustParseRevisionPatch(t),
-				MsgID:   "msg-fail-" + strings.ReplaceAll(step, ":", "-"),
-				NoteIDs: []string{"n1"},
-				Now:     zeroTime(),
+				Patch:    mustParseRevisionPatch(t),
+				MsgID:    "msg-fail-" + strings.ReplaceAll(step, ":", "-"),
+				NoteIDs:  []string{"n1"},
+				Now:      zeroTime(),
+				Approve:  true,
+				Reviewer: "synthetic-reviewer",
 			})
 			if err != nil {
 				t.Fatalf("retry after failed publish at %s: %v", step, err)

@@ -84,20 +84,23 @@ Commands (13) / 命令:
   review   revise   <doc.md> (--patch-file <file|-> | --patch <json>)
            [--lang <bcp47>] [--msg-id <id>] [--note <noteId>]...
            [--expected-sha256 <hash>] [--dry-run] [--force]
-           [--reviewer <name>] [--model <m>] [--request <r>]
+           [--approve --reviewer <name>] [--model <m>] [--request <r>]
   review   status   <doc.md> [--lang <bcp47>]
       Read, compile, or partially revise the per-chapter Reviewed Reading Record
       (.deepread/review-record.json): evidence, claims, requires[], relations,
       audited calculations, media accounting, reviews, and the v3 fallback.
       review revise --dry-run prints the dependency impact with zero writes; a commit
       publishes the record, v3 sidecar, citations, ledger, and history snapshot
-      as ONE atomic generation. --msg-id makes an exact repeat an idempotent
-      no-op; a hash or message-id conflict exits 5.
+      as ONE atomic generation. A revision never approves itself: without
+      --approve --reviewer <name> it stays stale_semantic until signed.
+      --msg-id makes an exact repeat an idempotent no-op; a hash or message-id
+      conflict exits 5.
       读取、编译或局部修订每章的审读记录（证据、主张、必需限定、关系、可审计
       计算、原图处置与审读结论），并生成 v3 回退与引用图。
       review revise --dry-run 零写入地输出依赖影响；提交时把记录、v3 侧车、引用图、
-      注记账本与历史快照作为“一个”原子代次发布。--msg-id 使完全相同的重放成为
-      幂等空操作；哈希或消息 ID 冲突以退出码 5 报告。
+      注记账本与历史快照作为“一个”原子代次发布。修订本身从不自动批准：未提供
+      --approve --reviewer <名称> 时记录保持 stale_semantic，直到审读人签署。
+      --msg-id 使完全相同的重放成为幂等空操作；哈希或消息 ID 冲突以退出码 5 报告。
 
   verify   <html> [--json] [--book <book-dir>] [--doc <doc.md>]...
            [--provenance <path>] [--compat-upstream]
@@ -883,6 +886,7 @@ func runReview(stdin io.Reader, args []string, stdout io.Writer) error {
 		"expected-sha256":  flagString,
 		"dry-run":          flagBool,
 		"force":            flagBool,
+		"approve":          flagBool,
 		"reviewer":         flagString,
 		"help":             flagBool,
 	})
@@ -929,6 +933,7 @@ func runReview(stdin io.Reader, args []string, stdout io.Writer) error {
 			ExpectedSidecarSHA256: strings.TrimSpace(fl.str("expected-sha256")),
 			DryRun:                fl.bool("dry-run"),
 			Force:                 fl.bool("force"),
+			Approve:               fl.bool("approve"),
 			Reviewer:              strings.TrimSpace(fl.str("reviewer")),
 			Model:                 strings.TrimSpace(fl.str("model")),
 			Request:               strings.TrimSpace(fl.str("request")),

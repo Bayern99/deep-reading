@@ -52,6 +52,9 @@ type CommitResult struct {
 func Commit(docPath string, opts CommitOptions) (CommitResult, error) {
 	var out CommitResult
 	err := bundle.WithDocLock(docPath, func() error {
+		if err := RecoverPublishIntents(docPath); err != nil {
+			return err
+		}
 		record, found, err := Load(docPath)
 		if err != nil {
 			return err

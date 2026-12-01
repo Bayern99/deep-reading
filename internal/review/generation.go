@@ -112,10 +112,14 @@ type generationSnapshot struct {
 }
 
 // StatementDiff locates one diverged openui-lang statement in the on-disk
-// sidecar relative to the compiler-emitted generation snapshot.
+// sidecar relative to the compiler-emitted generation snapshot. Offset is the
+// first rune at which the two normalized statements diverge, and the expected /
+// actual snippets are centred on it, so a long single-statement canvas still
+// shows the exact difference instead of its opening characters.
 type StatementDiff struct {
 	Module   string `json:"module,omitempty"`
 	Index    int    `json:"index"`
+	Offset   int    `json:"offset,omitempty"`
 	Change   string `json:"change"`
 	Expected string `json:"expected,omitempty"`
 	Actual   string `json:"actual,omitempty"`
@@ -198,6 +202,9 @@ func Publish(docPath string, record Record, opts PublishOptions) (PublishResult,
 		now = time.Now()
 	}
 	now = now.UTC()
+	if err := RecoverPublishIntents(docPath); err != nil {
+		return PublishResult{}, err
+	}
 	if opts.Force {
 		// --force skips the recorded mirror baseline, but an explicit
 		// --expected-sha256 is still a hard compare-and-swap promise.
@@ -340,8 +347,12 @@ func Publish(docPath string, record Record, opts PublishOptions) (PublishResult,
 		}
 		generation.AppliedMessages = append(generation.AppliedMessages, applied)
 	}
+	generation.AppliedMessages = pruneAppliedMessages(generation.AppliedMessages)
 	record.Generation = generation
-	recordBytes, err := indentedJSON(record)
+	// The record is an agent-editable file: an extension key this binary does not
+	// model must survive a compile or a revision instead of being silently
+	// dropped by the typed round-trip.
+	recordBytes, err := marshalRecordPreservingExtensions(record, RecordPath(docPath))
 	if err != nil {
 		return PublishResult{}, err
 	}
@@ -382,10 +393,14 @@ func Publish(docPath string, record Record, opts PublishOptions) (PublishResult,
 	if sidecarErr != nil && !errors.Is(sidecarErr, fs.ErrNotExist) {
 		return PublishResult{}, sidecarErr
 	}
-	artifacts = append(artifacts, stagedArtifact{step: StepPublishSidecar, path: sidecarPath, data: sidecarBytes})
 	if hadSidecar {
+		// The undo backup is written BEFORE the new sidecar is renamed into
+		// place (matching the upstream CommitViewFile order), so a reader that
+		// opens the new generation always finds the matching previous one
+		// beside it.
 		artifacts = append(artifacts, stagedArtifact{step: StepPublishPrev, path: bundle.PrevViewPath(sidecarPath), data: previousSidecar})
 	}
+	artifacts = append(artifacts, stagedArtifact{step: StepPublishSidecar, path: sidecarPath, data: sidecarBytes})
 	artifacts = append(artifacts, stagedArtifact{step: StepPublishCitations, path: citationsPath, data: citationsBytes, remove: len(citationsBytes) == 0})
 	if ledgerChanged {
 		artifacts = append(artifacts, stagedArtifact{step: StepPublishLedger, path: ledgerPath, data: ledgerBytes})
@@ -394,7 +409,12 @@ func Publish(docPath string, record Record, opts PublishOptions) (PublishResult,
 		stagedArtifact{step: StepPublishManifest, path: bundle.ManifestPath(docPath), data: manifestBytes},
 		stagedArtifact{step: StepPublishRecord, path: RecordPath(docPath), data: recordBytes},
 	)
-	if err := publishArtifacts(artifacts, opts.Hook); err != nil {
+	intent := publishIntent{
+		GenerationID: generation.ID,
+		Revision:     nextRev,
+		MsgID:        strings.TrimSpace(msgIDOf(opts.Applied)),
+	}
+	if err := publishArtifacts(docPath, intent, artifacts, opts.Hook); err != nil {
 		return PublishResult{}, err
 	}
 	return PublishResult{
@@ -481,7 +501,10 @@ func CheckSidecarMirror(docPath string, record Record, expectedSHA256 string) er
 		if len(details) == 0 && note != "" {
 			details = []string{note}
 		}
-		message := fmt.Sprintf("the v3 sidecar was modified outside deepread (recorded %s, on disk %s)", recorded, currentHash)
+		// The sidecar may have been rewritten by `deepread patch`, `deepread
+		// write`, or any editor; the conflict names the divergence instead of
+		// guessing who wrote it.
+		message := fmt.Sprintf("the on-disk v3 sidecar no longer matches the generation recorded in the review record (recorded %s, on disk %s)", recorded, currentHash)
 		if note != "" {
 			message += "; " + note
 		}
@@ -489,7 +512,7 @@ func CheckSidecarMirror(docPath string, record Record, expectedSHA256 string) er
 			Code:    "UPSTREAM_SIDECAR_CONFLICT",
 			Path:    sidecarPath,
 			Message: message,
-			Hint:    "Keep the upstream edit and reconcile it into the record, or pass --force to overwrite the sidecar with the compiled record.",
+			Hint:    "Re-stage the edit into the reviewed record (review revise) and recompile, or pass --force to overwrite the sidecar with the compiled record.",
 			Details: details,
 			Diff:    diff,
 		}
@@ -593,10 +616,13 @@ func statementDiff(expected, actual []string) []StatementDiff {
 			continue
 		}
 		if normalized(actualStatement) != normalized(expectedByName[name]) {
+			expectedText := normalized(expectedByName[name])
+			actualText := normalized(actualStatement)
+			offset := divergenceOffset(expectedText, actualText)
 			out = append(out, StatementDiff{
-				Module: name, Index: actualIndex[name], Change: "changed",
-				Expected: truncateSnippet(expectedByName[name]),
-				Actual:   truncateSnippet(actualStatement),
+				Module: name, Index: actualIndex[name], Offset: offset, Change: "changed",
+				Expected: centeredSnippet(expectedText, offset),
+				Actual:   centeredSnippet(actualText, offset),
 			})
 		}
 	}
@@ -615,24 +641,286 @@ func diffDetails(diff []StatementDiff) []string {
 	for _, item := range diff {
 		switch item.Change {
 		case "changed":
-			out = append(out, fmt.Sprintf("%s: changed at statement %d (expected %q, on disk %q)", item.Module, item.Index, item.Expected, item.Actual))
+			out = append(out, fmt.Sprintf("%s: changed at statement %d, character %d (expected %q, on disk %q)", item.Module, item.Index, item.Offset, item.Expected, item.Actual))
 		case "removed":
 			out = append(out, fmt.Sprintf("%s: removed from the sidecar (expected %q)", item.Module, item.Expected))
 		case "added":
-			out = append(out, fmt.Sprintf("%s: added outside deepread at statement %d (%q)", item.Module, item.Index, item.Actual))
+			out = append(out, fmt.Sprintf("%s: added outside the record at statement %d (%q)", item.Module, item.Index, item.Actual))
 		}
 	}
 	return out
 }
 
+// snippetLimit bounds one statement snippet in a conflict report.
+const snippetLimit = 240
+
 func truncateSnippet(statement string) string {
-	const limit = 240
 	statement = strings.Join(strings.Fields(statement), " ")
 	runes := []rune(statement)
-	if len(runes) <= limit {
+	if len(runes) <= snippetLimit {
 		return statement
 	}
-	return string(runes[:limit]) + "…"
+	return string(runes[:snippetLimit]) + "…"
+}
+
+// divergenceOffset returns the first rune index at which expected and actual
+// disagree, or the shared length when one is a prefix of the other.
+func divergenceOffset(expected, actual string) int {
+	left, right := []rune(expected), []rune(actual)
+	limit := len(left)
+	if len(right) < limit {
+		limit = len(right)
+	}
+	for index := 0; index < limit; index++ {
+		if left[index] != right[index] {
+			return index
+		}
+	}
+	return limit
+}
+
+// centeredSnippet keeps the divergence offset inside the reported window, so a
+// statement longer than the snippet limit still shows what actually differs.
+func centeredSnippet(statement string, offset int) string {
+	runes := []rune(statement)
+	if len(runes) <= snippetLimit {
+		return statement
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	if offset > len(runes) {
+		offset = len(runes)
+	}
+	start := offset - snippetLimit/3
+	if start < 0 {
+		start = 0
+	}
+	end := start + snippetLimit
+	if end > len(runes) {
+		end = len(runes)
+		start = end - snippetLimit
+		if start < 0 {
+			start = 0
+		}
+	}
+	out := string(runes[start:end])
+	if start > 0 {
+		out = "…" + out
+	}
+	if end < len(runes) {
+		out += "…"
+	}
+	return out
+}
+
+// ---------------------------------------------------------------------------
+// Publish intent journal and crash recovery
+// ---------------------------------------------------------------------------
+
+// publishIntentFileName names the crash-recovery journal inside .deepread. It
+// exists only while a publish is in flight: a journal left behind proves the
+// process died mid-publish and the recorded snapshot is the state to restore.
+const publishIntentFileName = "publish-intent.json"
+
+// pendingSnapshotDir is the directory, under .deepread/snapshots/, that holds the
+// byte-for-byte backups one in-flight publish needs to roll back to.
+const pendingSnapshotDir = "snapshots"
+
+// stagingPrefixes are the temporary-file prefixes this package and the bundle
+// writer use. A file with one of these prefixes can only be leftover staging
+// debris once the bundle write lock is held.
+var stagingPrefixes = []string{".deepread-gen-", ".deepread-tmp-"}
+
+// ErrAbandonPublish is the CommitStepHook sentinel that stops a publish at once
+// without rolling back, leaving the on-disk state exactly as a killed process
+// would (intent journal, pending snapshot, partially renamed files, and staging
+// debris). Production code never returns it; the crash-recovery test uses it to
+// reproduce an interrupted publish deterministically.
+var ErrAbandonPublish = errors.New("abandon publish (simulated crash)")
+
+// publishIntent is the durable record of one in-flight generation publish.
+type publishIntent struct {
+	SchemaVersion int                  `json:"schemaVersion"`
+	GenerationID  string               `json:"generationId,omitempty"`
+	Revision      int                  `json:"revision,omitempty"`
+	MsgID         string               `json:"msgId,omitempty"`
+	StartedAt     string               `json:"startedAt,omitempty"`
+	Root          string               `json:"root,omitempty"`
+	PendingDir    string               `json:"pendingDir,omitempty"`
+	CreatedDirs   []string             `json:"createdDirs,omitempty"`
+	Entries       []publishIntentEntry `json:"entries"`
+}
+
+// publishIntentEntry describes one target file: whether it existed, the bytes it
+// had before the publish, its permission bits, and the staging temp that may
+// still be on disk.
+type publishIntentEntry struct {
+	Step     string `json:"step,omitempty"`
+	Path     string `json:"path"`
+	Existed  bool   `json:"existed"`
+	Remove   bool   `json:"remove,omitempty"`
+	Perm     uint32 `json:"perm,omitempty"`
+	Snapshot string `json:"snapshot,omitempty"`
+	Temp     string `json:"temp,omitempty"`
+}
+
+// RecoverPublishIntents rolls back a publish whose process died mid-flight and
+// removes the staging debris it left. It is idempotent and must be called while
+// holding the bundle write lock, before the mirror CAS compares any hash.
+func RecoverPublishIntents(docPath string) error {
+	meta := bundle.MetaDir(docPath)
+	journalPath := filepath.Join(meta, publishIntentFileName)
+	raw, err := os.ReadFile(journalPath)
+	switch {
+	case err == nil:
+		var intent publishIntent
+		if unmarshalErr := json.Unmarshal(raw, &intent); unmarshalErr != nil {
+			return newError("PUBLISH_INTENT_INVALID", journalPath,
+				fmt.Sprintf("the crash-recovery journal is unreadable: %v", unmarshalErr),
+				"Inspect .deepread/publish-intent.json, restore the generation from .deepread/history/, then remove the journal.")
+		}
+		if rollbackErr := rollbackPublishIntent(intent); rollbackErr != nil {
+			return rollbackErr
+		}
+		if removeErr := os.Remove(journalPath); removeErr != nil && !errors.Is(removeErr, fs.ErrNotExist) {
+			return removeErr
+		}
+	case errors.Is(err, fs.ErrNotExist):
+	default:
+		return err
+	}
+	if err := removeStagingDebris(docPath); err != nil {
+		return err
+	}
+	sweepPendingSnapshotDirs(meta)
+	return nil
+}
+
+// rollbackPublishIntent restores every recorded target to the state the journal
+// captured. A missing snapshot means that target was never renamed yet, so the
+// live file is still the prior generation and needs no write.
+func rollbackPublishIntent(intent publishIntent) error {
+	for _, entry := range intent.Entries {
+		if strings.TrimSpace(entry.Temp) != "" {
+			_ = os.Remove(entry.Temp)
+		}
+		if !entry.Existed {
+			if err := os.Remove(entry.Path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return err
+			}
+			continue
+		}
+		if strings.TrimSpace(entry.Snapshot) == "" {
+			continue
+		}
+		previous, err := os.ReadFile(entry.Snapshot)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		mode := os.FileMode(entry.Perm)
+		if mode == 0 {
+			mode = 0o644
+		}
+		if err := bundle.WriteFileAtomic(entry.Path, previous, mode); err != nil {
+			return err
+		}
+	}
+	if strings.TrimSpace(intent.PendingDir) != "" {
+		_ = os.RemoveAll(intent.PendingDir)
+	}
+	created := map[string]bool{}
+	for _, dir := range intent.CreatedDirs {
+		created[dir] = true
+	}
+	removeCreatedDirs(intent.Root, created)
+	return nil
+}
+
+// writePublishIntent persists the journal atomically before any live file moves.
+func writePublishIntent(meta string, intent publishIntent) error {
+	if err := os.MkdirAll(meta, 0o755); err != nil {
+		return err
+	}
+	raw, err := indentedJSON(intent)
+	if err != nil {
+		return err
+	}
+	return bundle.WriteFileAtomic(filepath.Join(meta, publishIntentFileName), raw, 0o644)
+}
+
+// discardPublishIntent removes the journal and its pending snapshot once every
+// live file is committed (or rolled back) cleanly.
+func discardPublishIntent(meta string, intent publishIntent) {
+	if strings.TrimSpace(intent.PendingDir) != "" {
+		_ = os.RemoveAll(intent.PendingDir)
+		// Drop the now-empty snapshots container too, so a clean bundle carries no
+		// recovery scaffolding.
+		_ = os.Remove(filepath.Dir(intent.PendingDir))
+	}
+	_ = os.Remove(filepath.Join(meta, publishIntentFileName))
+}
+
+// removeStagingDebris deletes leftover .deepread-gen-* / .deepread-tmp-* files.
+// The caller holds the bundle write lock, so any such file is abandoned.
+func removeStagingDebris(docPath string) error {
+	chapterDir := filepath.Dir(docPath)
+	meta := bundle.MetaDir(docPath)
+	var scan func(dir string, recursive bool) error
+	scan = func(dir string, recursive bool) error {
+		entries, err := os.ReadDir(dir)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			path := filepath.Join(dir, entry.Name())
+			if entry.IsDir() {
+				if recursive {
+					if err := scan(path, true); err != nil {
+						return err
+					}
+				}
+				continue
+			}
+			for _, prefix := range stagingPrefixes {
+				if strings.HasPrefix(entry.Name(), prefix) {
+					if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+						return err
+					}
+					break
+				}
+			}
+		}
+		return nil
+	}
+	if err := scan(chapterDir, false); err != nil {
+		return err
+	}
+	return scan(meta, true)
+}
+
+// sweepPendingSnapshotDirs removes abandoned .pending-* backup directories. It
+// runs under the write lock, so no other process can still need them.
+func sweepPendingSnapshotDirs(meta string) {
+	root := filepath.Join(meta, pendingSnapshotDir)
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), ".pending-") {
+			continue
+		}
+		_ = os.RemoveAll(filepath.Join(root, entry.Name()))
+	}
+	// Drop the empty container too; it only exists while a publish is in flight.
+	_ = os.Remove(root)
 }
 
 // ---------------------------------------------------------------------------
@@ -647,7 +935,10 @@ type stagedArtifact struct {
 	remove bool
 }
 
-func publishArtifacts(artifacts []stagedArtifact, hook CommitStepHook) error {
+// publishArtifacts stages every artifact, records a crash-recovery journal, and
+// only then renames the staged files into place. Any failure restores the prior
+// bytes byte-for-byte, and a killed process can restore them from the journal.
+func publishArtifacts(docPath string, intent publishIntent, artifacts []stagedArtifact, hook CommitStepHook) error {
 	type preparedArtifact struct {
 		stagedArtifact
 		previous  []byte
@@ -657,6 +948,8 @@ func publishArtifacts(artifacts []stagedArtifact, hook CommitStepHook) error {
 	}
 	prepared := make([]preparedArtifact, 0, len(artifacts))
 	createdDirs := map[string]bool{}
+	chapterDir := filepath.Dir(docPath)
+	meta := bundle.MetaDir(docPath)
 
 	cleanup := func() {
 		for i := range prepared {
@@ -677,12 +970,18 @@ func publishArtifacts(artifacts []stagedArtifact, hook CommitStepHook) error {
 				continue
 			}
 			if item.existed {
-				_ = bundle.WriteFileAtomic(item.path, item.previous, 0o644)
+				// Keep the original permission bits: a rollback must restore the
+				// file exactly, not widen or narrow its mode.
+				mode := item.mode
+				if mode == 0 {
+					mode = 0o644
+				}
+				_ = bundle.WriteFileAtomic(item.path, item.previous, mode)
 			} else {
 				_ = os.Remove(item.path)
 			}
 		}
-		removeCreatedDirs(createdDirs)
+		removeCreatedDirs(chapterDir, createdDirs)
 	}
 
 	if hook != nil {
@@ -696,63 +995,117 @@ func publishArtifacts(artifacts []stagedArtifact, hook CommitStepHook) error {
 		item.existed = err == nil
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			cleanup()
-			removeCreatedDirs(createdDirs)
+			removeCreatedDirs(chapterDir, createdDirs)
 			return err
 		}
 		item.previous = previous
+		if item.existed {
+			item.mode = bundle.FilePerm(artifact.path)
+		}
+		if item.mode == 0 {
+			item.mode = artifact.mode
+		}
+		if item.mode == 0 {
+			item.mode = 0o644
+		}
 		if !artifact.remove {
 			dir := filepath.Dir(artifact.path)
 			if _, statErr := os.Stat(dir); errors.Is(statErr, fs.ErrNotExist) {
 				if err := os.MkdirAll(dir, 0o755); err != nil {
 					cleanup()
-					removeCreatedDirs(createdDirs)
+					removeCreatedDirs(chapterDir, createdDirs)
 					return err
 				}
 				createdDirs[dir] = true
 			} else if statErr != nil {
 				cleanup()
-				removeCreatedDirs(createdDirs)
+				removeCreatedDirs(chapterDir, createdDirs)
 				return statErr
-			}
-			mode := artifact.mode
-			if mode == 0 {
-				mode = 0o644
-				if item.existed {
-					mode = bundle.FilePerm(artifact.path)
-				}
 			}
 			temp, err := os.CreateTemp(dir, ".deepread-gen-*")
 			if err != nil {
 				cleanup()
-				removeCreatedDirs(createdDirs)
+				removeCreatedDirs(chapterDir, createdDirs)
 				return err
 			}
 			item.temp = temp.Name()
 			if _, err := temp.Write(artifact.data); err != nil {
 				_ = temp.Close()
 				cleanup()
-				removeCreatedDirs(createdDirs)
+				removeCreatedDirs(chapterDir, createdDirs)
 				return err
 			}
-			if err := temp.Chmod(mode); err != nil {
+			if err := temp.Chmod(item.mode); err != nil {
 				_ = temp.Close()
 				cleanup()
-				removeCreatedDirs(createdDirs)
+				removeCreatedDirs(chapterDir, createdDirs)
 				return err
 			}
 			if err := temp.Sync(); err != nil {
 				_ = temp.Close()
 				cleanup()
-				removeCreatedDirs(createdDirs)
+				removeCreatedDirs(chapterDir, createdDirs)
 				return err
 			}
 			if err := temp.Close(); err != nil {
 				cleanup()
-				removeCreatedDirs(createdDirs)
+				removeCreatedDirs(chapterDir, createdDirs)
 				return err
 			}
 		}
 		prepared = append(prepared, item)
+	}
+
+	// The journal is written before any live file moves, and the backups are
+	// written before the journal so a crash can never leave a journal entry whose
+	// backup was never captured for a file that was already renamed.
+	intent.SchemaVersion = GenerationSchemaVersion
+	intent.Root = chapterDir
+	intent.PendingDir = filepath.Join(meta, pendingSnapshotDir, fmt.Sprintf(".pending-r%d", intent.Revision))
+	if strings.TrimSpace(intent.StartedAt) == "" {
+		intent.StartedAt = time.Now().UTC().Format(time.RFC3339)
+	}
+	intent.CreatedDirs = sortedKeys(createdDirs)
+	intent.Entries = make([]publishIntentEntry, 0, len(prepared))
+	for index := range prepared {
+		item := &prepared[index]
+		entry := publishIntentEntry{
+			Step:    item.step,
+			Path:    item.path,
+			Existed: item.existed,
+			Remove:  item.remove,
+			Perm:    uint32(item.mode.Perm()),
+			Temp:    item.temp,
+		}
+		if item.existed {
+			// A removed artifact is snapshotted too: recovery must be able to put
+			// back a file the publish deleted.
+			entry.Snapshot = filepath.Join(intent.PendingDir, fmt.Sprintf("%03d.snapshot", index))
+		}
+		intent.Entries = append(intent.Entries, entry)
+	}
+	for index := range prepared {
+		item := &prepared[index]
+		if intent.Entries[index].Snapshot == "" {
+			continue
+		}
+		if err := os.MkdirAll(intent.PendingDir, 0o755); err != nil {
+			cleanup()
+			removeCreatedDirs(chapterDir, createdDirs)
+			return err
+		}
+		if err := bundle.WriteFileAtomic(intent.Entries[index].Snapshot, item.previous, 0o600); err != nil {
+			cleanup()
+			discardPublishIntent(meta, intent)
+			removeCreatedDirs(chapterDir, createdDirs)
+			return err
+		}
+	}
+	if err := writePublishIntent(meta, intent); err != nil {
+		cleanup()
+		discardPublishIntent(meta, intent)
+		removeCreatedDirs(chapterDir, createdDirs)
+		return err
 	}
 
 	lastStep := ""
@@ -761,37 +1114,73 @@ func publishArtifacts(artifacts []stagedArtifact, hook CommitStepHook) error {
 		if hook != nil && item.step != lastStep {
 			lastStep = item.step
 			if err := hook(item.step); err != nil {
+				if errors.Is(err, ErrAbandonPublish) {
+					// A killed process leaves every file and the journal exactly as
+					// they are: recovery is the next caller's job.
+					return fmt.Errorf("%w: publish abandoned at %s", err, item.step)
+				}
 				rollback()
+				discardPublishIntent(meta, intent)
 				return fmt.Errorf("%w: generation publish aborted at %s", err, item.step)
 			}
 		}
 		if item.remove {
 			if err := os.Remove(item.path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 				rollback()
-				return err
+				discardPublishIntent(meta, intent)
+				return fmt.Errorf("publish %s %s: %w", item.step, item.path, err)
 			}
 			item.published = true
 			continue
 		}
 		if err := os.Rename(item.temp, item.path); err != nil {
 			rollback()
-			return err
+			discardPublishIntent(meta, intent)
+			return fmt.Errorf("publish %s %s: %w", item.step, item.path, err)
 		}
 		item.temp = ""
 		item.published = true
 	}
+	discardPublishIntent(meta, intent)
 	return nil
 }
 
-func removeCreatedDirs(created map[string]bool) {
+// removeCreatedDirs deletes the directories a publish created, deepest first,
+// and then any parent it emptied, stopping at root.
+func removeCreatedDirs(root string, created map[string]bool) {
+	root = filepath.Clean(root)
 	dirs := make([]string, 0, len(created))
 	for dir := range created {
 		dirs = append(dirs, dir)
 	}
 	sort.Slice(dirs, func(i, j int) bool { return len(dirs[i]) > len(dirs[j]) })
 	for _, dir := range dirs {
-		_ = os.Remove(dir)
+		for current := filepath.Clean(dir); current != root && strings.HasPrefix(current, root+string(os.PathSeparator)); current = filepath.Dir(current) {
+			if err := os.Remove(current); err != nil {
+				break
+			}
+		}
 	}
+}
+
+// pruneAppliedMessages bounds the idempotency ledger. Recent messages are what a
+// retrying client replays, so the newest entries are kept and older ones are
+// dropped once the bound is exceeded.
+func pruneAppliedMessages(messages []AppliedMessage) []AppliedMessage {
+	if len(messages) <= maxAppliedMessages {
+		return messages
+	}
+	return append([]AppliedMessage(nil), messages[len(messages)-maxAppliedMessages:]...)
+}
+
+// maxAppliedMessages bounds the per-chapter idempotency ledger.
+const maxAppliedMessages = 64
+
+func msgIDOf(applied *AppliedMessage) string {
+	if applied == nil {
+		return ""
+	}
+	return applied.MsgID
 }
 
 func indentedJSON(value any) ([]byte, error) {

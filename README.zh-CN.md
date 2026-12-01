@@ -222,6 +222,7 @@ deepread review validate <doc.md> [--require-approved]
 deepread review compile  <doc.md> --lang <bcp47> [--no-citations] [--require-approved] [--model <m>] [--request <r>]
 deepread review revise   <doc.md> --patch-file <file|-> [--lang <bcp47>] [--msg-id <id>]
                          [--note <noteId>]... [--expected-sha256 <hash>] [--dry-run] [--force]
+                         [--approve --reviewer <name>]
 ```
 
 `review compile` 会先按当前章节校验记录、用精确有理数重算每个派生值，再把 v3 侧车（含 `.genui.prev.json`、`.deepread/history/rN/` 与记录里的镜像哈希）、`.deepread/citations.json`、注记账本与记录本身作为**一个原子代次**发布。拒绝项带稳定代码并以 `3` 退出：`EVIDENCE_SOURCE_MISMATCH`、`TEMPORAL_EVIDENCE_CONFLICT`、`COMPUTED_MARKED_REPORTED`、`CALC_MISSING_BASELINE`、`CALC_ASSUMPTION_UNIT_CONFLICT`、`CALC_CYCLE`、`CALC_DIVIDE_BY_ZERO`、`CALC_OUTPUT_MISMATCH`、`INCOMPARABLE_AXIS`、`UNACCOUNTED_MEDIA`、`MEDIA_PRIMARY_NOT_ON_PATH`、`REQUIRES_NOT_ON_PATH`、`EXPRESSION_MISSING`、`EXPRESSION_LANG_MISSING`、`EXPRESSION_VALUE_MISMATCH`、`STALE_REVIEW_RECORD`、`STALE_PRESENTATION_REVIEW`。仅措辞变化在 `review status` 里保持独立状态 `stale_presentation`，但它与 `stale_semantic` 一样阻断正式交付，直到记录被重新批准——手工改过的数字绝不能在“审阅者看过”的名义下发布。
@@ -241,9 +242,15 @@ deepread review revise bundles/essay/essay.md --dry-run --patch-file - <<'JSON'
 JSON
 ```
 
-`--dry-run` **零**磁盘写入，并依据记录自身的依赖图（`证据 -> 主张 -> 计算 -> 关系 -> 路径/图/表述 -> 引用 -> requires[]`）输出完整影响：`invalidationKind`（`semantic` 与 `presentation`）、`affectedClaims`、`affectedCalculations`、`affectedRelations`、`affectedPathItems`、`affectedMedia`、按语言列出的 `affectedExpressions`、`affectedCitations`、`caveatsNeedingReReview`，以及无需重审、按逐主张指纹保留既有审阅状态的 `unaffectedClaims` / `preservedReviews`。
+`--dry-run` **零**磁盘写入，并依据记录自身的依赖图（`证据 -> 主张 -> 计算 -> 计算 -> 计算结果主张 -> 关系 -> 路径/图/表述槽位 -> 引用 -> requires[]`，包含 `claim:`/`evidence:` 计算输入与 `{{calc:}}`/`{{claim:}}`/`{{value:}}` 槽位引用）输出完整传递影响：`invalidationKind`（`semantic` 与 `presentation`）、`affectedClaims`、`affectedCalculations`、`affectedRelations`、`affectedPathItems`、`affectedMedia`、按语言列出的 `affectedExpressions`（纯措辞补丁只报实际改动的语言）、`affectedCitations`、`caveatsNeedingReReview`（修订前后 `requires[]` 的并集，因此**被删除**的限定同样会被列出），以及无需重审、按逐主张指纹保留既有审阅状态的 `unaffectedClaims` / `preservedReviews`。
 
-提交时，记录（含代次元数据、保留的审阅指纹与 `msgId` 幂等账本）、重新编译的 `Mark Go Go v3` 侧车与 `.genui.prev.json` 撤销副本、`.deepread/history/rN/` 快照、`.deepread/citations.json` 与带归属的注记账本作为**一个代次**一起发布。任一步失败（包括发布中途的写入或改名错误）都会把所有文件逐字节还原并清理暂存残片。`--msg-id <id>` 让完全相同的重放成为幂等空操作（`"idempotentReplay": true`，不新增历史版本、不重复解决批注）；同一 id 搭配不同载荷以 `5` 退出并报 `MSG_ID_CONFLICT`。修订不会覆盖被外部工具改过的侧车：记录中的 SHA-256 镜像哈希（以及 `--expected-sha256`）是 CAS 门禁，上游 `Mark Go Go` 的手工修改会原样保留，命令以 `5` 退出并给出 `UPSTREAM_SIDECAR_CONFLICT` 与语句级差异；需要显式 `--force` 才能覆盖。
+提交时，记录（含代次元数据、保留的审阅指纹与 `msgId` 幂等账本）、重新编译的 `Mark Go Go v3` 侧车与 `.genui.prev.json` 撤销副本（**先于**新侧车落地写入）、`.deepread/history/rN/` 快照、`.deepread/citations.json` 与带归属的注记账本作为**一个代次**一起发布。任一步失败（包括发布中途的写入或改名错误）都会把所有文件逐字节还原、保留原有权限位并清理暂存残片。发布还会先写下发布意图（`.deepread/publish-intent.json` 与待用快照），因此被中途杀掉的进程会在下一次 `review compile`/`review revise` 于 CAS 检查前自动回滚，而不会伪装成 `UPSTREAM_SIDECAR_CONFLICT`。
+
+修订**从不自动批准**。未显式提供 `--approve --reviewer <名称>` 时，它仍会提交记录、侧车、引用图与保留的未受影响指纹，但被改动的会停留在 `stale_semantic`（或 `stale_presentation`），`review validate --require-approved` 继续以 `3` 退出，直到具名审读人签署。
+
+`--msg-id <id>` 让完全相同的重放成为幂等空操作（`"idempotentReplay": true`，不新增历史版本、不重复解决批注）。规范载荷包含补丁、语言、排序去重后的 `--note` id 以及是否请求批准，因此同一 id 搭配不同载荷会以 `5` 退出并报 `MSG_ID_CONFLICT`。修订不会覆盖与记录中代次不再匹配的侧车：记录中的 SHA-256 镜像哈希（以及 `--expected-sha256`）是 CAS 门禁，命令以 `5` 退出并给出 `UPSTREAM_SIDECAR_CONFLICT` 与以首个差异点为中心的语句级差异；需要显式 `--force` 才能覆盖。
+
+编译或修订记录时会保留本二进制未建模的扩展键——`review-record.json` 顶层与每个条目对象内部——宿主 Agent 自己的元数据不会被悄悄丢弃。
 
 正式 `export` 与 `verify` 在记录存在时会重跑该门禁：v3 侧车必须正是这份记录编译出的回退；每条 `requires[]` 限定、报告输入、公式、假设与重算结果都必须出现在默认可见阅读路径上（`REQUIRES_NOT_VISIBLE`、`CALCULATION_NOT_VISIBLE`、`PRIMARY_MEDIA_NOT_VISIBLE`）；`primary_evidence` 原图必须渲染可见。隐藏即不可见：行内 `display:none`、`visibility:hidden`、`opacity:0`、`font-size:0`、零尺寸盒子、仅供读屏的类名，以及启用脚本时被 `<noscript>` 包裹的内容，都按不可见处理。被禁用的通用键值表规则属于编辑规则，只扫描 GenUI 面，因此由不可变原文或其平行译文印出的表格始终豁免。没有记录的旧 `v3` 与 `margin` 包继续按原样读取、校验与导出。
 

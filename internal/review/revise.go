@@ -19,11 +19,6 @@ import (
 	"deepread/internal/bundle"
 )
 
-// DefaultReviseReviewer signs an automatic partial-revision review. The host
-// agent is the editorial brain; this name only marks that the revision itself
-// was the review act, with the per-claim fingerprints proving the preserved set.
-const DefaultReviseReviewer = "deepread-revise"
-
 // ReviseOptions configures one partial revision.
 type ReviseOptions struct {
 	Patch                 Patch
@@ -33,11 +28,16 @@ type ReviseOptions struct {
 	ExpectedSidecarSHA256 string
 	DryRun                bool
 	Force                 bool
-	Reviewer              string
-	Model                 string
-	Request               string
-	Now                   time.Time
-	Hook                  CommitStepHook
+	// Approve records a fresh reviewer verdict over the revised record. It is
+	// never implied by the revision itself: a patch that changes a fact, a
+	// caveat, or a reading-path step leaves the record stale until a named
+	// reviewer signs it with Approve and Reviewer.
+	Approve  bool
+	Reviewer string
+	Model    string
+	Request  string
+	Now      time.Time
+	Hook     CommitStepHook
 }
 
 // ReviseResult reports one preview or published partial revision.
@@ -48,7 +48,7 @@ type ReviseResult struct {
 	MsgID              string   `json:"msgId,omitempty"`
 	IdempotentReplay   bool     `json:"idempotentReplay,omitempty"`
 	GenerationID       string   `json:"generationId,omitempty"`
-	Revision           int      `json:"revision"`
+	Revision           int      `json:"revision,omitempty"`
 	Lang               string   `json:"lang,omitempty"`
 	Status             string   `json:"status,omitempty"`
 	SidecarPath        string   `json:"sidecarPath,omitempty"`
@@ -73,16 +73,22 @@ func Revise(docPath string, opts ReviseOptions) (ReviseResult, error) {
 		return ReviseResult{}, newError("INVALID_PATCH", "patch", "revision patch targets no record entry",
 			"Name at least one claim, expression, evidence, relation, calculation, media, or path entry by id.")
 	}
-	payloadDigest, err := PatchPayloadDigest(opts.Patch, opts.Lang)
+	payloadDigest, err := PatchPayloadDigest(opts.Patch, opts.Lang, opts.NoteIDs, opts.Approve)
 	if err != nil {
 		return ReviseResult{}, newError("INVALID_PATCH", "patch", fmt.Sprintf("canonicalize revision patch: %v", err),
 			"Keep every patch entry a JSON object with a string id.")
+	}
+	if opts.Approve && strings.TrimSpace(opts.Reviewer) == "" {
+		return ReviseResult{}, reviewerRequiredError()
 	}
 	if opts.DryRun {
 		return reviseDryRun(docPath, opts, payloadDigest)
 	}
 	var out ReviseResult
 	err = bundle.WithDocLock(docPath, func() error {
+		if err := RecoverPublishIntents(docPath); err != nil {
+			return err
+		}
 		record, found, err := Load(docPath)
 		if err != nil {
 			return err
@@ -129,22 +135,24 @@ func Revise(docPath string, opts ReviseOptions) (ReviseResult, error) {
 			impact.StatusAfter = afterReport.Status
 		}
 
-		reviewer := firstNonEmpty(strings.TrimSpace(opts.Reviewer), DefaultReviseReviewer)
-		note := revisionNote(impact)
-		signed := Sign(candidate, reviewer, VerdictApproved, note, opts.Now.UTC().Format(time.RFC3339))
-		last := &signed.Reviews[len(signed.Reviews)-1]
-		last.PreservedClaims = preservedClaimIDs(impact.PreservedReviews)
-		last.ReReviewedClaims = append([]string(nil), impact.ReReviewedClaims...)
-		if _, err := Validate(signed, ValidateOptions{Input: input, Lang: opts.Lang, RequireApproved: true}); err != nil {
+		reviewer := strings.TrimSpace(opts.Reviewer)
+		committed, err := approveRevision(candidate, impact, opts, input)
+		if err != nil {
 			return err
 		}
+		// Report the status the committed record will actually carry: an approved
+		// revision previews as fresh, an unapproved one as stale.
+		if report, err := Validate(committed, ValidateOptions{Input: input, Lang: opts.Lang}); err == nil {
+			impact.StatusAfter = report.Status
+		}
+		note := revisionNote(impact)
 		applied := &AppliedMessage{
 			MsgID:         strings.TrimSpace(opts.MsgID),
 			PayloadSHA256: payloadDigest,
 			ResolvedNotes: append([]string(nil), opts.NoteIDs...),
 		}
-		published, err := Publish(docPath, signed, PublishOptions{
-			Compile:          CompileOptions{Lang: opts.Lang, RequireApproved: true},
+		published, err := Publish(docPath, committed, PublishOptions{
+			Compile:          CompileOptions{Lang: opts.Lang, RequireApproved: opts.Approve},
 			Model:            opts.Model,
 			Request:          firstNonEmpty(opts.Request, "partial revision"),
 			Now:              opts.Now,
@@ -219,7 +227,14 @@ func reviseDryRun(docPath string, opts ReviseOptions, payloadDigest string) (Rev
 	if report, err := Validate(record, ValidateOptions{Input: input, Lang: opts.Lang}); err == nil {
 		impact.StatusBefore = report.Status
 	}
-	if report, err := Validate(candidate, ValidateOptions{Input: input, Lang: opts.Lang}); err == nil {
+	// The preview reports the status the commit would leave behind, so an
+	// explicitly approved revision previews as fresh and an unapproved one
+	// previews as stale.
+	committed, err := approveRevision(candidate, impact, opts, input)
+	if err != nil {
+		return out, err
+	}
+	if report, err := Validate(committed, ValidateOptions{Input: input, Lang: opts.Lang}); err == nil {
 		impact.StatusAfter = report.Status
 		out.Status = report.Status
 	}
@@ -318,17 +333,52 @@ func loadChapterInput(docPath string) (Input, bundle.Manifest, error) {
 	}, manifest, nil
 }
 
-// PatchPayloadDigest canonicalizes a patch and hashes it, so replaying the exact
-// same revision with the same msgId is provably the same payload.
-func PatchPayloadDigest(patch Patch, lang string) (string, error) {
-	raw, err := canonicalPatchJSON(patch, lang)
+// approveRevision decides whether the revised record is signed. A revision never
+// approves itself: without an explicit Approve the patch is published as an
+// unreviewed edit and every changed claim stays stale_semantic (or
+// stale_presentation) until a named reviewer signs it.
+func approveRevision(candidate Record, impact Impact, opts ReviseOptions, input Input) (Record, error) {
+	if !opts.Approve {
+		if _, err := Validate(candidate, ValidateOptions{Input: input, Lang: opts.Lang}); err != nil {
+			return Record{}, err
+		}
+		return candidate, nil
+	}
+	reviewer := strings.TrimSpace(opts.Reviewer)
+	if reviewer == "" {
+		return Record{}, reviewerRequiredError()
+	}
+	note := revisionNote(impact)
+	signed := Sign(candidate, reviewer, VerdictApproved, note, opts.Now.UTC().Format(time.RFC3339))
+	last := &signed.Reviews[len(signed.Reviews)-1]
+	last.PreservedClaims = preservedClaimIDs(impact.PreservedReviews)
+	last.ReReviewedClaims = append([]string(nil), impact.ReReviewedClaims...)
+	if _, err := Validate(signed, ValidateOptions{Input: input, Lang: opts.Lang, RequireApproved: true}); err != nil {
+		return Record{}, err
+	}
+	return signed, nil
+}
+
+func reviewerRequiredError() error {
+	return newError("REVIEWER_REQUIRED", "reviewer",
+		"--approve needs an explicit --reviewer <name>",
+		"Only a named reviewer can sign a revision; omit --approve to publish the edit unreviewed.")
+}
+
+// PatchPayloadDigest canonicalizes a patch and its delivery context and hashes
+// them, so replaying the exact same revision with the same msgId is provably the
+// same payload. The resolved note ids and the approval request are part of the
+// payload: replaying a msgId with a different --note, language, or approval must
+// conflict instead of silently resolving the wrong reader note.
+func PatchPayloadDigest(patch Patch, lang string, noteIDs []string, approve bool) (string, error) {
+	raw, err := canonicalPatchJSON(patch, lang, noteIDs, approve)
 	if err != nil {
 		return "", err
 	}
 	return bundle.SHA256Hex(raw), nil
 }
 
-func canonicalPatchJSON(patch Patch, lang string) ([]byte, error) {
+func canonicalPatchJSON(patch Patch, lang string, noteIDs []string, approve bool) ([]byte, error) {
 	canonicalList := func(list []json.RawMessage) ([]any, error) {
 		out := make([]any, 0, len(list))
 		for _, raw := range list {
@@ -342,6 +392,8 @@ func canonicalPatchJSON(patch Patch, lang string) ([]byte, error) {
 	}
 	type canonical struct {
 		Lang         string `json:"lang,omitempty"`
+		Approve      bool   `json:"approve,omitempty"`
+		Notes        []string
 		Langs        []string
 		Claims       []any
 		Evidence     []any
@@ -351,7 +403,10 @@ func canonicalPatchJSON(patch Patch, lang string) ([]byte, error) {
 		Path         []any
 		Expressions  []any
 	}
-	out := canonical{Lang: strings.TrimSpace(lang), Langs: append([]string(nil), patch.Langs...)}
+	out := canonical{
+		Lang: strings.TrimSpace(lang), Approve: approve,
+		Notes: sortedUnique(noteIDs), Langs: append([]string(nil), patch.Langs...),
+	}
 	var err error
 	if out.Claims, err = canonicalList(patch.Claims); err != nil {
 		return nil, err

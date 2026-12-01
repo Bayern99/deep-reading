@@ -151,7 +151,7 @@ func TestCLIReviewReviseDryRunIdempotencyAndConflicts(t *testing.T) {
 	}
 
 	// Commit with a msgId and a linked note.
-	commitRaw := mustRun(t, cliRevisionPatch(), "review", "revise", fixture.DocPath, "--patch-file", "-", "--msg-id", "msg-cli-1", "--note", "n1")
+	commitRaw := mustRun(t, cliRevisionPatch(), "review", "revise", fixture.DocPath, "--patch-file", "-", "--msg-id", "msg-cli-1", "--note", "n1", "--approve", "--reviewer", "synthetic-reviewer")
 	committed := decode[review.ReviseResult](t, commitRaw)
 	if committed.Revision != 2 || committed.IdempotentReplay || committed.Status != review.StatusFresh {
 		t.Fatalf("unexpected revision result: %s", commitRaw)
@@ -165,7 +165,7 @@ func TestCLIReviewReviseDryRunIdempotencyAndConflicts(t *testing.T) {
 	}
 
 	// Replaying the exact same msgId is a safe no-op.
-	replayRaw := mustRun(t, cliRevisionPatch(), "review", "revise", fixture.DocPath, "--patch-file", "-", "--msg-id", "msg-cli-1")
+	replayRaw := mustRun(t, cliRevisionPatch(), "review", "revise", fixture.DocPath, "--patch-file", "-", "--msg-id", "msg-cli-1", "--note", "n1", "--approve", "--reviewer", "synthetic-reviewer")
 	replay := decode[review.ReviseResult](t, replayRaw)
 	if !replay.IdempotentReplay || replay.Revision != 2 {
 		t.Fatalf("exact replay was not idempotent: %s", replayRaw)
@@ -176,7 +176,7 @@ func TestCLIReviewReviseDryRunIdempotencyAndConflicts(t *testing.T) {
 
 	// The same msgId with a different payload is a structured exit-5 conflict.
 	diffPatch := `{"expressions":[{"id":"claim:c-founded","langs":{"en":{"text":"Divergent synthetic wording."}}}]}`
-	_, stderr, code := runCLI(t, diffPatch, "review", "revise", fixture.DocPath, "--patch-file", "-", "--msg-id", "msg-cli-1")
+	_, stderr, code := runCLI(t, diffPatch, "review", "revise", fixture.DocPath, "--patch-file", "-", "--msg-id", "msg-cli-1", "--approve", "--reviewer", "synthetic-reviewer")
 	if code != 5 {
 		t.Fatalf("msg-id conflict exited %d, want 5\n%s", code, stderr)
 	}
@@ -221,4 +221,66 @@ func fileHash(t *testing.T, path string) string {
 	}
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])
+}
+
+// TestCLIReviewReviseRequiresExplicitApproval proves an unapproved revision
+// keeps the record stale (exit 3 at the formal gate) and that a removed caveat is
+// reported for re-review instead of vanishing with a fresh status.
+func TestCLIReviewReviseRequiresExplicitApproval(t *testing.T) {
+	fixture := buildCLIRevisionFixture(t)
+	mustRun(t, "", "review", "compile", fixture.DocPath, "--lang", "zh-CN")
+
+	// Drop the required caveat. The revision itself must never sign it.
+	caveatPatch := `{"claims":[{"id":"c-target","evidence":["e-published"],"requires":[],"meaning":{"targetYear":"2026"}}]}`
+	dryRaw := mustRun(t, caveatPatch, "review", "revise", fixture.DocPath, "--patch-file", "-", "--dry-run", "--json")
+	dry := decode[review.ReviseResult](t, dryRaw)
+	if dry.Impact == nil || !strings.Contains(strings.Join(dry.Impact.CaveatsNeedingReReview, ","), "q-target") {
+		t.Fatalf("dry-run did not list the removed caveat for re-review: %s", dryRaw)
+	}
+	if strings.Contains(strings.Join(preservedFromImpact(dry.Impact), ","), "q-target") {
+		t.Fatalf("the removed caveat is reported preserved: %s", dryRaw)
+	}
+	if dry.Status != review.StatusStaleSemantic {
+		t.Fatalf("dry-run status after caveat removal = %q, want stale_semantic", dry.Status)
+	}
+
+	commitRaw := mustRun(t, caveatPatch, "review", "revise", fixture.DocPath, "--patch-file", "-", "--msg-id", "msg-cli-caveat")
+	committed := decode[review.ReviseResult](t, commitRaw)
+	if committed.Status != review.StatusStaleSemantic {
+		t.Fatalf("unapproved revision status = %q, want stale_semantic: %s", committed.Status, commitRaw)
+	}
+
+	// The formal gate refuses the unreviewed edit with exit 3.
+	_, stderr, code := runCLI(t, "", "review", "validate", fixture.DocPath, "--require-approved")
+	if code != 3 {
+		t.Fatalf("validate --require-approved after an unapproved revision exited %d, want 3\n%s", code, stderr)
+	}
+	if body := decode[errorEnvelope](t, stderr); body.Error.Code != "STALE_REVIEW_RECORD" {
+		t.Fatalf("gate code = %q, want STALE_REVIEW_RECORD", body.Error.Code)
+	}
+
+	// --approve without a reviewer name is a usage-class rejection, not a silent
+	// self-approval.
+	if _, stderr, code := runCLI(t, caveatPatch, "review", "revise", fixture.DocPath, "--patch-file", "-", "--msg-id", "msg-cli-caveat-2", "--approve"); code != 3 {
+		t.Fatalf("revise --approve without --reviewer exited %d, want 3\n%s", code, stderr)
+	}
+
+	// A named reviewer can sign it.
+	approvedRaw := mustRun(t, caveatPatch, "review", "revise", fixture.DocPath, "--patch-file", "-", "--msg-id", "msg-cli-caveat-3", "--approve", "--reviewer", "synthetic-reviewer")
+	approved := decode[review.ReviseResult](t, approvedRaw)
+	if approved.Status != review.StatusFresh {
+		t.Fatalf("approved revision status = %q, want fresh: %s", approved.Status, approvedRaw)
+	}
+	mustRun(t, "", "review", "validate", fixture.DocPath, "--require-approved")
+}
+
+func preservedFromImpact(impact *review.Impact) []string {
+	if impact == nil {
+		return nil
+	}
+	out := make([]string, 0, len(impact.PreservedReviews))
+	for _, item := range impact.PreservedReviews {
+		out = append(out, item.ClaimID)
+	}
+	return out
 }

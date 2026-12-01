@@ -241,6 +241,7 @@ deepread review validate <doc.md> [--require-approved]
 deepread review compile  <doc.md> --lang <bcp47> [--no-citations] [--require-approved] [--model <m>] [--request <r>]
 deepread review revise   <doc.md> --patch-file <file|-> [--lang <bcp47>] [--msg-id <id>]
                          [--note <noteId>]... [--expected-sha256 <hash>] [--dry-run] [--force]
+                         [--approve --reviewer <name>]
 ```
 
 `review compile` validates the record against the live chapter, recomputes every derived value, and
@@ -275,24 +276,41 @@ deepread review revise bundles/essay/essay.md --dry-run --patch-file - <<'JSON'
 JSON
 ```
 
-`--dry-run` makes **zero** disk writes and reports the full dependency impact from the record's own
-graph (`evidence -> claims -> calculations -> relations -> path/figure/expression -> citations ->
-requires[]`): `invalidationKind` (`semantic` vs `presentation`), `affectedClaims`,
-`affectedCalculations`, `affectedRelations`, `affectedPathItems`, `affectedMedia`,
-`affectedExpressions` (per language), `affectedCitations`, `caveatsNeedingReReview`, and the
-`unaffectedClaims` / `preservedReviews` whose prior per-claim review fingerprint is carried over
-without re-review.
+`--dry-run` makes **zero** disk writes and reports the full transitive dependency impact from the
+record's own graph — `evidence -> claims -> calculations -> calculations -> result claims ->
+relations -> path/figure/expression slots -> citations -> requires[]`, including `claim:`/`evidence:`
+calculation inputs and `{{calc:}}`/`{{claim:}}`/`{{value:}}` slot references:
+`invalidationKind` (`semantic` vs `presentation`), `affectedClaims`, `affectedCalculations`,
+`affectedRelations`, `affectedPathItems`, `affectedMedia`, `affectedExpressions` (per language, and
+only the languages a wording-only patch actually touched), `affectedCitations`,
+`caveatsNeedingReReview` (the union of the pre- and post-revision `requires[]`, so a **removed**
+caveat is listed too), and the `unaffectedClaims` / `preservedReviews` whose prior per-claim review
+fingerprint is carried over without re-review.
 
 A commit publishes the record (with generation metadata, the preserved review fingerprints, and an
-idempotency ledger), the recompiled `Mark Go Go v3` sidecar and its `.genui.prev.json` undo copy, the
-`.deepread/history/rN/` snapshot, `.deepread/citations.json`, and the attributed note ledger as one
-generation. Any failure — including a mid-publish write or rename error — restores every file
-byte-for-byte and removes the staging debris. `--msg-id <id>` makes an exact repeat an idempotent
-no-op (`"idempotentReplay": true`, no new history revision, no double note resolution); reusing the
-same id with a different payload exits `5` with `MSG_ID_CONFLICT`. The revision refuses to overwrite a
-sidecar edited outside deepread: the recorded SHA-256 mirror hash (plus `--expected-sha256`) is a CAS
-gate, so an upstream `Mark Go Go` edit stays intact and the command exits `5` with
-`UPSTREAM_SIDECAR_CONFLICT` and a statement-level diff; pass `--force` to reconcile explicitly.
+idempotency ledger), the recompiled `Mark Go Go v3` sidecar and its `.genui.prev.json` undo copy (written
+**before** the new sidecar lands), the `.deepread/history/rN/` snapshot, `.deepread/citations.json`, and
+the attributed note ledger as one generation. Any failure — including a mid-publish write or rename
+error — restores every file byte-for-byte, keeps its original permission bits, and removes the staging
+debris. A publish also journals its intent (`.deepread/publish-intent.json` + a pending snapshot), so a
+process killed mid-publish is rolled back automatically by the next `review compile`/`review revise`
+before the CAS check runs, instead of surfacing a false `UPSTREAM_SIDECAR_CONFLICT`.
+
+A revision **never approves itself**. Without an explicit `--approve --reviewer <name>` it commits the
+record, sidecar, citations, and preserved unaffected fingerprints but leaves the changed claims
+`stale_semantic` (or `stale_presentation`) — `review validate --require-approved` keeps exiting `3`
+until a named reviewer signs it.
+
+`--msg-id <id>` makes an exact repeat an idempotent no-op (`"idempotentReplay": true`, no new history
+revision, no double note resolution). The canonical payload includes the patch, the language, the
+sorted `--note` ids, and whether approval was requested, so reusing the same id with a different
+payload exits `5` with `MSG_ID_CONFLICT`. The revision refuses to overwrite a sidecar that no longer
+matches the generation recorded in the record: the recorded SHA-256 mirror hash (plus
+`--expected-sha256`) is a CAS gate, the command exits `5` with `UPSTREAM_SIDECAR_CONFLICT` and a
+statement-level diff centred on the first divergence, and `--force` is the explicit reconcile opt-out.
+
+Compiling or revising a record preserves extension keys the binary does not model — at the top level of
+`review-record.json` and inside each entry object — so a host agent's own metadata survives.
 
 Formal `export` and `verify` re-run the record gate whenever the file exists: the v3 sidecar must be
 the compiled fallback of the record, every `requires[]` caveat, reported input, formula, assumption,

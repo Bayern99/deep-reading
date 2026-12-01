@@ -251,6 +251,7 @@ func TestRevisionCommitPublishesOneGenerationAndUpdatesEveryFace(t *testing.T) {
 
 	result, err := review.Revise(fixture.DocPath, review.ReviseOptions{
 		Patch: mustParseRevisionPatch(t), MsgID: "msg-revise-1", Now: zeroTime(),
+		Approve: true, Reviewer: "synthetic-reviewer",
 	})
 	if err != nil {
 		t.Fatalf("commit revision: %v", err)
@@ -410,6 +411,7 @@ func TestRevisionMsgIDIdempotency(t *testing.T) {
 	}
 	first, err := review.Revise(fixture.DocPath, review.ReviseOptions{
 		Patch: mustParseRevisionPatch(t), MsgID: "msg-idem-1", Now: zeroTime(),
+		Approve: true, Reviewer: "synthetic-reviewer",
 	})
 	if err != nil {
 		t.Fatalf("first revision: %v", err)
@@ -419,6 +421,7 @@ func TestRevisionMsgIDIdempotency(t *testing.T) {
 
 	replay, err := review.Revise(fixture.DocPath, review.ReviseOptions{
 		Patch: mustParseRevisionPatch(t), MsgID: "msg-idem-1", Now: zeroTime(),
+		Approve: true, Reviewer: "synthetic-reviewer",
 	})
 	if err != nil {
 		t.Fatalf("idempotent replay: %v", err)

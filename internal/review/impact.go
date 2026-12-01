@@ -216,72 +216,42 @@ func ClaimFingerprints(record Record) []ClaimFingerprint {
 	return out
 }
 
-// claimSubRecord projects the record onto one claim's dependency closure: the
-// claim and its required caveats, their evidence, the calculations that produce
-// them, the relations and reading-path steps that present them, the figures
-// bound to them, and the expressions (or slotted wording) that quote them.
+// claimSubRecord projects the record onto one claim's full transitive
+// dependency closure: the claim and its required caveats, their evidence, the
+// calculations that produce them together with every calculation, claim, and
+// evidence entry those calculations consume, the relations and reading-path
+// steps that present them, the figures bound to them, and every expression that
+// renders them or quotes them through a `{{claim:}}`, `{{calc:}}`, `{{value:}}`,
+// or `{{evidence:}}` slot. A change anywhere upstream therefore always moves the
+// claim's fingerprint, so `preservedReviews` can never claim a stale closure.
 func claimSubRecord(record Record, claimID string) Record {
-	claimSet := map[string]bool{}
-	var collectRequires func(id string)
-	collectRequires = func(id string) {
-		if claimSet[id] {
-			return
-		}
-		claim, ok := record.ClaimByID(id)
-		if !ok {
-			return
-		}
-		claimSet[id] = true
-		for _, required := range claim.Requires {
-			collectRequires(required)
-		}
-	}
-	collectRequires(claimID)
+	graph := buildDepGraph(record)
+	nodes := graph.upstream(claimNode(claimID))
 
-	entity := map[string]bool{}
-	for id := range claimSet {
-		entity[id] = true
-		entity["claim:"+id] = true
-	}
+	claimSet := map[string]bool{}
 	evidenceSet := map[string]bool{}
-	for _, claim := range record.Claims {
-		if !claimSet[claim.ID] {
-			continue
-		}
-		for _, id := range claim.Evidence {
-			evidenceSet[id] = true
-			entity[id] = true
-		}
-	}
 	calcSet := map[string]bool{}
-	for _, calculation := range record.Calculations {
-		if claimSet[calculation.ClaimID] {
-			calcSet[calculation.ID] = true
-			entity[calculation.ID] = true
-			entity["calc:"+calculation.ID] = true
-		}
-	}
 	relationSet := map[string]bool{}
-	for _, relation := range record.Relations {
-		hit := false
-		for _, id := range append(append([]string(nil), relation.From...), relation.To...) {
-			if claimSet[id] {
-				hit = true
-			}
-		}
-		if hit {
-			relationSet[relation.ID] = true
-			entity[relation.ID] = true
-			entity["relation:"+relation.ID] = true
-		}
-	}
 	mediaSet := map[string]bool{}
-	for _, media := range record.Media {
-		if claimSet[media.Target] {
-			mediaSet[media.ID] = true
-			entity[media.ID] = true
-			entity["media:"+media.ID] = true
-			entity["caption:"+media.ID] = true
+	pathSet := map[string]bool{}
+	exprSet := map[string]bool{}
+	for node := range nodes {
+		kind, id := splitNode(node)
+		switch kind {
+		case nodeClaim:
+			claimSet[id] = true
+		case nodeEvidence:
+			evidenceSet[id] = true
+		case nodeCalc:
+			calcSet[id] = true
+		case nodeRelation:
+			relationSet[id] = true
+		case nodeMedia:
+			mediaSet[id] = true
+		case nodePath:
+			pathSet[id] = true
+		case nodeExpr:
+			exprSet[id] = true
 		}
 	}
 
@@ -312,63 +282,25 @@ func claimSubRecord(record Record, claimID string) Record {
 		}
 	}
 	for _, item := range record.Path {
-		hit := false
-		for _, id := range item.ClaimIDs {
-			if claimSet[id] {
-				hit = true
-			}
-		}
-		if relationSet[item.RelationID] || calcSet[item.CalculationID] || mediaSet[item.MediaID] {
-			hit = true
-		}
-		for _, id := range item.ClaimIDs {
-			if claimSet[id] {
-				hit = true
-			}
-		}
-		if hit {
+		if pathSet[item.ID] {
 			out.Path = append(out.Path, item)
 		}
 	}
 	for _, expression := range record.Expressions {
-		if expressionReferences(record, expression, entity) {
+		if exprSet[expression.ID] {
 			out.Expressions = append(out.Expressions, expression)
 		}
 	}
 	return out
 }
 
-// expressionReferences reports whether one expression quotes any entity in the
-// supplied id closure, either by its own id prefix or through a render slot.
-func expressionReferences(record Record, expression Expression, entity map[string]bool) bool {
-	id := strings.TrimSpace(expression.ID)
-	if entity[id] {
-		return true
-	}
-	if prefix, rest, ok := strings.Cut(id, ":"); ok {
-		switch prefix {
-		case "claim", "calc", "media", "caption", "relation", "evidence", "title", "value":
-			if entity[rest] || entity[id] {
-				return true
-			}
-		}
-	}
-	for _, entry := range expression.Langs {
-		for _, match := range slotRE.FindAllStringSubmatch(entry.Text+entry.Template, -1) {
-			if len(match) != 3 {
-				continue
-			}
-			ref := strings.TrimSpace(match[2])
-			if entity[ref] || entity[match[1]+":"+ref] {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 // ComputeImpact builds the dependency graph from before/after records and
-// reports the full transitive consequence of the patch seeds.
+// reports the full transitive consequence of the patch seeds. Every hop is
+// followed: a claim change invalidates the calculations that consume it, those
+// calculations invalidate their own result claims and every calculation built on
+// them, and those results invalidate the claims and expressions that quote them
+// through a slot. A shared container (evidence, relation, reading-path step,
+// figure) only re-reviews its members when the container itself was patched.
 func ComputeImpact(before, after Record, seeds PatchSeeds, docPath string, citations bundle.CitationMap) Impact {
 	impact := Impact{DocPath: docPath, ChangedClaims: append([]string(nil), seeds.Claims...)}
 
@@ -381,125 +313,142 @@ func ComputeImpact(before, after Record, seeds PatchSeeds, docPath string, citat
 	impact.InvalidationKind = invalidationKind(beforeDigests, afterDigests)
 
 	graph := buildDepGraph(before, after)
+	marked := map[string]bool{}
+	markNode := func(node string) {
+		if node != "" {
+			marked[node] = true
+		}
+	}
+	var semanticRoots, presentationRoots []string
+	addSeed := func(node string, semantic bool) {
+		switch {
+		case node == "":
+		case nodeKind(node) == nodePath:
+			// A reading-path entry is reported, but never pulls the claims it
+			// groups into a semantic review on its own.
+			markNode(node)
+		case semantic:
+			semanticRoots = append(semanticRoots, node)
+		default:
+			presentationRoots = append(presentationRoots, node)
+		}
+	}
+	for _, id := range seeds.Claims {
+		addSeed(claimNode(id), true)
+	}
+	for _, id := range seeds.Calculations {
+		addSeed(calcNode(id), true)
+	}
+	for _, id := range seeds.Evidence {
+		markNode(evidenceNode(id))
+		for _, node := range graph.members[evidenceNode(id)] {
+			addSeed(node, true)
+		}
+	}
+	for _, id := range seeds.Relations {
+		markNode(relationNode(id))
+		for _, node := range graph.members[relationNode(id)] {
+			addSeed(node, true)
+		}
+	}
+	for _, id := range seeds.Media {
+		markNode(mediaNode(id))
+		for _, node := range graph.members[mediaNode(id)] {
+			addSeed(node, true)
+		}
+	}
+	for _, id := range seeds.Path {
+		markNode(pathNode(id))
+		for _, node := range graph.members[pathNode(id)] {
+			addSeed(node, false)
+		}
+	}
+	for _, id := range seeds.Expressions {
+		addSeed(exprNode(id), false)
+		// A wording patch restates every entity the wording still quotes, so the
+		// claims it renders are re-approved (presentation only: the facts did not
+		// move).
+		for _, node := range graph.identity[exprNode(id)] {
+			if nodeKind(node) == nodeClaim {
+				addSeed(node, false)
+			}
+		}
+	}
+
+	semanticSet := graph.downstream(semanticRoots...)
+	presentationSet := graph.downstream(presentationRoots...)
+	for node := range semanticSet {
+		marked[node] = true
+	}
+	for node := range presentationSet {
+		marked[node] = true
+	}
+
 	claimKinds := map[string]string{}
-	affectedClaims := map[string]bool{}
 	affectedEvidence := map[string]bool{}
 	affectedCalc := map[string]bool{}
 	affectedRelations := map[string]bool{}
 	affectedPath := map[string]bool{}
 	affectedMedia := map[string]bool{}
 	affectedExpr := map[string]bool{}
-
-	queue := make([]string, 0, len(seeds.Claims))
-	pushClaim := func(id string, kind string) {
-		id = strings.TrimSpace(id)
-		if id == "" {
-			return
-		}
-		if _, ok := after.ClaimByID(id); !ok {
-			return
-		}
-		if kind == "" {
-			kind = InvalidationSemantic
-		}
-		if existing, ok := claimKinds[id]; !ok || existing != InvalidationSemantic {
-			claimKinds[id] = kind
-		}
-		if !affectedClaims[id] {
-			affectedClaims[id] = true
-			queue = append(queue, id)
-		}
-	}
-	for _, id := range seeds.Claims {
-		pushClaim(id, InvalidationSemantic)
-	}
-	for _, id := range seeds.Evidence {
-		affectedEvidence[id] = true
-		for _, claimID := range graph.evidenceClaims[id] {
-			pushClaim(claimID, InvalidationSemantic)
-		}
-	}
-	for _, id := range seeds.Relations {
-		affectedRelations[id] = true
-		for _, claimID := range graph.relationClaims[id] {
-			pushClaim(claimID, InvalidationSemantic)
-		}
-		for _, pathID := range graph.relationPaths[id] {
-			affectedPath[pathID] = true
-		}
-	}
-	for _, id := range seeds.Calculations {
-		affectedCalc[id] = true
-		for _, claimID := range graph.calcClaims[id] {
-			pushClaim(claimID, InvalidationSemantic)
-		}
-		for _, pathID := range graph.calcPaths[id] {
-			affectedPath[pathID] = true
-		}
-	}
-	for _, id := range seeds.Media {
-		affectedMedia[id] = true
-		if media, ok := after.MediaByID(id); ok {
-			pushClaim(media.Target, InvalidationSemantic)
-		}
-		for _, pathID := range graph.mediaPaths[id] {
-			affectedPath[pathID] = true
-		}
-	}
-	for _, id := range seeds.Path {
-		affectedPath[id] = true
-		for _, claimID := range graph.pathClaims[id] {
-			pushClaim(claimID, InvalidationPresentation)
-		}
-		for _, relationID := range graph.pathRelations[id] {
-			affectedRelations[relationID] = true
-		}
-		for _, calcID := range graph.pathCalculations[id] {
-			affectedCalc[calcID] = true
-		}
-		for _, mediaID := range graph.pathMedia[id] {
-			affectedMedia[mediaID] = true
-		}
-	}
-	for _, id := range seeds.Expressions {
-		affectedExpr[id] = true
-		for _, claimID := range graph.expressionClaims[id] {
-			pushClaim(claimID, InvalidationPresentation)
+	for node := range marked {
+		kind, id := splitNode(node)
+		switch kind {
+		case nodeClaim:
+			if _, ok := after.ClaimByID(id); !ok {
+				continue
+			}
+			claimKind := InvalidationPresentation
+			if semanticSet[node] {
+				claimKind = InvalidationSemantic
+			}
+			if existing, ok := claimKinds[id]; !ok || existing != InvalidationSemantic {
+				claimKinds[id] = claimKind
+			}
+		case nodeEvidence:
+			if _, ok := after.EvidenceByID(id); !ok {
+				continue
+			}
+			affectedEvidence[id] = true
+		case nodeCalc:
+			if _, ok := after.CalculationByID(id); !ok {
+				continue
+			}
+			affectedCalc[id] = true
+		case nodeRelation:
+			if _, ok := after.RelationByID(id); !ok {
+				continue
+			}
+			affectedRelations[id] = true
+		case nodeMedia:
+			if _, ok := after.MediaByID(id); !ok {
+				continue
+			}
+			affectedMedia[id] = true
+		case nodePath:
+			if !hasPathItem(after, id) {
+				continue
+			}
+			affectedPath[id] = true
+		case nodeExpr:
+			if _, ok := after.ExpressionFor(id); !ok {
+				continue
+			}
+			affectedExpr[id] = true
 		}
 	}
 
-	for len(queue) > 0 {
-		claimID := queue[0]
-		queue = queue[1:]
-		for _, evidenceID := range graph.claimEvidence[claimID] {
-			affectedEvidence[evidenceID] = true
-		}
-		for _, calcID := range graph.claimCalculations[claimID] {
-			affectedCalc[calcID] = true
-			for _, pathID := range graph.calcPaths[calcID] {
-				affectedPath[pathID] = true
+	// An affected claim surfaces the evidence it is bound to, so the citation map
+	// and the review reader both know which blocks may need re-citing.
+	for claimID := range claimKinds {
+		for _, node := range graph.identity[claimNode(claimID)] {
+			if nodeKind(node) != nodeEvidence {
+				continue
 			}
-			if result := graph.calcResult[calcID]; result != "" {
-				pushClaim(result, InvalidationSemantic)
+			_, id := splitNode(node)
+			if _, ok := after.EvidenceByID(id); ok {
+				affectedEvidence[id] = true
 			}
-		}
-		for _, relationID := range graph.claimRelations[claimID] {
-			affectedRelations[relationID] = true
-			for _, pathID := range graph.relationPaths[relationID] {
-				affectedPath[pathID] = true
-			}
-		}
-		for _, pathID := range graph.claimPaths[claimID] {
-			affectedPath[pathID] = true
-		}
-		for _, mediaID := range graph.claimMedia[claimID] {
-			affectedMedia[mediaID] = true
-			for _, pathID := range graph.mediaPaths[mediaID] {
-				affectedPath[pathID] = true
-			}
-		}
-		for _, expressionID := range graph.claimExpressions[claimID] {
-			affectedExpr[expressionID] = true
 		}
 	}
 
@@ -516,35 +465,56 @@ func ComputeImpact(before, after Record, seeds PatchSeeds, docPath string, citat
 		if fingerprint.SemanticDigest != prior.SemanticDigest {
 			kind = InvalidationSemantic
 		}
-		pushClaim(fingerprint.ClaimID, kind)
+		if existing, ok := claimKinds[fingerprint.ClaimID]; !ok || existing != InvalidationSemantic {
+			claimKinds[fingerprint.ClaimID] = kind
+		}
 	}
 
-	// Required caveats of an affected claim sit beside it on the reading path,
-	// so their fit has to be re-checked even though their own text did not move.
+	// Required caveats of an affected claim sit beside it on the reading path, so
+	// their fit has to be re-checked even though their own text did not move. The
+	// pre-revision record is part of the union: dropping a caveat from
+	// `requires[]` invalidates the qualification just as much as editing it, so a
+	// deletion can never slip past the re-review gate.
 	caveatSet := map[string]bool{}
-	caveatQueue := sortedKeys(affectedClaims)
+	caveatQueue := sortedKeys(claimKinds)
 	for len(caveatQueue) > 0 {
 		claimID := caveatQueue[0]
 		caveatQueue = caveatQueue[1:]
-		claim, ok := after.ClaimByID(claimID)
-		if !ok {
-			continue
-		}
-		for _, required := range claim.Requires {
-			if affectedClaims[required] || caveatSet[required] {
+		for _, record := range []Record{before, after} {
+			claim, ok := record.ClaimByID(claimID)
+			if !ok {
 				continue
 			}
-			caveatSet[required] = true
-			caveatQueue = append(caveatQueue, required)
+			for _, required := range claim.Requires {
+				if _, affected := claimKinds[required]; affected || caveatSet[required] {
+					continue
+				}
+				caveatSet[required] = true
+				caveatQueue = append(caveatQueue, required)
+			}
+		}
+	}
+	for caveatID := range caveatSet {
+		for _, node := range graph.identity[claimNode(caveatID)] {
+			if nodeKind(node) == nodePath {
+				_, id := splitNode(node)
+				if hasPathItem(after, id) {
+					affectedPath[id] = true
+				}
+			}
 		}
 	}
 
-	for caveatID := range caveatSet {
-		for _, pathID := range graph.claimPaths[caveatID] {
-			affectedPath[pathID] = true
+	semanticClaims := map[string]bool{}
+	affectedClaimIDs := map[string]bool{}
+	for claimID, kind := range claimKinds {
+		affectedClaimIDs[claimID] = true
+		if kind == InvalidationSemantic {
+			semanticClaims[claimID] = true
 		}
 	}
-	impact.AffectedClaims = sortedKeys(affectedClaims)
+
+	impact.AffectedClaims = sortedKeys(claimKinds)
 	impact.AffectedEvidence = sortedKeys(affectedEvidence)
 	impact.AffectedCalculations = sortedKeys(affectedCalc)
 	impact.AffectedRelations = sortedKeys(affectedRelations)
@@ -563,17 +533,27 @@ func ComputeImpact(before, after Record, seeds PatchSeeds, docPath string, citat
 	}
 	// A presentation-only claim is still re-approved, just not re-reviewed for
 	// its facts; keeping it out of ReReviewedClaims makes the distinction clear.
-	impact.AffectedExpressions = affectedExpressions(after, affectedExpr, affectedClaims, affectedCalc, affectedRelations, affectedMedia, seeds)
-	impact.AffectedCitations = affectedCitations(after, before, affectedEvidence, affectedClaims, citations)
+	impact.AffectedExpressions = affectedExpressions(after, affectedExpr, semanticClaims, affectedCalc, affectedRelations, affectedMedia, seeds)
+	impact.AffectedCitations = affectedCitations(after, before, affectedEvidence, affectedClaimIDs, citations)
 
 	for _, claim := range after.Claims {
-		if affectedClaims[claim.ID] || caveatSet[claim.ID] {
+		if affectedClaimIDs[claim.ID] || caveatSet[claim.ID] {
 			continue
 		}
 		impact.UnaffectedClaims = append(impact.UnaffectedClaims, claim.ID)
 	}
-	impact.PreservedReviews = preservedReviews(before, after, affectedClaims, caveatSet)
+	impact.PreservedReviews = preservedReviews(before, after, affectedClaimIDs, caveatSet)
 	return impact
+}
+
+// hasPathItem reports whether id names a reading-path step of the record.
+func hasPathItem(record Record, id string) bool {
+	for _, item := range record.Path {
+		if item.ID == id {
+			return true
+		}
+	}
+	return false
 }
 
 // preservedReviews carries the prior approved fingerprint of every claim whose
@@ -631,134 +611,329 @@ func fingerprintMap(fingerprints []ClaimFingerprint) map[string]ClaimFingerprint
 	return out
 }
 
-// depGraph is the record-internal dependency graph used by the impact preview.
+// Typed graph nodes. One entry of any record collection is named by a
+// `kind:id` pair, so the impact preview and the per-claim fingerprint closure
+// can follow one edge across every collection without ambiguity.
+const (
+	nodeClaim    = "claim"
+	nodeCalc     = "calc"
+	nodeEvidence = "evidence"
+	nodeRelation = "relation"
+	nodeMedia    = "media"
+	nodePath     = "path"
+	nodeExpr     = "expr"
+)
+
+func claimNode(id string) string    { return nodeClaim + ":" + strings.TrimSpace(id) }
+func calcNode(id string) string     { return nodeCalc + ":" + strings.TrimSpace(id) }
+func evidenceNode(id string) string { return nodeEvidence + ":" + strings.TrimSpace(id) }
+func relationNode(id string) string { return nodeRelation + ":" + strings.TrimSpace(id) }
+func mediaNode(id string) string    { return nodeMedia + ":" + strings.TrimSpace(id) }
+func pathNode(id string) string     { return nodePath + ":" + strings.TrimSpace(id) }
+func exprNode(id string) string     { return nodeExpr + ":" + strings.TrimSpace(id) }
+
+// splitNode splits a graph node back into its kind and record id. The id keeps
+// any further colons, so `expr:claim:c1` yields ("expr", "claim:c1").
+func splitNode(node string) (string, string) {
+	kind, id, found := strings.Cut(node, ":")
+	if !found {
+		return kind, ""
+	}
+	return kind, id
+}
+
+func nodeKind(node string) string {
+	kind, _ := splitNode(node)
+	return kind
+}
+
+// depGraph is the record-internal dependency graph used by the impact preview
+// and by the per-claim fingerprint closure.
+//
+// It keeps three deliberately different edge sets, because a record has two
+// kinds of relationship that must not be conflated:
+//
+//   - identity: what one node's fingerprint closure contains. A claim's closure
+//     includes its evidence, its required caveats, the calculation that produces
+//     it and everything that calculation consumes, the relations and path steps
+//     that present it, the figures bound to it, and the wording that renders it.
+//   - impact: what a change to one entity invalidates, transitively. A claim
+//     invalidates the calculations that consume it, their result claims, the
+//     calculations built on those results, and the expressions that quote them.
+//   - members: the entries a shared container groups. It is consulted only when
+//     that container was the patched entry: editing one evidence block or moving
+//     one figure re-reviews its members, but a claim never invalidates the other
+//     claims that merely share a paragraph, a relation, or a reading-path step.
 type depGraph struct {
-	evidenceClaims    map[string][]string
-	claimEvidence     map[string][]string
-	claimCalculations map[string][]string
-	calcClaims        map[string][]string
-	calcResult        map[string]string
-	claimRelations    map[string][]string
-	relationClaims    map[string][]string
-	claimPaths        map[string][]string
-	pathClaims        map[string][]string
-	pathRelations     map[string][]string
-	pathCalculations  map[string][]string
-	pathMedia         map[string][]string
-	claimMedia        map[string][]string
-	claimExpressions  map[string][]string
-	expressionClaims  map[string][]string
-	relationPaths     map[string][]string
-	calcPaths         map[string][]string
-	mediaPaths        map[string][]string
+	identity map[string][]string
+	impact   map[string][]string
+	members  map[string][]string
+}
+
+func newDepGraph() depGraph {
+	return depGraph{
+		identity: map[string][]string{},
+		impact:   map[string][]string{},
+		members:  map[string][]string{},
+	}
+}
+
+// identify records that node's fingerprint closure includes dependency.
+func (g *depGraph) identify(node, dependency string) {
+	if node == "" || dependency == "" {
+		return
+	}
+	g.identity[node] = appendUnique(g.identity[node], dependency)
+}
+
+// invalidate records that a change to entity invalidates dependent.
+func (g *depGraph) invalidate(entity, dependent string) {
+	if entity == "" || dependent == "" {
+		return
+	}
+	g.impact[entity] = appendUnique(g.impact[entity], dependent)
+}
+
+// group records that container groups member, for the seed-time one-hop
+// expansion only: a shared container re-reviews its members when it is patched.
+func (g *depGraph) group(container, member string) {
+	if container == "" || member == "" {
+		return
+	}
+	g.members[container] = appendUnique(g.members[container], member)
+}
+
+// bind links one expression to an entity it renders. `own` marks the entity the
+// expression's own id names: a wording edit then re-approves that claim, while a
+// claim edit invalidates the expression that prints it.
+func (g *depGraph) bind(expression, entity string, own bool) {
+	g.identify(expression, entity)
+	g.invalidate(entity, expression)
+	if own {
+		g.identify(entity, expression)
+		g.invalidate(expression, entity)
+	}
+}
+
+// closure walks one edge set from roots, including the roots themselves.
+func (g *depGraph) closure(edges map[string][]string, roots []string) map[string]bool {
+	seen := make(map[string]bool, len(roots))
+	queue := make([]string, 0, len(roots))
+	for _, root := range roots {
+		root = strings.TrimSpace(root)
+		if root == "" || seen[root] {
+			continue
+		}
+		seen[root] = true
+		queue = append(queue, root)
+	}
+	for len(queue) > 0 {
+		node := queue[0]
+		queue = queue[1:]
+		for _, next := range edges[node] {
+			if seen[next] {
+				continue
+			}
+			seen[next] = true
+			queue = append(queue, next)
+		}
+	}
+	return seen
+}
+
+// downstream expands every entity a change at roots invalidates.
+func (g *depGraph) downstream(roots ...string) map[string]bool {
+	return g.closure(g.impact, roots)
+}
+
+// upstream expands every entry a node's fingerprint closure contains.
+func (g *depGraph) upstream(roots ...string) map[string]bool {
+	return g.closure(g.identity, roots)
 }
 
 func buildDepGraph(records ...Record) depGraph {
-	g := depGraph{
-		evidenceClaims:    map[string][]string{},
-		claimEvidence:     map[string][]string{},
-		claimCalculations: map[string][]string{},
-		calcClaims:        map[string][]string{},
-		calcResult:        map[string]string{},
-		claimRelations:    map[string][]string{},
-		relationClaims:    map[string][]string{},
-		claimPaths:        map[string][]string{},
-		pathClaims:        map[string][]string{},
-		pathRelations:     map[string][]string{},
-		pathCalculations:  map[string][]string{},
-		pathMedia:         map[string][]string{},
-		claimMedia:        map[string][]string{},
-		claimExpressions:  map[string][]string{},
-		expressionClaims:  map[string][]string{},
-		relationPaths:     map[string][]string{},
-		calcPaths:         map[string][]string{},
-		mediaPaths:        map[string][]string{},
-	}
+	g := newDepGraph()
 	for _, record := range records {
 		for _, claim := range record.Claims {
+			claimID := claimNode(claim.ID)
 			for _, evidenceID := range claim.Evidence {
-				g.claimEvidence[claim.ID] = appendUnique(g.claimEvidence[claim.ID], evidenceID)
-				g.evidenceClaims[evidenceID] = appendUnique(g.evidenceClaims[evidenceID], claim.ID)
+				g.identify(claimID, evidenceNode(evidenceID))
+				g.invalidate(evidenceNode(evidenceID), claimID)
+				g.group(evidenceNode(evidenceID), claimID)
+			}
+			for _, required := range claim.Requires {
+				g.identify(claimID, claimNode(required))
+				// A caveat restates the claim it qualifies; editing the claim
+				// never rewrites the caveat.
+				g.invalidate(claimNode(required), claimID)
+				g.group(claimNode(required), claimID)
 			}
 		}
 		for _, calculation := range record.Calculations {
-			g.calcResult[calculation.ID] = calculation.ClaimID
-			g.calcClaims[calculation.ID] = appendUnique(g.calcClaims[calculation.ID], calculation.ClaimID)
-			g.claimCalculations[calculation.ClaimID] = appendUnique(g.claimCalculations[calculation.ClaimID], calculation.ID)
+			calcID := calcNode(calculation.ID)
+			resultClaim := claimNode(calculation.ClaimID)
+			// A calculation produces its result claim: a formula, input, or
+			// assumption change restates the result, while editing the result
+			// never invalidates the operands it was derived from.
+			g.identify(resultClaim, calcID)
+			g.invalidate(calcID, resultClaim)
+			g.invalidate(resultClaim, calcID)
 			for _, input := range calculation.Inputs {
-				if claimID, ok := strings.CutPrefix(strings.TrimSpace(input.Ref), "claim:"); ok && claimID != "" {
-					g.claimCalculations[claimID] = appendUnique(g.claimCalculations[claimID], calculation.ID)
-					g.calcClaims[calculation.ID] = appendUnique(g.calcClaims[calculation.ID], claimID)
+				kind, id := splitCalcRef(input.Ref)
+				if kind == "" {
+					continue
+				}
+				node := kind + ":" + id
+				g.identify(calcID, node)
+				g.invalidate(node, calcID)
+				if kind == nodeEvidence {
+					g.group(node, calcID)
 				}
 			}
 		}
 		for _, relation := range record.Relations {
+			relationID := relationNode(relation.ID)
 			for _, claimID := range append(append([]string(nil), relation.From...), relation.To...) {
-				g.claimRelations[claimID] = appendUnique(g.claimRelations[claimID], relation.ID)
-				g.relationClaims[relation.ID] = appendUnique(g.relationClaims[relation.ID], claimID)
+				claimID := claimNode(claimID)
+				g.identify(claimID, relationID)
+				g.invalidate(claimID, relationID)
+				g.group(relationID, claimID)
 			}
 		}
 		for _, item := range record.Path {
+			itemID := pathNode(item.ID)
 			for _, claimID := range item.ClaimIDs {
-				g.claimPaths[claimID] = appendUnique(g.claimPaths[claimID], item.ID)
-				g.pathClaims[item.ID] = appendUnique(g.pathClaims[item.ID], claimID)
+				claimID := claimNode(claimID)
+				g.identify(claimID, itemID)
+				g.invalidate(claimID, itemID)
+				g.group(itemID, claimID)
 			}
 			if item.RelationID != "" {
-				g.pathRelations[item.ID] = appendUnique(g.pathRelations[item.ID], item.RelationID)
-				g.relationPaths[item.RelationID] = appendUnique(g.relationPaths[item.RelationID], item.ID)
+				g.invalidate(relationNode(item.RelationID), itemID)
+				g.group(relationNode(item.RelationID), itemID)
 			}
 			if item.CalculationID != "" {
-				g.pathCalculations[item.ID] = appendUnique(g.pathCalculations[item.ID], item.CalculationID)
-				g.calcPaths[item.CalculationID] = appendUnique(g.calcPaths[item.CalculationID], item.ID)
+				g.invalidate(calcNode(item.CalculationID), itemID)
+				g.group(calcNode(item.CalculationID), itemID)
 			}
 			if item.MediaID != "" {
-				g.pathMedia[item.ID] = appendUnique(g.pathMedia[item.ID], item.MediaID)
-				g.mediaPaths[item.MediaID] = appendUnique(g.mediaPaths[item.MediaID], item.ID)
+				g.invalidate(mediaNode(item.MediaID), itemID)
+				g.group(mediaNode(item.MediaID), itemID)
+			}
+			if item.TitleID != "" {
+				g.invalidate(exprNode("title:"+item.TitleID), itemID)
 			}
 		}
 		for _, media := range record.Media {
-			if strings.TrimSpace(media.Target) != "" {
-				g.claimMedia[media.Target] = appendUnique(g.claimMedia[media.Target], media.ID)
+			mediaID := mediaNode(media.ID)
+			target := strings.TrimSpace(media.Target)
+			if target == "" {
+				continue
 			}
+			// A figure's target is either a reading-path step or a claim; both
+			// are bound so an editor sees the figure when either one moves.
+			g.identify(claimNode(target), mediaID)
+			g.invalidate(claimNode(target), mediaID)
+			g.identify(pathNode(target), mediaID)
+			g.group(mediaID, claimNode(target))
+			g.invalidate(mediaID, pathNode(target))
 		}
 		for _, expression := range record.Expressions {
-			for _, claimID := range expressionClaimRefs(record, expression) {
-				g.claimExpressions[claimID] = appendUnique(g.claimExpressions[claimID], expression.ID)
-				g.expressionClaims[expression.ID] = appendUnique(g.expressionClaims[expression.ID], claimID)
+			expressionID := exprNode(expression.ID)
+			ownKind, ownID, hasPrefix := strings.Cut(strings.TrimSpace(expression.ID), ":")
+			if hasPrefix {
+				if own := prefixedNode(ownKind, ownID); own != "" {
+					g.bind(expressionID, own, true)
+				}
+			}
+			for _, lang := range expression.DeclaredLangList() {
+				entry := expression.Langs[lang]
+				for _, match := range slotRE.FindAllStringSubmatch(entry.Text+"\n"+entry.Template, -1) {
+					if len(match) != 3 {
+						continue
+					}
+					node := slotNode(match[1], match[2])
+					if node == "" {
+						continue
+					}
+					g.bind(expressionID, node, false)
+				}
 			}
 		}
 	}
 	return g
 }
 
-// expressionClaimRefs resolves the claim ids one expression quotes, either
-// through its id prefix or through a render slot.
-func expressionClaimRefs(record Record, expression Expression) []string {
-	seen := map[string]bool{}
-	add := func(id string) {
-		if _, ok := record.ClaimByID(id); ok {
-			seen[id] = true
-		}
+// splitCalcRef splits a calculation input ref into its node kind and id.
+func splitCalcRef(ref string) (string, string) {
+	kind, id, found := strings.Cut(strings.TrimSpace(ref), ":")
+	if !found {
+		return "", ""
 	}
-	if _, rest, ok := strings.Cut(strings.TrimSpace(expression.ID), ":"); ok {
-		add(rest)
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return "", ""
 	}
-	for _, entry := range expression.Langs {
-		for _, match := range slotRE.FindAllStringSubmatch(entry.Text+entry.Template, -1) {
-			if len(match) != 3 {
-				continue
-			}
-			ref := strings.TrimSpace(match[2])
-			add(ref)
-			if calculation, ok := record.CalculationByID(ref); ok {
-				add(calculation.ClaimID)
-			}
-		}
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case nodeClaim:
+		return nodeClaim, id
+	case nodeCalc:
+		return nodeCalc, id
+	case nodeEvidence:
+		return nodeEvidence, id
 	}
-	return sortedKeys(seen)
+	return "", ""
 }
 
-func affectedExpressions(record Record, marked map[string]bool, claims, calculations, relations, media map[string]bool, seeds PatchSeeds) []AffectedExpression {
+// prefixedNode maps an expression id prefix onto the graph node it renders.
+func prefixedNode(prefix, id string) string {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return ""
+	}
+	switch strings.ToLower(strings.TrimSpace(prefix)) {
+	case nodeClaim:
+		return claimNode(id)
+	case nodeCalc:
+		return calcNode(id)
+	case nodeEvidence:
+		return evidenceNode(id)
+	case nodeRelation:
+		return relationNode(id)
+	case nodeMedia, "caption":
+		return mediaNode(id)
+	}
+	return ""
+}
+
+// slotNode maps one `{{kind:id}}` render slot onto the graph node it quotes.
+func slotNode(kind, ref string) string {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return ""
+	}
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case nodeClaim, "value":
+		return claimNode(ref)
+	case nodeCalc:
+		return calcNode(ref)
+	case nodeEvidence:
+		return evidenceNode(ref)
+	case nodeRelation:
+		return relationNode(ref)
+	case nodeMedia, "caption":
+		return mediaNode(ref)
+	case "title":
+		return exprNode("title:" + ref)
+	}
+	return ""
+}
+
+// affectedExpressions reports the wording that must be re-rendered. A change to
+// a fact, calculation, relation, or figure moves every declared language of the
+// wording that quotes it; a wording-only patch reports exactly the languages the
+// patch touched, never the untouched ones.
+func affectedExpressions(record Record, marked map[string]bool, semanticClaims, calculations, relations, media map[string]bool, seeds PatchSeeds) []AffectedExpression {
 	byID := map[string]Expression{}
 	for _, expression := range record.Expressions {
 		byID[expression.ID] = expression
@@ -772,7 +947,7 @@ func affectedExpressions(record Record, marked map[string]bool, claims, calculat
 		patchedLangs := seeds.ExpressionLangs[id]
 		entityAffected := false
 		if _, rest, ok := strings.Cut(strings.TrimSpace(id), ":"); ok {
-			if claims[rest] || calculations[rest] || relations[rest] || media[rest] {
+			if semanticClaims[rest] || calculations[rest] || relations[rest] || media[rest] {
 				entityAffected = true
 			}
 		}
@@ -782,10 +957,10 @@ func affectedExpressions(record Record, marked map[string]bool, claims, calculat
 					continue
 				}
 				ref := strings.TrimSpace(match[2])
-				if claims[ref] || calculations[ref] || relations[ref] || media[ref] {
+				if semanticClaims[ref] || calculations[ref] || relations[ref] || media[ref] {
 					entityAffected = true
 				}
-				if calculation, ok := record.CalculationByID(ref); ok && claims[calculation.ClaimID] {
+				if calculation, ok := record.CalculationByID(ref); ok && semanticClaims[calculation.ClaimID] {
 					entityAffected = true
 				}
 			}
@@ -800,11 +975,13 @@ func affectedExpressions(record Record, marked map[string]bool, claims, calculat
 			langSet[lang] = true
 		}
 		reason := "wording_patch"
-		if entityAffected {
+		switch {
+		case entityAffected && len(patchedLangs) > 0:
+			reason = "wording_and_entity"
+		case entityAffected:
 			reason = "entity_changed"
-			if len(patchedLangs) > 0 {
-				reason = "wording_and_entity"
-			}
+		case len(patchedLangs) == 0:
+			reason = "presentation_change"
 		}
 		languages := sortedKeys(langSet)
 		out = append(out, AffectedExpression{ID: id, Langs: languages, Reason: reason})
