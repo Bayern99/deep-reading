@@ -1787,13 +1787,13 @@ def run_verification(args: argparse.Namespace) -> int:
                         skipped = f" (not measured: {', '.join(sorted(result.skipped))})" if result.skipped else ""
                         print(f"  {path.name} {width}px {result.mode} js={scripting}: {status}{skipped}", file=sys.stderr)
             if args.signals:
-                signal_findings = verify_signal_integration(chrome.cdp, path.as_uri())
+                signal_findings = verify_signal_integration(chrome.cdp, path.resolve().as_uri())
                 if results:
                     for finding in signal_findings:
                         results[0].findings.append(Finding("signals", str(path), widths[0], "translated", "on", finding))
                 print(f"  {path.name} signal contract: {len(signal_findings)} finding(s)", file=sys.stderr)
             if args.wave1_integration:
-                integration_findings = verify_wave1_integration(chrome.cdp, path.as_uri())
+                integration_findings = verify_wave1_integration(chrome.cdp, path.resolve().as_uri())
                 for detail in integration_findings:
                     results[0].findings.append(Finding("navigation", str(path), widths[0], "original", "on", detail))
                 print(f"  {path.name} Wave 1 integration: {len(integration_findings)} finding(s)", file=sys.stderr)

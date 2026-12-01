@@ -147,6 +147,14 @@ func TestArtAndGeometryRejectInheritedRelativeFontSizesAndNegativeTracking(t *te
 			},
 			want: viz.CodeArtUnsafeCSS,
 		},
+		{
+			name: "calc negative attribute letter-spacing",
+			art: viz.Art{
+				ID: "a-calc-track", Title: "Calc Track", Width: 360, Height: 120, Strategy: viz.StrategyReflow,
+				Body: `<text x="20" y="60" font-size="14" letter-spacing="calc(-6px)">Crushed label</text>`,
+			},
+			want: viz.CodeArtUnsafeSVG,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

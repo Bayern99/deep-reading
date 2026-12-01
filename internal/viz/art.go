@@ -564,9 +564,9 @@ func sanitizeArt(id, body string, rules []ArtRule, bindingsByText map[string]str
 						return "", scoped, facts, issues
 					}
 				case key == "letter-spacing":
-					if artNegativeLength(value) {
-						add(CodeArtUnsafeSVG, name, "", fmt.Sprintf("art %q uses negative letter-spacing %q", id, value),
-							"Use non-negative letter-spacing so characters do not collapse onto each other.")
+					if !strings.EqualFold(strings.TrimSpace(value), "normal") && !artValidNonNegativeLength(value) {
+						add(CodeArtUnsafeSVG, name, "", fmt.Sprintf("art %q uses invalid or negative letter-spacing %q", id, value),
+							"Use \"normal\" or a non-negative plain numeric px letter-spacing (never calc() or negative lengths) so characters do not collapse.")
 						return "", scoped, facts, issues
 					}
 				case key == "aria-label", key == "data-label", key == "title":
@@ -829,6 +829,19 @@ func artValidAbsoluteFontSize(raw string) bool {
 	}
 	parsed, err := strconv.ParseFloat(trimmed, 64)
 	return err == nil && !math.IsNaN(parsed) && !math.IsInf(parsed, 0) && parsed > 0
+}
+
+// artValidNonNegativeLength accepts only non-negative plain numbers or px
+// lengths (never functions like calc(), relative units, or negative values).
+func artValidNonNegativeLength(raw string) bool {
+	trimmed := strings.ToLower(strings.TrimSpace(raw))
+	trimmed = strings.TrimSuffix(trimmed, "px")
+	trimmed = strings.TrimSpace(trimmed)
+	if trimmed == "" || strings.HasPrefix(trimmed, "-") || strings.ContainsAny(trimmed, "()") {
+		return false
+	}
+	parsed, err := strconv.ParseFloat(trimmed, 64)
+	return err == nil && !math.IsNaN(parsed) && !math.IsInf(parsed, 0) && parsed >= 0
 }
 
 // artNegativeLength reports a leading negative sign on a length/spacing value.
