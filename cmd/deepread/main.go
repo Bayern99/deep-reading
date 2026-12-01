@@ -79,13 +79,25 @@ Commands (13) / 命令:
 
   review   validate <doc.md> [--require-approved]
   review   compile  <doc.md> [--lang <bcp47>] [--no-citations]
-           [--require-approved] [--model <m>] [--request <r>]
+           [--require-approved] [--force] [--expected-sha256 <hash>]
+           [--model <m>] [--request <r>]
+  review   revise   <doc.md> (--patch-file <file|-> | --patch <json>)
+           [--lang <bcp47>] [--msg-id <id>] [--note <noteId>]...
+           [--expected-sha256 <hash>] [--dry-run] [--force]
+           [--reviewer <name>] [--model <m>] [--request <r>]
   review   status   <doc.md> [--lang <bcp47>]
-      Read or compile the per-chapter Reviewed Reading Record
+      Read, compile, or partially revise the per-chapter Reviewed Reading Record
       (.deepread/review-record.json): evidence, claims, requires[], relations,
       audited calculations, media accounting, reviews, and the v3 fallback.
-      读取或编译每章的审读记录（证据、主张、必需限定、关系、可审计计算、
-      原图处置与审读结论），并生成 v3 回退与引用图。
+      review revise --dry-run prints the dependency impact with zero writes; a commit
+      publishes the record, v3 sidecar, citations, ledger, and history snapshot
+      as ONE atomic generation. --msg-id makes an exact repeat an idempotent
+      no-op; a hash or message-id conflict exits 5.
+      读取、编译或局部修订每章的审读记录（证据、主张、必需限定、关系、可审计
+      计算、原图处置与审读结论），并生成 v3 回退与引用图。
+      review revise --dry-run 零写入地输出依赖影响；提交时把记录、v3 侧车、引用图、
+      注记账本与历史快照作为“一个”原子代次发布。--msg-id 使完全相同的重放成为
+      幂等空操作；哈希或消息 ID 冲突以退出码 5 报告。
 
   verify   <html> [--json] [--book <book-dir>] [--doc <doc.md>]...
            [--provenance <path>] [--compat-upstream]
@@ -847,15 +859,14 @@ type reviewStatusReport struct {
 }
 
 func runReview(stdin io.Reader, args []string, stdout io.Writer) error {
-	_ = stdin
 	if len(args) == 0 {
-		return &usageError{message: "review needs a subcommand: validate, compile, or status"}
+		return &usageError{message: "review needs a subcommand: validate, compile, status, or revise"}
 	}
 	action, rest := args[0], args[1:]
 	switch action {
-	case "validate", "compile", "status":
+	case "validate", "compile", "status", "revise":
 	default:
-		return &usageError{message: fmt.Sprintf("unknown review subcommand %q; use validate, compile, or status", action)}
+		return &usageError{message: fmt.Sprintf("unknown review subcommand %q; use validate, compile, status, or revise", action)}
 	}
 	fl, err := parseFlags(rest, map[string]flagKind{
 		"lang":             flagString,
@@ -865,6 +876,14 @@ func runReview(stdin io.Reader, args []string, stdout io.Writer) error {
 		"require-approved": flagBool,
 		"model":            flagString,
 		"request":          flagString,
+		"patch":            flagString,
+		"patch-file":       flagString,
+		"msg-id":           flagString,
+		"note":             flagSlice,
+		"expected-sha256":  flagString,
+		"dry-run":          flagBool,
+		"force":            flagBool,
+		"reviewer":         flagString,
 		"help":             flagBool,
 	})
 	if err != nil {
@@ -881,11 +900,38 @@ func runReview(stdin io.Reader, args []string, stdout io.Writer) error {
 	switch action {
 	case "compile":
 		result, err := review.Commit(docPath, review.CommitOptions{
-			Lang:            strings.TrimSpace(fl.str("lang")),
-			Model:           strings.TrimSpace(fl.str("model")),
-			Request:         strings.TrimSpace(fl.str("request")),
-			RequireApproved: fl.bool("require-approved"),
-			WriteCitations:  fl.bool("write-citations") || !fl.bool("no-citations"),
+			Lang:                  strings.TrimSpace(fl.str("lang")),
+			Model:                 strings.TrimSpace(fl.str("model")),
+			Request:               strings.TrimSpace(fl.str("request")),
+			RequireApproved:       fl.bool("require-approved"),
+			WriteCitations:        fl.bool("write-citations") || !fl.bool("no-citations"),
+			Force:                 fl.bool("force"),
+			ExpectedSidecarSHA256: strings.TrimSpace(fl.str("expected-sha256")),
+		})
+		if err != nil {
+			return err
+		}
+		return writeJSON(stdout, result)
+	case "revise":
+		patchRaw, err := revisionPatchInput(stdin, fl)
+		if err != nil {
+			return err
+		}
+		patch, err := review.ParsePatch(patchRaw)
+		if err != nil {
+			return err
+		}
+		result, err := review.Revise(docPath, review.ReviseOptions{
+			Patch:                 patch,
+			Lang:                  strings.TrimSpace(fl.str("lang")),
+			MsgID:                 strings.TrimSpace(fl.str("msg-id")),
+			NoteIDs:               fl.list("note"),
+			ExpectedSidecarSHA256: strings.TrimSpace(fl.str("expected-sha256")),
+			DryRun:                fl.bool("dry-run"),
+			Force:                 fl.bool("force"),
+			Reviewer:              strings.TrimSpace(fl.str("reviewer")),
+			Model:                 strings.TrimSpace(fl.str("model")),
+			Request:               strings.TrimSpace(fl.str("request")),
 		})
 		if err != nil {
 			return err
@@ -935,6 +981,24 @@ func runReview(stdin io.Reader, args []string, stdout io.Writer) error {
 	return writeJSON(stdout, reviewStatusReport{
 		DocPath: docPath, RecordPath: review.RecordPath(docPath), Present: true, Report: report,
 	})
+}
+
+// revisionPatchInput reads the structured revision patch from --patch, a file,
+// or stdin, rejecting the ambiguous double-source case.
+func revisionPatchInput(stdin io.Reader, fl *flagSet) ([]byte, error) {
+	inline := fl.str("patch")
+	file := strings.TrimSpace(fl.str("patch-file"))
+	hasInline := strings.TrimSpace(inline) != ""
+	if hasInline && file != "" {
+		return nil, &usageError{message: "review revise accepts either --patch <json> or --patch-file <file|->, not both"}
+	}
+	if !hasInline && file == "" {
+		return nil, &usageError{message: "review revise requires --patch <json> or --patch-file <file|->"}
+	}
+	if hasInline {
+		return []byte(inline), nil
+	}
+	return readInput(stdin, file)
 }
 
 func runVerify(args []string, stdout io.Writer) error {
@@ -1354,12 +1418,13 @@ func writeJSON(w io.Writer, value any) error {
 }
 
 type errorBody struct {
-	Code      string               `json:"code"`
-	Statement string               `json:"statement,omitempty"`
-	Path      string               `json:"path,omitempty"`
-	Message   string               `json:"message"`
-	Hint      string               `json:"hint,omitempty"`
-	Issues    []export.VerifyIssue `json:"issues,omitempty"`
+	Code      string                 `json:"code"`
+	Statement string                 `json:"statement,omitempty"`
+	Path      string                 `json:"path,omitempty"`
+	Message   string                 `json:"message"`
+	Hint      string                 `json:"hint,omitempty"`
+	Issues    []export.VerifyIssue   `json:"issues,omitempty"`
+	Diff      []review.StatementDiff `json:"diff,omitempty"`
 }
 
 type errorEnvelope struct {
@@ -1379,6 +1444,7 @@ func writeError(w io.Writer, err error) int {
 	var unbound *export.UnboundClaimError
 	var reviewMany *review.Errors
 	var reviewOne *review.Error
+	var reviewConflict *review.ConflictError
 
 	body := errorBody{}
 	code := 1
@@ -1386,6 +1452,20 @@ func writeError(w io.Writer, err error) int {
 	case errors.As(err, &usage):
 		code = 2
 		body = errorBody{Code: "INVALID_ARGS", Message: usage.message}
+	case errors.As(err, &reviewConflict):
+		code = 5
+		issues := make([]export.VerifyIssue, 0, len(reviewConflict.Details))
+		for _, detail := range reviewConflict.Details {
+			issues = append(issues, export.VerifyIssue{Code: reviewConflict.Code, Message: detail})
+		}
+		body = errorBody{
+			Code:    reviewConflict.Code,
+			Path:    reviewConflict.Path,
+			Message: reviewConflict.Message,
+			Hint:    reviewConflict.Hint,
+			Issues:  issues,
+			Diff:    reviewConflict.Diff,
+		}
 	case errors.As(err, &reviewMany):
 		code = 3
 		issues := make([]export.VerifyIssue, 0, len(reviewMany.Errors))

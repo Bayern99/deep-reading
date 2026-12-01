@@ -172,6 +172,7 @@ deepread patch     <doc.md> --replace <stmt> --expect-hash <sha256> --statements
 deepread export    <doc.md> -o <out.html> [--compat-upstream] # 或：<doc1.md> <doc2.md> … / --book <dir> --chapters <spec>
 deepread verify    <out.html> [--json] [--book <book-dir>|--doc <doc.md>]... [--provenance <path>]
 deepread review    status|validate|compile <doc.md> [--lang <bcp47>] [--require-approved] [--no-citations]
+deepread review    revise <doc.md> --patch-file <file|-> [--dry-run] [--msg-id <id>] [--note <noteId>] [--expected-sha256 <hash>]
 # 多章大书默认需要已确认计划；显式 --chapters、--all-chapters 或 --scope 可覆盖范围门禁。
 ```
 
@@ -219,11 +220,30 @@ deepread verify out.html --json                # 机器可读报告
 deepread review status   <doc.md>
 deepread review validate <doc.md> [--require-approved]
 deepread review compile  <doc.md> --lang <bcp47> [--no-citations] [--require-approved] [--model <m>] [--request <r>]
+deepread review revise   <doc.md> --patch-file <file|-> [--lang <bcp47>] [--msg-id <id>]
+                         [--note <noteId>]... [--expected-sha256 <hash>] [--dry-run] [--force]
 ```
 
-`review compile` 会先按当前章节校验记录、用精确有理数重算每个派生值，再从这份唯一记录写出 v3 侧车（保留 `.genui.prev.json` 与 `.deepread/history/`）和 `.deepread/citations.json`。拒绝项带稳定代码并以 `3` 退出：`EVIDENCE_SOURCE_MISMATCH`、`TEMPORAL_EVIDENCE_CONFLICT`、`COMPUTED_MARKED_REPORTED`、`CALC_MISSING_BASELINE`、`CALC_ASSUMPTION_UNIT_CONFLICT`、`CALC_CYCLE`、`CALC_DIVIDE_BY_ZERO`、`CALC_OUTPUT_MISMATCH`、`INCOMPARABLE_AXIS`、`UNACCOUNTED_MEDIA`、`MEDIA_PRIMARY_NOT_ON_PATH`、`REQUIRES_NOT_ON_PATH`、`EXPRESSION_MISSING`、`EXPRESSION_LANG_MISSING`、`EXPRESSION_VALUE_MISMATCH`、`STALE_REVIEW_RECORD`、`STALE_PRESENTATION_REVIEW`。仅措辞变化在 `review status` 里保持独立状态 `stale_presentation`，但它与 `stale_semantic` 一样阻断正式交付，直到记录被重新批准——手工改过的数字绝不能在“审阅者看过”的名义下发布。
+`review compile` 会先按当前章节校验记录、用精确有理数重算每个派生值，再把 v3 侧车（含 `.genui.prev.json`、`.deepread/history/rN/` 与记录里的镜像哈希）、`.deepread/citations.json`、注记账本与记录本身作为**一个原子代次**发布。拒绝项带稳定代码并以 `3` 退出：`EVIDENCE_SOURCE_MISMATCH`、`TEMPORAL_EVIDENCE_CONFLICT`、`COMPUTED_MARKED_REPORTED`、`CALC_MISSING_BASELINE`、`CALC_ASSUMPTION_UNIT_CONFLICT`、`CALC_CYCLE`、`CALC_DIVIDE_BY_ZERO`、`CALC_OUTPUT_MISMATCH`、`INCOMPARABLE_AXIS`、`UNACCOUNTED_MEDIA`、`MEDIA_PRIMARY_NOT_ON_PATH`、`REQUIRES_NOT_ON_PATH`、`EXPRESSION_MISSING`、`EXPRESSION_LANG_MISSING`、`EXPRESSION_VALUE_MISMATCH`、`STALE_REVIEW_RECORD`、`STALE_PRESENTATION_REVIEW`。仅措辞变化在 `review status` 里保持独立状态 `stale_presentation`，但它与 `stale_semantic` 一样阻断正式交付，直到记录被重新批准——手工改过的数字绝不能在“审阅者看过”的名义下发布。
 
 `EXPRESSION_LANG_MISSING` 拦住静默语言回退：当 `zh-CN` 已被声明（或就是请求的正式目标语言）时，每条表述——主张、限定、计算、假设、关系、标题与图注——都必须带该语言。`EXPRESSION_VALUE_MISMATCH` 拦住数字漂移：量化主张的表述若手写数字（没有 `{{value:}}`/`{{calc:}}` 槽位），必须与审阅值一致。
+
+#### 局部修订与依赖影响预览
+
+`review revise` 按 id 接受结构化 JSON 补丁——主张（`meaning`、`evidence`、`requires`、`kind`、`value` 等）、按语言的表述，或 evidence / relation / calculation / media / path 条目——不必再把同一个事实分别重写进标题、图表、时间线与各语言：
+
+```bash
+deepread review revise bundles/essay/essay.md --dry-run --patch-file - <<'JSON'
+{"claims":[{"id":"c-target","evidence":["e-published"],"meaning":{"targetYear":"2026"}}],
+ "expressions":[{"id":"claim:c-target","langs":{
+   "zh-CN":{"text":"该计划的目标年份是 2026 年。"},
+   "en":{"text":"The plan's target year is 2026."}}}]}
+JSON
+```
+
+`--dry-run` **零**磁盘写入，并依据记录自身的依赖图（`证据 -> 主张 -> 计算 -> 关系 -> 路径/图/表述 -> 引用 -> requires[]`）输出完整影响：`invalidationKind`（`semantic` 与 `presentation`）、`affectedClaims`、`affectedCalculations`、`affectedRelations`、`affectedPathItems`、`affectedMedia`、按语言列出的 `affectedExpressions`、`affectedCitations`、`caveatsNeedingReReview`，以及无需重审、按逐主张指纹保留既有审阅状态的 `unaffectedClaims` / `preservedReviews`。
+
+提交时，记录（含代次元数据、保留的审阅指纹与 `msgId` 幂等账本）、重新编译的 `Mark Go Go v3` 侧车与 `.genui.prev.json` 撤销副本、`.deepread/history/rN/` 快照、`.deepread/citations.json` 与带归属的注记账本作为**一个代次**一起发布。任一步失败（包括发布中途的写入或改名错误）都会把所有文件逐字节还原并清理暂存残片。`--msg-id <id>` 让完全相同的重放成为幂等空操作（`"idempotentReplay": true`，不新增历史版本、不重复解决批注）；同一 id 搭配不同载荷以 `5` 退出并报 `MSG_ID_CONFLICT`。修订不会覆盖被外部工具改过的侧车：记录中的 SHA-256 镜像哈希（以及 `--expected-sha256`）是 CAS 门禁，上游 `Mark Go Go` 的手工修改会原样保留，命令以 `5` 退出并给出 `UPSTREAM_SIDECAR_CONFLICT` 与语句级差异；需要显式 `--force` 才能覆盖。
 
 正式 `export` 与 `verify` 在记录存在时会重跑该门禁：v3 侧车必须正是这份记录编译出的回退；每条 `requires[]` 限定、报告输入、公式、假设与重算结果都必须出现在默认可见阅读路径上（`REQUIRES_NOT_VISIBLE`、`CALCULATION_NOT_VISIBLE`、`PRIMARY_MEDIA_NOT_VISIBLE`）；`primary_evidence` 原图必须渲染可见。隐藏即不可见：行内 `display:none`、`visibility:hidden`、`opacity:0`、`font-size:0`、零尺寸盒子、仅供读屏的类名，以及启用脚本时被 `<noscript>` 包裹的内容，都按不可见处理。被禁用的通用键值表规则属于编辑规则，只扫描 GenUI 面，因此由不可变原文或其平行译文印出的表格始终豁免。没有记录的旧 `v3` 与 `margin` 包继续按原样读取、校验与导出。
 

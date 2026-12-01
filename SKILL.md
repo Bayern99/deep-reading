@@ -213,6 +213,7 @@ deepread export    <doc1.md> <doc2.md> ... -o <out.html> [--title <t>] [flags]
 deepread export    --book <book-dir> [--chapters <spec>|--all-chapters] [--scope <scope>] [--allow-stale-clean] [--compat-upstream] -o <out.html> [--title <t>] [flags]
 deepread verify    <out.html> [--json] [--book <book-dir>|--doc <doc.md>]... [--provenance <path>] [--compat-upstream]
 deepread review    status|validate|compile <doc.md> [--lang <bcp47>] [--require-approved] [--no-citations] [--model <m>] [--request <r>]
+deepread review    revise <doc.md> --patch-file <file|-> [--dry-run] [--msg-id <id>] [--note <noteId>]... [--expected-sha256 <hash>] [--force]
 ```
 
 ### 1. `ingest` — create the bundle
@@ -465,6 +466,8 @@ attributes — never a hardcoded `c01` — so a multi-document delivery verifies
 deepread review status   <doc.md>                 # presence, freshness, digests, recomputed values
 deepread review validate <doc.md> [--require-approved]
 deepread review compile  <doc.md> --lang <bcp47>   # v3 sidecar + .deepread/citations.json from one record
+deepread review revise   <doc.md> --patch-file <file|-> --dry-run   # zero-write dependency impact preview
+deepread review revise   <doc.md> --patch-file <file|-> --msg-id <id> [--note <noteId>]...
 ```
 
 `.deepread/review-record.json` (`schemaVersion: 1`) holds `evidence[]` (block id + `sourceHash`,
@@ -502,6 +505,39 @@ re-check the rendered path (`REQUIRES_NOT_VISIBLE`, `CALCULATION_NOT_VISIBLE`,
 changed, the facts did not), but `--require-approved`, `review compile --require-approved`, and every
 formal `export` refuse it exactly like `stale_semantic`: a figure or caveat the reviewer never
 approved may not ship.
+
+#### Partial revision and atomic generation publish
+
+`review revise` is the correction path for an already reviewed chapter. The patch is a JSON object
+addressed by record id; nested objects merge, arrays replace, and `null` removes a key:
+
+```json
+{"claims":[{"id":"c-target","evidence":["e-published"],"meaning":{"targetYear":"2026"}}],
+ "expressions":[{"id":"claim:c-target","langs":{
+   "zh-CN":{"text":"该计划的目标年份是 2026 年。"},
+   "en":{"text":"The plan's target year is 2026."}}}]}
+```
+
+An expression entry may also use the shorthand `{"id":"claim:c-target","lang":"zh-CN","text":"…"}`
+(`--lang` is the default). The immutable original prose is never rewritten: the patch edits the
+record, and the compiler re-renders every affected face from it.
+
+- `--dry-run` writes nothing and prints `impact`: `invalidationKind` (`semantic` vs `presentation`),
+  `affectedClaims`, `affectedCalculations`, `affectedRelations`, `affectedPathItems`, `affectedMedia`,
+  `affectedExpressions` (per language), `affectedCitations`, `caveatsNeedingReReview`,
+  `unaffectedClaims`, and `preservedReviews`. Claims outside the transitive closure keep their prior
+  per-claim review fingerprint and need no re-review.
+- A commit publishes the record (generation metadata + preserved fingerprints + `msgId` idempotency
+  ledger), the recompiled v3 sidecar, `.genui.prev.json`, the `.deepread/history/rN/` snapshot,
+  `.deepread/citations.json`, and the attributed note ledger as **one atomic generation**. Any failure
+  restores every file byte-for-byte and removes staging debris.
+- `--msg-id` makes an exact repeat an idempotent no-op (`"idempotentReplay": true`, no extra history
+  revision, no double note resolution). The same id with a different payload exits `5` with
+  `MSG_ID_CONFLICT`.
+- The recorded sidecar mirror SHA-256 (and `--expected-sha256`) is a compare-and-swap gate: if
+  `Mark Go Go` or another tool edited `<doc>.genui.json`, `review revise` and `review compile` refuse
+  to overwrite it, exit `5` with `UPSTREAM_SIDECAR_CONFLICT`, and report the diverged statements in
+  `error.diff`. `--force` is the explicit reconcile/overwrite opt-out.
 
 Bundles without `.deepread/review-record.json` (legacy `v3` and `margin`) keep working unchanged.
 

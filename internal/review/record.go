@@ -109,6 +109,11 @@ type Record struct {
 	Media         []Media       `json:"media"`
 	Expressions   []Expression  `json:"expressions"`
 	Reviews       []Review      `json:"reviews"`
+	// Generation records the last immutable compilation generation: the exact
+	// mirror hash of the compiler-emitted v3 sidecar, the applied message ids
+	// for idempotent replay, and the per-claim review fingerprints that a later
+	// partial revision may preserve without re-review.
+	Generation *Generation `json:"generation,omitempty"`
 }
 
 // Evidence binds one claim to one live source block, an optional byte range and
@@ -278,14 +283,19 @@ type ExpressionText struct {
 	Template string `json:"template,omitempty"`
 }
 
-// Review is one reviewer verdict over the digests it depends on.
+// Review is one reviewer verdict over the digests it depends on. A partial
+// revision additionally records which claims kept their prior per-claim
+// fingerprint (PreservedClaims) and which were re-reviewed, so "this claim did
+// not change" is provable from the record instead of being retyped.
 type Review struct {
-	Reviewer           string `json:"reviewer,omitempty"`
-	Verdict            string `json:"verdict"`
-	ReviewedAt         string `json:"reviewedAt,omitempty"`
-	SemanticDigest     string `json:"semanticDigest,omitempty"`
-	PresentationDigest string `json:"presentationDigest,omitempty"`
-	Note               string `json:"note,omitempty"`
+	Reviewer           string   `json:"reviewer,omitempty"`
+	Verdict            string   `json:"verdict"`
+	ReviewedAt         string   `json:"reviewedAt,omitempty"`
+	SemanticDigest     string   `json:"semanticDigest,omitempty"`
+	PresentationDigest string   `json:"presentationDigest,omitempty"`
+	Note               string   `json:"note,omitempty"`
+	PreservedClaims    []string `json:"preservedClaims,omitempty"`
+	ReReviewedClaims   []string `json:"reReviewedClaims,omitempty"`
 }
 
 // RecordPath returns <chapter-dir>/.deepread/review-record.json.

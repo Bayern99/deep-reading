@@ -174,6 +174,7 @@ deepread patch     <doc.md> --replace <stmt> --expect-hash <sha256> --statements
 deepread export    <doc.md> -o <out.html> [--compat-upstream]  # or: <doc1.md> <doc2.md> … / --book <dir> --chapters <spec>
 deepread verify    <out.html> [--json] [--book <book-dir>|--doc <doc.md>]... [--provenance <path>]
 deepread review    status|validate|compile <doc.md> [--lang <bcp47>] [--require-approved] [--no-citations]
+deepread review    revise <doc.md> --patch-file <file|-> [--dry-run] [--msg-id <id>] [--note <noteId>] [--expected-sha256 <hash>]
 # Large books require a confirmed plan unless --chapters, --all-chapters, or --scope is explicit.
 ```
 
@@ -238,11 +239,13 @@ rich reader, so a corrected figure or a reworded caveat updates every face from 
 deepread review status   <doc.md>
 deepread review validate <doc.md> [--require-approved]
 deepread review compile  <doc.md> --lang <bcp47> [--no-citations] [--require-approved] [--model <m>] [--request <r>]
+deepread review revise   <doc.md> --patch-file <file|-> [--lang <bcp47>] [--msg-id <id>]
+                         [--note <noteId>]... [--expected-sha256 <hash>] [--dry-run] [--force]
 ```
 
 `review compile` validates the record against the live chapter, recomputes every derived value, and
-writes the v3 sidecar (with `.genui.prev.json` and `.deepread/history/`) plus `.deepread/citations.json`
-from that single record. Rejections keep stable codes and exit `3`: `EVIDENCE_SOURCE_MISMATCH`,
+publishes the v3 sidecar (with `.genui.prev.json`, `.deepread/history/rN/`, and the record's mirror
+hash) plus `.deepread/citations.json` from that single record as **one atomic generation**. Rejections keep stable codes and exit `3`: `EVIDENCE_SOURCE_MISMATCH`,
 `TEMPORAL_EVIDENCE_CONFLICT`, `COMPUTED_MARKED_REPORTED`, `CALC_MISSING_BASELINE`,
 `CALC_ASSUMPTION_UNIT_CONFLICT`, `CALC_CYCLE`, `CALC_DIVIDE_BY_ZERO`, `CALC_OUTPUT_MISMATCH`,
 `INCOMPARABLE_AXIS`, `UNACCOUNTED_MEDIA`, `MEDIA_PRIMARY_NOT_ON_PATH`, `REQUIRES_NOT_ON_PATH`,
@@ -256,6 +259,40 @@ the requested formal target), every expression — claim, caveat, calculation, a
 title, and media caption — must carry that language. `EXPRESSION_VALUE_MISMATCH` is what stops a
 numeric edit: wording that prints a figure for a quantified claim without a `{{value:}}`/`{{calc:}}`
 slot must agree with the reviewed value.
+
+#### Partial revision and the dependency impact preview
+
+`review revise` applies a structured JSON patch to the record by id — a claim (`meaning`, `evidence`,
+`requires`, `kind`, `value`, …), an expression per language, or evidence / relation / calculation /
+media / path entries — instead of retyping a fact across headings, charts, timelines, and languages:
+
+```bash
+deepread review revise bundles/essay/essay.md --dry-run --patch-file - <<'JSON'
+{"claims":[{"id":"c-target","evidence":["e-published"],"meaning":{"targetYear":"2026"}}],
+ "expressions":[{"id":"claim:c-target","langs":{
+   "zh-CN":{"text":"该计划的目标年份是 2026 年。"},
+   "en":{"text":"The plan's target year is 2026."}}}]}
+JSON
+```
+
+`--dry-run` makes **zero** disk writes and reports the full dependency impact from the record's own
+graph (`evidence -> claims -> calculations -> relations -> path/figure/expression -> citations ->
+requires[]`): `invalidationKind` (`semantic` vs `presentation`), `affectedClaims`,
+`affectedCalculations`, `affectedRelations`, `affectedPathItems`, `affectedMedia`,
+`affectedExpressions` (per language), `affectedCitations`, `caveatsNeedingReReview`, and the
+`unaffectedClaims` / `preservedReviews` whose prior per-claim review fingerprint is carried over
+without re-review.
+
+A commit publishes the record (with generation metadata, the preserved review fingerprints, and an
+idempotency ledger), the recompiled `Mark Go Go v3` sidecar and its `.genui.prev.json` undo copy, the
+`.deepread/history/rN/` snapshot, `.deepread/citations.json`, and the attributed note ledger as one
+generation. Any failure — including a mid-publish write or rename error — restores every file
+byte-for-byte and removes the staging debris. `--msg-id <id>` makes an exact repeat an idempotent
+no-op (`"idempotentReplay": true`, no new history revision, no double note resolution); reusing the
+same id with a different payload exits `5` with `MSG_ID_CONFLICT`. The revision refuses to overwrite a
+sidecar edited outside deepread: the recorded SHA-256 mirror hash (plus `--expected-sha256`) is a CAS
+gate, so an upstream `Mark Go Go` edit stays intact and the command exits `5` with
+`UPSTREAM_SIDECAR_CONFLICT` and a statement-level diff; pass `--force` to reconcile explicitly.
 
 Formal `export` and `verify` re-run the record gate whenever the file exists: the v3 sidecar must be
 the compiled fallback of the record, every `requires[]` caveat, reported input, formula, assumption,
