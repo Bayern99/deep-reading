@@ -347,6 +347,46 @@ html:not(.dr-js) .dr-source-popover:popover-open, html:not(.dr-js) .dr-popover-c
 .dr-hotspot-legend li { display: flex; gap: .5rem; align-items: baseline; }
 .dr-hotspot-number { display: inline-flex; align-items: center; justify-content: center; width: 1.6rem; height: 1.6rem; border-radius: 999px; background: var(--ink); color: var(--paper); font-size: .8rem; line-height: 1; flex: none; }
 .dr-figure-module .dr-fig { margin-top: .5rem; }
+/* Declarative interactive signals (#38). Every panel is static first: with
+   scripting off each frame stays in the reading order, and only the JS-only
+   affordances (one active scenario/probe frame, the evidence drawer) collapse. */
+.dr-signal { margin: 1.1rem 0 0; padding: .9rem 1rem; border: 1px solid var(--rule); border-radius: 12px; background: color-mix(in srgb, var(--surface) 55%, var(--paper)); font-family: var(--sans); }
+.dr-signal-eyebrow { margin: 0 0 .45rem; color: var(--accent); font-size: .78rem; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; }
+.dr-signal-claim { margin: 0 0 .5rem; font-family: var(--serif); font-size: 1rem; line-height: 1.6; }
+.dr-signal-excerpt { margin: .3rem 0 .6rem; padding-left: .8rem; border-left: 2px solid var(--accent); color: var(--muted); font-family: var(--serif); font-size: .95rem; line-height: 1.65; white-space: pre-line; }
+.dr-signal-actions { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; }
+.dr-signal-actions .dr-button, .dr-signal-controls .dr-button, .dr-signal-controls .dr-segment { min-height: 44px; }
+.dr-signal-controls { display: flex; flex-wrap: wrap; gap: .35rem; align-items: center; margin: .35rem 0 .6rem; }
+.dr-signal-status { color: var(--muted); font-size: .8rem; font-variant-numeric: tabular-nums; }
+.dr-signal-jump { display: inline-flex; min-height: 44px; align-items: center; color: var(--accent); font-family: var(--sans); font-size: .85rem; text-decoration-color: color-mix(in srgb, var(--accent) 55%, transparent); }
+[data-evidence-drawer][hidden] { display: none; }
+.dr-fig .dr-fig-mark, .dr-fig .dr-fig-dot, .dr-fig .dr-hotspot { cursor: pointer; }
+.dr-cross-highlight { outline: 2px solid var(--accent); outline-offset: 2px; }
+svg .dr-cross-highlight { outline: none; filter: drop-shadow(0 0 2px var(--accent)); }
+.dr-step-frames { margin: 0; padding: 0; list-style: none; display: grid; gap: .5rem; }
+.dr-step-frame { padding: .6rem .75rem; border-left: 2px solid var(--rule); border-radius: 6px; background: var(--paper); }
+.dr-js .dr-step-frame[data-step-active="true"] { border-left-color: var(--accent); background: color-mix(in srgb, var(--surface) 70%, var(--paper)); }
+.dr-step-label { display: block; font-family: var(--sans); font-size: .95rem; font-weight: 600; }
+.dr-step-claim { display: block; margin-top: .25rem; font-size: .85rem; color: var(--muted); }
+.dr-signal-static { margin-top: .6rem; }
+.dr-signal-static summary { display: flex; min-height: 44px; align-items: center; cursor: pointer; }
+.dr-js .dr-signal-static { display: none; }
+.dr-scenario-frames, .dr-probe-frames { display: grid; gap: .5rem; }
+.dr-js .dr-scenario-frame[data-scenario-active="false"], .dr-js .dr-probe-frame[data-probe-active="false"] { display: none; }
+.dr-scenario-value, .dr-probe-value { margin: 0 0 .3rem; font-size: 1.5rem; font-weight: 600; letter-spacing: -.01em; }
+.dr-probe-unreported { color: var(--muted); font-size: 1rem; }
+.dr-voice-list { margin: 0; padding: 0; list-style: none; display: grid; gap: .5rem; }
+.dr-voice-item { padding: .5rem .7rem; border-radius: 8px; background: var(--paper); }
+.dr-js .dr-voice-item[data-voice-active="false"] { display: none; }
+.dr-voice-quote { margin: 0; font-family: var(--serif); font-size: .95rem; line-height: 1.6; }
+.dr-signal-filter { margin: .75rem 0 0; }
+.dr-signal-filter label { display: block; margin-bottom: .3rem; }
+.dr-signal-filter input { width: 100%; min-height: 44px; padding: .55rem .7rem; border: 1px solid var(--rule); border-radius: 8px; background: var(--paper); color: var(--ink); }
+.dr-fig-table th[data-sort-key] { height: 44px; padding-block: .85rem; cursor: pointer; }
+.dr-fig-table th[data-sort-key]:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+.dr-predict-choices { display: flex; flex-wrap: wrap; gap: .35rem; margin-bottom: .6rem; }
+.dr-predict-answer { margin-top: .7rem; padding-top: .7rem; border-top: 1px solid var(--rule); }
+.dr-art-grid { pointer-events: none; }
 @media (min-width: 600px) {
   .dr-fig-wide { display: block; }
   .dr-fig-narrow { display: none; }

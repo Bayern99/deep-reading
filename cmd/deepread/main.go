@@ -127,7 +127,7 @@ Commands (14) / 命令:
       flagship chapter's opener and signature graphic. It never launches a
       browser and contains no external URL.
       Flags: --face inline|dual|genui|read|margin  --lang auto|original|<bcp47>
-             --mode auto|original|translated|bilingual  --no-js
+             --mode auto|original|translated|bilingual  --no-js  --disable-art
              --allow-partial-translation  --external-assets
              --allow-stale-clean  --compat-upstream
              --max-bytes <n>  --max-image-bytes <n>
@@ -1167,6 +1167,7 @@ func runExport(args []string, stdout io.Writer) error {
 		"allow-partial-translation": flagBool,
 		"external-assets":           flagBool,
 		"compat-upstream":           flagBool,
+		"disable-art":               flagBool,
 		"max-bytes":                 flagInt,
 		"max-image-bytes":           flagInt,
 		"help":                      flagBool,
@@ -1211,6 +1212,7 @@ func runExport(args []string, stdout io.Writer) error {
 		AllowStaleClean:         fl.bool("allow-stale-clean"),
 		ExternalAssets:          fl.bool("external-assets"),
 		CompatUpstream:          fl.bool("compat-upstream"),
+		DisableArt:              fl.bool("disable-art"),
 		Scope:                   strings.TrimSpace(fl.str("scope")),
 		AllChapters:             fl.bool("all-chapters"),
 	}

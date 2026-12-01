@@ -192,6 +192,13 @@ func chapterPrefixForIsland(id string) string {
 	return "dr"
 }
 
+// buildReactiveIsland compiles one reactive Source into static-first islands.
+//
+// The state space is split per view (ADR 0008 D2; #38): dimensions are grouped by
+// the controls and child regions they actually affect, so two independent
+// reactive views inside the same Source never multiply each other past the
+// 64-combination cap. A single view that still exceeds the cap degrades to a
+// static, fully readable render rather than a broken one.
 func buildReactiveIsland(id string, defaultSource *openuilang.Element, defaultSession *openuilang.Session, evaluate islandEvaluator, images *imageTransformer, noJS bool, popoverSeq *int) (islandResult, error) {
 	var controls []*openuilang.Element
 	var actions []*openuilang.Element
@@ -206,7 +213,6 @@ func buildReactiveIsland(id string, defaultSource *openuilang.Element, defaultSe
 	if len(controls) == 0 && len(actions) == 0 {
 		return islandResult{}, nil
 	}
-	result := islandResult{reactive: true}
 	var dims []*islandDimension
 	dimByTarget := map[string]int{}
 	ensureDim := func(target string) *islandDimension {
@@ -256,6 +262,35 @@ func buildReactiveIsland(id string, defaultSource *openuilang.Element, defaultSe
 		dim.add(value)
 	}
 
+	degrade := func(reason string) (islandResult, error) {
+		return degradeIsland(id, defaultSource, defaultSession, controls, actions, dims, dimByTarget, images, popoverSeq, reason), nil
+	}
+	if noJS {
+		return staticIsland(id, defaultSource, defaultSession, controls, actions, dims, dimByTarget, images, false, popoverSeq), nil
+	}
+	actionIDs := make(map[*openuilang.Element]string, len(actions))
+	for i, action := range actions {
+		actionIDs[action] = "a" + strconv.Itoa(i)
+	}
+
+	// Per-view state-space splitting: group dimensions by the child regions and
+	// actions they actually affect. One view keeps the legacy island markup.
+	views, partitionErr := partitionIslandViews(id, defaultSource, defaultSession, dims, dimByTarget, controls, actions, evaluate, images, popoverSeq)
+	if partitionErr != nil {
+		return degrade(partitionErr.Error())
+	}
+	if len(views) == 1 {
+		return buildSingleViewIsland(id, defaultSource, defaultSession, controls, actions, dims, dimByTarget, images, popoverSeq, evaluate, actionIDs)
+	}
+	return buildSplitIsland(id, defaultSource, defaultSession, controls, actions, dims, dimByTarget, views, images, popoverSeq, evaluate, actionIDs)
+}
+
+// buildSingleViewIsland keeps the pre-#38 markup for a Source with one reactive
+// view: controls, one output region, one template per state.
+func buildSingleViewIsland(id string, defaultSource *openuilang.Element, defaultSession *openuilang.Session, controls, actions []*openuilang.Element, dims []*islandDimension, dimByTarget map[string]int, images *imageTransformer, popoverSeq *int, evaluate islandEvaluator, actionIDs map[*openuilang.Element]string) (islandResult, error) {
+	degrade := func(reason string) (islandResult, error) {
+		return degradeIsland(id, defaultSource, defaultSession, controls, actions, dims, dimByTarget, images, popoverSeq, reason), nil
+	}
 	product := func() int {
 		total := 1
 		for _, dim := range dims {
@@ -268,20 +303,6 @@ func buildReactiveIsland(id string, defaultSource *openuilang.Element, defaultSe
 			total *= len(dim.values)
 		}
 		return total
-	}
-	degrade := func(reason string) (islandResult, error) {
-		return degradeIsland(id, defaultSource, defaultSession, controls, actions, dims, dimByTarget, images, popoverSeq, reason), nil
-	}
-	if noJS {
-		return staticIsland(id, defaultSource, defaultSession, controls, actions, dims, dimByTarget, images, false, popoverSeq), nil
-	}
-	if product() > MaxIslandStates {
-		return degrade("state product exceeds 64")
-	}
-
-	actionIDs := make(map[*openuilang.Element]string, len(actions))
-	for i, action := range actions {
-		actionIDs[action] = "a" + strconv.Itoa(i)
 	}
 	var states []islandState
 	for restart := 0; restart < MaxIslandStates+1; restart++ {
@@ -392,8 +413,481 @@ func buildReactiveIsland(id string, defaultSource *openuilang.Element, defaultSe
 	out.WriteString(`<div class="dr-island-output" data-island="` + id + `" data-state="` + defaultKey + `">` + defaultHTML + `</div>`)
 	out.WriteString(templatesBuf.String())
 	out.WriteString(`</div>`)
-	result.html = out.String()
+	result := islandResult{reactive: true, html: out.String()}
 	return result, nil
+}
+
+// islandViewSpec is one independent reactive view of a Source: the dimensions it
+// owns, the child nodes it re-renders, and its controls and actions.
+type islandViewSpec struct {
+	dimIndex []int
+	nodes    []int
+	controls []*openuilang.Element
+	actions  []*openuilang.Element
+}
+
+// partitionIslandViews groups dimensions and child regions into independent
+// views. A region belongs to every dimension whose alternate value changes its
+// rendered HTML; a dimension that shares a node or an action with another is
+// merged, so a view is always self-consistent.
+func partitionIslandViews(id string, source *openuilang.Element, session *openuilang.Session, dims []*islandDimension, dimByTarget map[string]int, controls, actions []*openuilang.Element, evaluate islandEvaluator, images *imageTransformer, popoverSeq *int) ([]islandViewSpec, error) {
+	children := evaluatedChildren(source)
+	if len(children) == 0 {
+		return nil, nil
+	}
+	defaults := make(map[string]any, len(dims))
+	for _, dim := range dims {
+		value, _ := session.Get(dim.target)
+		defaults[dim.target] = unwrapIslandValue(value)
+	}
+	probe := &islandView{id: id, enabled: true, controls: map[*openuilang.Element]islandControlInfo{}, actions: map[*openuilang.Element]string{}}
+	defaultHTML, err := renderChildrenAt(evaluate, defaults, children, probe, images, popoverSeq, id)
+	if err != nil {
+		return nil, fmt.Errorf("reactive evaluation failed")
+	}
+	uf := newIslandUnionFind(len(dims))
+	for _, action := range actions {
+		plan, _ := reactiveAction(action)
+		coupled := make([]int, 0, 2)
+		for _, step := range plan.Steps {
+			if step.Type == "set" {
+				if index, ok := dimByTarget[step.Target]; ok {
+					coupled = append(coupled, index)
+				}
+			}
+			for _, target := range step.Targets {
+				if index, ok := dimByTarget[target]; ok {
+					coupled = append(coupled, index)
+				}
+			}
+		}
+		for i := 1; i < len(coupled); i++ {
+			uf.union(coupled[0], coupled[i])
+		}
+	}
+	dependencies := make([]map[int]bool, len(children))
+	for index := range children {
+		dependencies[index] = map[int]bool{}
+	}
+	for dimIndex, dim := range dims {
+		alternate, ok := alternateIslandValue(dim)
+		if !ok {
+			continue
+		}
+		values := make(map[string]any, len(defaults))
+		for target, value := range defaults {
+			values[target] = value
+		}
+		values[dim.target] = alternate
+		html, err := renderChildrenAt(evaluate, values, children, probe, images, popoverSeq, id)
+		if err != nil {
+			return nil, fmt.Errorf("reactive evaluation failed")
+		}
+		if len(html) != len(defaultHTML) {
+			// The evaluator restructured the tree, so the dependency map cannot be
+			// trusted: keep every dimension in one view and let the product cap
+			// decide, instead of guessing at a split.
+			for i := 1; i < len(dims); i++ {
+				uf.union(0, i)
+			}
+			break
+		}
+		for nodeIndex := range children {
+			if html[nodeIndex] != defaultHTML[nodeIndex] {
+				dependencies[nodeIndex][dimIndex] = true
+			}
+		}
+	}
+	for nodeIndex := range children {
+		first := -1
+		for dimIndex := range dependencies[nodeIndex] {
+			if first < 0 {
+				first = dimIndex
+				continue
+			}
+			uf.union(first, dimIndex)
+		}
+	}
+	// A child region belongs to exactly one view only if its views never
+	// interleave; merge the views that do, so reading order is preserved.
+	roots := make([]int, len(children))
+	for i := range roots {
+		roots[i] = -1
+	}
+	for nodeIndex := range children {
+		first := -1
+		for dimIndex := range dependencies[nodeIndex] {
+			if first < 0 {
+				first = dimIndex
+				continue
+			}
+		}
+		if first >= 0 {
+			roots[nodeIndex] = uf.find(first)
+		}
+	}
+	for changed := true; changed; {
+		changed = false
+		seen := map[int]bool{}
+		last := -1
+		for nodeIndex := range children {
+			if roots[nodeIndex] < 0 {
+				continue
+			}
+			root := uf.find(roots[nodeIndex])
+			if root != last && seen[root] && last >= 0 {
+				uf.union(root, last)
+				changed = true
+			}
+			seen[root] = true
+			last = root
+			roots[nodeIndex] = root
+		}
+	}
+	specByRoot := map[int]*islandViewSpec{}
+	order := make([]int, 0, len(dims))
+	for nodeIndex := range children {
+		root := roots[nodeIndex]
+		if root < 0 {
+			continue
+		}
+		root = uf.find(root)
+		spec, ok := specByRoot[root]
+		if !ok {
+			spec = &islandViewSpec{}
+			specByRoot[root] = spec
+			order = append(order, root)
+		}
+		spec.nodes = append(spec.nodes, nodeIndex)
+	}
+	for dimIndex := range dims {
+		root := uf.find(dimIndex)
+		spec, ok := specByRoot[root]
+		if !ok {
+			if len(order) == 0 {
+				continue
+			}
+			spec = specByRoot[order[0]]
+			root = order[0]
+		}
+		spec.dimIndex = append(spec.dimIndex, dimIndex)
+	}
+	for _, control := range controls {
+		binding, _ := bindingForControl(control)
+		index, ok := dimByTarget[binding.Target]
+		if !ok || len(order) == 0 {
+			continue
+		}
+		specByRoot[uf.find(index)].controls = append(specByRoot[uf.find(index)].controls, control)
+	}
+	for _, action := range actions {
+		plan, _ := reactiveAction(action)
+		root := -1
+		for _, step := range plan.Steps {
+			for _, target := range append([]string{step.Target}, step.Targets...) {
+				if index, ok := dimByTarget[target]; ok {
+					root = uf.find(index)
+					break
+				}
+			}
+			if root >= 0 {
+				break
+			}
+		}
+		if root < 0 || len(order) == 0 {
+			continue
+		}
+		spec := specByRoot[root]
+		if spec == nil {
+			spec = specByRoot[order[0]]
+		}
+		spec.actions = append(spec.actions, action)
+	}
+	views := make([]islandViewSpec, 0, len(order))
+	for _, root := range order {
+		spec := specByRoot[root]
+		if spec == nil || len(spec.dimIndex) == 0 {
+			continue
+		}
+		views = append(views, *spec)
+	}
+	if len(views) == 0 {
+		// No child region visibly depends on a dimension (the value may still
+		// reach a control's own state or a sanitized attribute), so keep the
+		// conservative single-view island rather than guessing a split.
+		all := islandViewSpec{}
+		for index := range dims {
+			all.dimIndex = append(all.dimIndex, index)
+		}
+		for index := range children {
+			all.nodes = append(all.nodes, index)
+		}
+		return []islandViewSpec{all}, nil
+	}
+	return views, nil
+}
+
+// buildSplitIsland renders one independent island per reactive view while
+// keeping the unchanging regions as plain static markup in reading order.
+func buildSplitIsland(id string, defaultSource *openuilang.Element, defaultSession *openuilang.Session, controls, actions []*openuilang.Element, dims []*islandDimension, dimByTarget map[string]int, views []islandViewSpec, images *imageTransformer, popoverSeq *int, evaluate islandEvaluator, actionIDs map[*openuilang.Element]string) (islandResult, error) {
+	degrade := func(reason string) (islandResult, error) {
+		return degradeIsland(id, defaultSource, defaultSession, controls, actions, dims, dimByTarget, images, popoverSeq, reason), nil
+	}
+	children := evaluatedChildren(defaultSource)
+	defaults := make(map[string]any, len(dims))
+	for _, dim := range dims {
+		value, _ := defaultSession.Get(dim.target)
+		defaults[dim.target] = unwrapIslandValue(value)
+	}
+	probe := &islandView{id: id, enabled: true, controls: map[*openuilang.Element]islandControlInfo{}, actions: map[*openuilang.Element]string{}}
+	staticHTML, err := renderChildrenAt(evaluate, defaults, children, probe, images, popoverSeq, id)
+	if err != nil {
+		return degrade("reactive evaluation failed")
+	}
+	owner := make([]int, len(children))
+	for i := range owner {
+		owner[i] = -1
+	}
+	for viewIndex, view := range views {
+		for _, node := range view.nodes {
+			if node >= 0 && node < len(owner) {
+				owner[node] = viewIndex
+			}
+		}
+	}
+	var out strings.Builder
+	out.WriteString(`<div class="dr-island dr-island-split" data-island="` + id + `" data-island-views="` + strconv.Itoa(len(views)) + `">`)
+	emitted := make([]bool, len(views))
+	for node := range children {
+		viewIndex := owner[node]
+		if viewIndex < 0 {
+			out.WriteString(staticHTML[node])
+			continue
+		}
+		if emitted[viewIndex] {
+			continue
+		}
+		emitted[viewIndex] = true
+		region, err := renderIslandView(id, viewIndex, views[viewIndex], dims, defaults, children, defaultSource, defaultSession, controls, actions, images, popoverSeq, evaluate, actionIDs)
+		if err != nil {
+			return degrade(err.Error())
+		}
+		out.WriteString(region)
+	}
+	out.WriteString(`</div>`)
+	return islandResult{reactive: true, html: out.String()}, nil
+}
+
+// renderIslandView renders one independent island region.
+func renderIslandView(id string, viewIndex int, spec islandViewSpec, dims []*islandDimension, defaults map[string]any, children []any, defaultSource *openuilang.Element, defaultSession *openuilang.Session, controls, actions []*openuilang.Element, images *imageTransformer, popoverSeq *int, evaluate islandEvaluator, actionIDs map[*openuilang.Element]string) (string, error) {
+	regionID := id + "-r" + strconv.Itoa(viewIndex)
+	var viewDims []*islandDimension
+	localDimByTarget := map[string]int{}
+	for local, global := range spec.dimIndex {
+		viewDims = append(viewDims, dims[global])
+		localDimByTarget[dims[global].target] = local
+	}
+	product := 1
+	for _, dim := range viewDims {
+		if len(dim.values) == 0 {
+			return "", fmt.Errorf("reactive view %q has no value", regionID)
+		}
+		if product > MaxIslandStates/len(dim.values) {
+			return "", fmt.Errorf("reactive view %q exceeds 64 states", regionID)
+		}
+		product *= len(dim.values)
+	}
+	view := &islandView{id: regionID, enabled: true, controls: map[*openuilang.Element]islandControlInfo{}, actions: map[*openuilang.Element]string{}}
+	for _, action := range spec.actions {
+		if actionID, ok := actionIDs[action]; ok {
+			view.actions[action] = actionID
+		}
+	}
+	for _, control := range spec.controls {
+		binding, _ := bindingForControl(control)
+		index, ok := localDimByTarget[binding.Target]
+		if !ok {
+			continue
+		}
+		dim := viewDims[index]
+		info := islandControlInfo{dimension: index, selected: dim.index(defaults[binding.Target])}
+		for _, value := range dim.values {
+			info.values = append(info.values, showGenValue(value))
+		}
+		if control.Type != "Slider" && control.Type != "Checkbox" {
+			for _, choice := range genChoices(property(control.Props, "options")) {
+				info.indices = append(info.indices, dim.index(choice.value))
+			}
+		}
+		view.controls[control] = info
+	}
+	var templates strings.Builder
+	for attempt := 0; attempt <= MaxIslandStates; attempt++ {
+		templates.Reset()
+		domainAdded := false
+		for _, tuple := range enumerateIslandTuples(viewDims, 0, nil) {
+			values := make(map[string]any, len(defaults))
+			for target, value := range defaults {
+				values[target] = value
+			}
+			for local, dim := range viewDims {
+				values[dim.target] = tuple[local]
+			}
+			rendered, err := renderChildrenAt(evaluate, values, children, view, images, popoverSeq, regionID)
+			if err != nil || len(rendered) != len(children) {
+				return "", fmt.Errorf("reactive evaluation failed")
+			}
+			var content strings.Builder
+			for _, node := range spec.nodes {
+				if node >= 0 && node < len(rendered) {
+					content.WriteString(rendered[node])
+				}
+			}
+			key := islandTupleKey(viewDims, tuple)
+			templates.WriteString(`<template data-island="` + regionID + `" data-state="` + key + `">` + content.String() + `</template>`)
+			for _, action := range spec.actions {
+				actionID := actionIDs[action]
+				plan, _ := reactiveAction(action)
+				_, actionSession, err := evaluate(values)
+				if err != nil || actionSession == nil {
+					return "", fmt.Errorf("reactive action evaluation failed")
+				}
+				actionSession.Trigger("", "", plan)
+				next := make([]any, len(viewDims))
+				for local, dim := range viewDims {
+					value, _ := actionSession.Get(dim.target)
+					next[local] = unwrapIslandValue(value)
+					if dim.add(next[local]) {
+						domainAdded = true
+					}
+				}
+				nextKey := islandTupleKey(viewDims, next)
+				templates.WriteString(`<span hidden data-island-transition="` + regionID + `" data-action="` + actionID + `" data-from="` + key + `" data-to="` + nextKey + `"></span>`)
+			}
+			if templates.Len() > MaxIslandBytes {
+				return "", fmt.Errorf("serialized templates exceed 128 KiB")
+			}
+		}
+		if !domainAdded {
+			break
+		}
+		if attempt == MaxIslandStates {
+			return "", fmt.Errorf("reactive view %q action expansion did not converge", regionID)
+		}
+	}
+	controlsHTML, err := renderIslandControls(defaultSource, defaultSession, spec.controls, spec.actions, view, images, popoverSeq)
+	if err != nil {
+		return "", err
+	}
+	defaultTuple := make([]any, len(viewDims))
+	for local, dim := range viewDims {
+		defaultTuple[local] = defaults[dim.target]
+	}
+	defaultKey := islandTupleKey(viewDims, defaultTuple)
+	rendered, err := renderChildrenAt(evaluate, defaults, children, view, images, popoverSeq, regionID)
+	if err != nil {
+		return "", fmt.Errorf("reactive evaluation failed")
+	}
+	var defaultHTML strings.Builder
+	for _, node := range spec.nodes {
+		if node >= 0 && node < len(rendered) {
+			defaultHTML.WriteString(rendered[node])
+		}
+	}
+	var out strings.Builder
+	out.WriteString(`<div class="dr-island-region" data-island-region="` + regionID + `">`)
+	out.WriteString(`<div class="dr-island-controls">` + controlsHTML + `</div>`)
+	out.WriteString(`<div class="dr-island-output" data-island="` + regionID + `" data-state="` + defaultKey + `">` + defaultHTML.String() + `</div>`)
+	out.WriteString(templates.String())
+	out.WriteString(`</div>`)
+	return out.String(), nil
+}
+
+// renderChildrenAt renders every child of an evaluated Source, one string per
+// child, so a dependency diff can assign regions to views.
+func renderChildrenAt(evaluate islandEvaluator, values map[string]any, children []any, view *islandView, images *imageTransformer, popoverSeq *int, prefix string) ([]string, error) {
+	source, session, err := evaluate(values)
+	if err != nil || source == nil || session == nil {
+		return nil, fmt.Errorf("reactive evaluation failed")
+	}
+	evaluated := evaluatedChildren(source)
+	if len(evaluated) != len(children) {
+		return nil, fmt.Errorf("reactive evaluation changed the node count")
+	}
+	renderer := &genuiRenderer{images: images, session: session, island: view, skipControls: true, popoverSeq: popoverSeq, popoverPrefix: chapterPrefixForIsland(prefix)}
+	out := make([]string, len(evaluated))
+	for index, child := range evaluated {
+		rendered, err := renderer.renderNode(child, false)
+		if err != nil {
+			return nil, err
+		}
+		out[index] = rendered
+	}
+	return out, nil
+}
+
+// evaluatedChildren returns a Source's children as a slice.
+func evaluatedChildren(source *openuilang.Element) []any {
+	if source == nil {
+		return nil
+	}
+	switch children := property(source.Props, "children").(type) {
+	case []any:
+		return children
+	case nil:
+		return nil
+	default:
+		return []any{children}
+	}
+}
+
+// alternateIslandValue picks a non-default value to probe a dimension's effect.
+func alternateIslandValue(dim *islandDimension) (any, bool) {
+	for _, value := range dim.values {
+		if dim.index(value) != 0 {
+			return value, true
+		}
+	}
+	if len(dim.values) > 1 {
+		return dim.values[len(dim.values)-1], true
+	}
+	return nil, false
+}
+
+// islandUnionFind is a tiny disjoint-set over dimension indices.
+type islandUnionFind struct {
+	parent []int
+}
+
+func newIslandUnionFind(size int) *islandUnionFind {
+	parent := make([]int, size)
+	for i := range parent {
+		parent[i] = i
+	}
+	return &islandUnionFind{parent: parent}
+}
+
+func (u *islandUnionFind) find(index int) int {
+	for u.parent[index] != index {
+		u.parent[index] = u.parent[u.parent[index]]
+		index = u.parent[index]
+	}
+	return index
+}
+
+func (u *islandUnionFind) union(a, b int) {
+	if a < 0 || b < 0 || a >= len(u.parent) || b >= len(u.parent) {
+		return
+	}
+	rootA, rootB := u.find(a), u.find(b)
+	if rootA == rootB {
+		return
+	}
+	if rootA < rootB {
+		u.parent[rootB] = rootA
+	} else {
+		u.parent[rootA] = rootB
+	}
 }
 
 func enumerateIslandTuples(dims []*islandDimension, index int, prefix []any) [][]any {

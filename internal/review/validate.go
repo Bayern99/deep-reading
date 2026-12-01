@@ -149,6 +149,7 @@ func Validate(record Record, opts ValidateOptions) (*Report, error) {
 	report.Assets = assets
 	checkMedia(record, assets, findings, report)
 	checkGraphics(record, strings.TrimSpace(opts.Lang), findings)
+	checkSignals(record, findings)
 
 	digests := ComputeDigestsWithSurface(record, opts.PresentationSurface)
 	report.SemanticDigest = digests.Semantic

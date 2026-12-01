@@ -215,7 +215,8 @@ deepread verify out.html --json                # 机器可读报告
 | `calculations[]` | 白名单精确 `math/big.Rat` 算子（`add` · `sub` · `mul` · `div` · `pct_point_add` · `pct_point_sub` · `relative_remaining_reduction` · `ratio` · `pct_change`），含输入、单位、假设、精度与取整 |
 | `media[]` | 章内每张原图：角色、处置、目标、理由 |
 | `expressions[]` | 按 id 的多语言表述，支持 `{{claim:id}}`、`{{calc:id}}`、`{{value:claim-id}}` 槽位，由 Go 计算值填充；记录声明的目标语言必须在每条表述里存在，`meaning.value.unitLabels` 按语言本地化单位 |
-| `graphics[]` | 本章的编辑图形：`plot`（声明式 mark、刻度、分面小多图、参考线、标注，以及显式的 `unreported` 虚线区间）、`diagram`（只声明节点、关系与分组——宿主零坐标）、`annotated_image`（在原图上叠加编号且绑定主张的热点）、`metric_tables`（保留单位与对照层的多列指标表） |
+| `graphics[]` | 本章的编辑图形：`plot`（声明式 mark、刻度、分面小多图、参考线、标注，以及显式的 `unreported` 虚线区间）、`diagram`（只声明节点、关系与分组——宿主零坐标）、`annotated_image`（在原图上叠加编号且绑定主张的热点）、`metric_tables`（保留单位与对照层的多列指标表）、`art`（经净化的、作用域受限的自定义 SVG 片段，其中的事实文本必须绑定主张） |
+| `signals[]` | 本章的声明式交互：`highlight` · `select` · `step` · `predict` · `sort`/`filter` · `toggle-voice` · `scenario`/`probe`；只引用现存 claim id，编译为 `data-*` 属性与一份惰性 JSON 载荷 |
 | `reviews[]` | 审阅人、结论，以及结论所依赖的语义摘要与呈现摘要 |
 
 ```bash
@@ -239,6 +240,22 @@ deepread review revise   <doc.md> --patch-file <file|-> [--lang <bcp47>] [--msg-
 - **图由本仓库布局。** 确定性分层布局（环检测、拓扑分层、重心法减少交叉、按测量放置节点与关系标签、独立反馈车道保留每条环边）——EPL-2.0 的 `elk-go` 移植被明确拒绝。声明了流量的 `flow` 图必须守恒（`FLOW_NOT_CONSERVED`）。
 - **一份记录，两种输出。** 富 HTML 渲染测量后的图形、忠实指标表、本地化标注图例与其旁的强制限定；v3 侧车编译成 100% 目录兼容的回退（多列表格或原图），`Mark Go Go` 兼容性不变，`--compat-upstream` 导出仍保持纯 v3 面。
 - **`deepread verify` 会从 HTML 本身重新测量每张 `<svg>` 图形**（`figure-geometry`），被篡改或手改过的页面会以同样的代码被拒绝发布。
+
+### 声明式交互、按视图拆分的孤岛与受限自绘原语 Art
+
+`signals[]` 让已审阅章节里绑定主张的标记变成阅读交互，而**不需要一行 Agent 撰写的 JavaScript**。Go 把每个信号编译成 `data-*` 属性加一份惰性的 `<script type="application/json">` 载荷，由唯一常量运行时（仍以精确 SHA-256 `script-src` CSP 哈希锁定）读取。`--no-js` 下不输出任何 `<script>` 元素，每一帧都留在阅读顺序里。
+
+- `highlight`：同一个键把同一测量在多个视图之间交叉高亮（图上的标记、层级图版、步骤帧），悬停、聚焦或点击触发，`Escape` 或再次点击清除。
+- `select`：任何绑定主张的图形标记都能打开定位到标记的证据抽屉，显示精确的本地化原文摘录（译文段、原文措辞或双语），一个真正的「跳转到原文」链接指向当前语言下可见的段落，以及「回到标记」按钮把焦点还给触发它的标记。
+- `step`：`steps` 容器可随滚动通过 `IntersectionObserver` 推进，也可用键盘上一步/下一步控件推进；`aria-current="step"` 标记当前层级，关闭脚本时每一帧仍完整可读。
+- `predict`：先猜后揭晓。若所绑定的来源没有记录答案，编译期直接拒绝（`PREDICT_MISSING_ANSWER`，退出码 `3`）；关闭脚本时答案收在原生 `<details>` 折叠项后。
+- `sort` / `filter`：确定性的客户端排序与筛选，**只**对声明了 `sortable: true` 且各行共用同一单位、观测期、地理层级与定义的表格开放；其余一律 `INCOMPARABLE_SORT_FORBIDDEN`（退出码 `3`）。
+- `toggle-voice`：筛选本章的编辑声音或直接引语；状态写在 data 属性上，因此切换语言后仍然保留，关闭脚本时所有声音都可见。
+- `scenario` / `probe`：在原文明确报告的两种口径之间切换（`47% + 2 个百分点 = 49%` 与相对口径 `48.06%`），并在离散的报告点之间逐点探测。原文没有报告的点显示「原文未报告」／`Unreported in source`；任何需要插值的探测或口径都报 `PROBE_NOT_REPORTED` / `SIGNAL_SCENARIO_INTERPOLATES`。
+
+响应式 `Source` 孤岛按视图拆分：维度按其真正影响的子区域与动作分组，因此同一个 `Source` 内两个互相独立的响应式视图不会再互相乘到 64 种状态上限之外；若单个视图仍然超限，则降级为静态且完全可读的渲染并给出 `REACTIVE_STATE_EXPLOSION` 警告。
+
+`art` 是唯一的自绘图形原语，门禁很硬。宿主撰写惰性 SVG 片段加 CSS 规则，Go 把规则严格限定在图形容器内（`#<fig-id> ...`），按需生成由 Go 计算的装饰对齐网格，并复用与其他图形相同的几何检查器测量 `<text>` 位置。其余一律在编译期拒绝：除同文档片段外的 `url(...)`、`@import`、`<image>`/`xlink:href`/`<use>`、`<script>`、`<style>`、`<foreignObject>`、`on*` 事件属性、`style=""`、`javascript:` 与 `expression()`（`ART_UNSAFE_SVG`、`ART_UNSAFE_CSS`），以及任何带数字却没有绑定现存主张的事实文本（`ART_UNBOUND_FACT`），或溢出／等效字号低于 12px 的文本（`SVG_TEXT_OVERFLOW`、`SVG_FONT_TOO_SMALL`）。`Art` 编译成合法的 v3 回退（其绑定事实的忠实表格）；`--disable-art` 保留该 v3 回退而不呈现自绘图，因此若盲评认为它相对 `Plot`/`Diagram` 没有带来审阅增益，运营方可以干净地关掉这个原语。
 
 `EXPRESSION_LANG_MISSING` 拦住静默语言回退：当 `zh-CN` 已被声明（或就是请求的正式目标语言）时，每条表述——主张、限定、计算、假设、关系、标题与图注——都必须带该语言。`EXPRESSION_VALUE_MISMATCH` 拦住数字漂移：量化主张的表述若手写数字（没有 `{{value:}}`/`{{calc:}}` 槽位），必须与审阅值一致。
 
@@ -333,6 +350,6 @@ python3 scripts/verify_browser.py --self-check --require-browser    # 仅跑正/
 
 `make browser` 会对合成书跑完整的宽度 × 语言 × 脚本矩阵；它是可选任务，从不属于 `make check`。
 
-该脚本仅用 Python 标准库，通过 Chrome DevTools Protocol 驱动本机 Headless Chrome，在 360/390/768/1440px × 中文/EN/双语 × `--no-js` 下测量：溢出与裁切；把每个 SVG 标签放进同一屏幕坐标系检出裁切与真实重叠；逐一检查可见文本节点是否小于 12px；按 alpha 与祖先 `opacity` 合成后计算 WCAG AA 对比度；触控目标（含独立的列表链接）；重复 DOM ID；只通过当前可见章节自己的控件逐步切换章节；以冷启动 `#cXX` 深链 + 刷新 + 浏览器前进/后退验证定位；对每个键盘焦点停靠点比较聚焦前/后的样式；用 `print` 媒体仿真检查指标图；并把任何非 `file:`／`data:` 请求判为失败。语言只在真实可见控件上切换，文档没有提供的模式记为「未测量」而不是「通过」；`--no-js` 下直接测量未经改写的静态 DOM。`--self-check` 还会跑一个已知良好的三章对照（必须以 `--strict` 通过且 0 findings）与一个已知不良对照（所有植入缺陷都必须被报出）。未安装 Chrome 时明确提示跳过并以 `0` 退出，带 `--require-browser` 时以 `2` 退出。
+该脚本仅用 Python 标准库，通过 Chrome DevTools Protocol 驱动本机 Headless Chrome，在 360/390/768/1440px × 中文/EN/双语 × `--no-js` 下测量：溢出与裁切；把每个 SVG 标签放进同一屏幕坐标系检出裁切与真实重叠；逐一检查可见文本节点是否小于 12px；按 alpha 与祖先 `opacity` 合成后计算 WCAG AA 对比度；触控目标（含独立的列表链接）；重复 DOM ID；只通过当前可见章节自己的控件逐步切换章节；以冷启动 `#cXX` 深链 + 刷新 + 浏览器前进/后退验证定位；对每个键盘焦点停靠点比较聚焦前/后的样式；用 `print` 媒体仿真检查指标图；并把任何非 `file:`／`data:` 请求判为失败。语言只在真实可见控件上切换，文档没有提供的模式记为「未测量」而不是「通过」；`--no-js` 下直接测量未经改写的静态 DOM。`--signals` 还会在同一 Chrome 中验证声明式交互契约（唯一可执行脚本加惰性载荷、带「跳转到原文」与「回到标记」的证据抽屉、步骤阶梯、口径/探测切换、确定性排序、声音筛选，以及切换语言后状态保留）。`--self-check` 还会跑一个已知良好的三章对照（必须以 `--strict` 通过且 0 findings）与一个已知不良对照（所有植入缺陷都必须被报出）。未安装 Chrome 时明确提示跳过并以 `0` 退出，带 `--require-browser` 时以 `2` 退出。
 
 维护者工程红线见 [AGENTS.md](AGENTS.md)，完整宿主 Agent 协议与退出码（`0`–`5`）见 [SKILL.md](SKILL.md)，双面 GenUI 与翻译层决策见 [ADR 0007](docs/adr/0007-dual-face-genui-and-translation-layer.zh-CN.md)，审读记录、编辑设计层与确定性编译器架构见 [ADR 0008](docs/adr/0008-reviewed-reading-and-editorial-studio.zh-CN.md)，上游 `Mark Go Go`（`f203c83`）归属说明见 [UPSTREAM.md](UPSTREAM.md)。

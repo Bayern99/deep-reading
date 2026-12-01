@@ -70,6 +70,7 @@ var FinalOutputChecks = []string{
 	"review-visible-qualification",
 	"provenance-integrity",
 	"figure-geometry",
+	"declarative-signal-integrity",
 }
 
 // VerifyIssue is one structured final-output diagnostic.
@@ -694,6 +695,7 @@ func verifyRendered(rendered []byte, scope verifyScope) (VerifyReport, error) {
 func evaluateRendered(scan *htmlScan, rendered []byte, scope verifyScope) (VerifyReport, error) {
 	issues := append([]VerifyIssue(nil), scan.issues...)
 	issues = append(issues, figureGeometryIssues(rendered)...)
+	issues = append(issues, signalIntegrityIssues(rendered)...)
 	if scope.provenance != nil {
 		actual := bundle.SHA256Hex(rendered)
 		if recorded := strings.TrimSpace(scope.provenance.HTMLSHA256); recorded != "" && recorded != actual {

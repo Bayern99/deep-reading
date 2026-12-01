@@ -1519,6 +1519,187 @@ def describe(results: list[RunResult]) -> str:
     return ", ".join(lines) if lines else "no findings"
 
 
+
+def verify_signal_integration(cdp: CDP, uri: str) -> list[dict[str, Any]]:
+    """Exercise the #38 declarative signal contract in the same Chrome.
+
+    The Go suites prove the compiled markup; this pass proves the constant
+    runtime: one executable script (the inert payload never runs), the evidence
+    drawer with a real jump and focus return, the step ladder, the sticky
+    scenario/probe frames, the deterministic sort, the voice filter, and
+    state survival across a language switch.
+    """
+    findings: list[dict[str, Any]] = []
+
+    def check(name: str, condition: Any, detail: Any = None) -> None:
+        if not condition:
+            findings.append({"signals": name, "observed": detail})
+
+    cdp.call("Emulation.setScriptExecutionDisabled", {"value": False})
+    cdp.call("Emulation.setDeviceMetricsOverride", {
+        "width": 768, "height": VIEWPORT_HEIGHT, "deviceScaleFactor": 1, "mobile": False,
+    })
+    cdp.navigate(uri)
+    if not cdp.evaluate("document.querySelectorAll('script').length"):
+        return findings  # a --no-js export legitimately carries no script at all
+    state = cdp.evaluate(r"""
+(() => {
+  const scripts = Array.from(document.querySelectorAll('script'));
+  const executable = scripts.filter((node) => (node.getAttribute('type') || 'text/javascript') !== 'application/json');
+  const inert = scripts.filter((node) => node.getAttribute('type') === 'application/json' && node.hasAttribute('data-dr-signals'));
+  const csp = (document.querySelector('meta[http-equiv="Content-Security-Policy"]') || {}).content || '';
+  return {
+    executable: executable.length,
+    inert: inert.length,
+    inertParses: inert.every((node) => { try { return !!JSON.parse(node.textContent || '{}').signals; } catch (error) { return false; } }),
+    runtimeRan: document.documentElement.classList.contains('dr-js'),
+    cspPinsScript: /script-src 'sha256-[A-Za-z0-9+\/=]+'/.test(csp),
+    payloadText: inert.length ? (inert[0].textContent || '').slice(0, 1) : '',
+  };
+})()
+""") or {}
+    check("one executable script", state.get("executable") == 1, state)
+    check("inert payload parses", state.get("inert") == 1 and state.get("inertParses"), state)
+    check("inert payload is JSON data", state.get("payloadText") == "{", state)
+    check("CSP pins the runtime hash", state.get("cspPinsScript"), state)
+    check("constant runtime executed", state.get("runtimeRan"), state)
+
+    # Make the GenUI face visible if the export opens on prose.
+    cdp.evaluate("(() => { const button = document.querySelector('[data-face-target=\"genui\"]'); if (button) button.click(); })()")
+    cdp.evaluate("(() => { const marks = Array.from(document.querySelectorAll('[data-evidence-target][tabindex=\"0\"]')); const mark = marks.find((node) => node.getBoundingClientRect().width > 0); if (mark) { window.__drMark = mark; mark.focus(); } })()")
+    opened = cdp.evaluate(r"""
+(() => {
+  const mark = window.__drMark;
+  if (!mark) return { missing: true };
+  mark.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', bubbles: true, cancelable: true}));
+  const drawer = document.querySelector('[data-evidence-drawer]');
+  return {
+    claim: mark.getAttribute('data-claim-id'),
+    drawerOpen: drawer ? !drawer.hidden : false,
+    excerpt: drawer ? (drawer.querySelector('[data-evidence-excerpt]').textContent || '').trim() : '',
+    excerptMatches: drawer ? (drawer.querySelector('[data-evidence-excerpt]').textContent || '').trim().length > 20 : false,
+    jumpHref: drawer ? drawer.querySelector('[data-evidence-jump]').getAttribute('href') : '',
+  };
+})()
+""") or {}
+    check("Enter opens the evidence drawer", not opened.get("missing") and opened.get("drawerOpen"), opened)
+    check("drawer shows the localized evidence excerpt", opened.get("excerptMatches"), opened)
+    check("jump targets a reading anchor", str(opened.get("jumpHref", "")).startswith("#"), opened)
+
+    jumped = cdp.evaluate(r"""
+(async () => {
+  const drawer = document.querySelector('[data-evidence-drawer]');
+  const link = drawer && drawer.querySelector('[data-evidence-jump]');
+  if (!link) return { missing: true };
+  const before = location.hash;
+  link.click();
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  return { before: before, after: location.hash, face: document.documentElement.getAttribute('data-face') };
+})()
+""") or {}
+    check("jump to source moves the reading face", (not jumped.get("missing")) and jumped.get("after") != jumped.get("before"), jumped)
+    returned = cdp.evaluate(r"""
+(() => {
+  const drawer = document.querySelector('[data-evidence-drawer]');
+  const back = drawer && drawer.querySelector('[data-evidence-return]');
+  if (!back) return { missing: true };
+  back.click();
+  const mark = window.__drMark;
+  return { focused: document.activeElement === mark, closed: drawer.hidden };
+})()
+""") or {}
+    check("return to mark restores focus", returned.get("focused") and returned.get("closed"), returned)
+
+    cdp.evaluate("(() => { const button = document.querySelector('[data-face-target=\"genui\"]'); if (button) button.click(); })()")
+    step = cdp.evaluate(r"""
+(() => {
+  const panel = document.querySelector('[data-signal-step]');
+  if (!panel) return { missing: true };
+  const frames = Array.from(panel.querySelectorAll('[data-step-frame]'));
+  const activeOf = () => frames.findIndex((frame) => frame.getAttribute('aria-current') === 'step');
+  const before = activeOf();
+  panel.querySelector('[data-step-move="1"]').click();
+  const after = activeOf();
+  return {
+    frames: frames.length,
+    before: before,
+    after: after,
+    expected: Math.min(before + 1, frames.length - 1),
+    status: (panel.querySelector('[data-step-status]') || {}).textContent || '',
+  };
+})()
+""") or {}
+    check("step control advances aria-current", step.get("frames", 0) >= 2 and step.get("before", -1) >= 0 and step.get("after") == step.get("expected"), step)
+    check("step status reports the position", str(step.get("status", "")).startswith(str(int(step.get("after", 0)) + 1)), step)
+
+    scenario = cdp.evaluate(r"""
+(() => {
+  const panel = document.querySelector('[data-signal-scenario]');
+  if (!panel) return { missing: true };
+  const options = Array.from(panel.querySelectorAll('[data-scenario-option]'));
+  options[1].click();
+  const frames = Array.from(panel.querySelectorAll('[data-scenario-frame]'));
+  return { active: frames.map((frame) => frame.getAttribute('data-scenario-active')), value: (frames[1].textContent || '').trim().slice(0, 12) };
+})()
+""") or {}
+    check("scenario switches the exact reported variant", scenario.get("active") == ["false", "true"] and "48.06" in str(scenario.get("value")), scenario)
+
+    probe = cdp.evaluate(r"""
+(() => {
+  const panel = document.querySelector('[data-signal-probe]');
+  if (!panel) return { missing: true };
+  const frames = Array.from(panel.querySelectorAll('[data-probe-frame]'));
+  const buttons = Array.from(panel.querySelectorAll('[data-probe-target]'));
+  buttons[2].click();
+  const text = (frames[2].textContent || '').trim();
+  return { active: frames.map((frame) => frame.getAttribute('data-probe-active')), unreported: /未报告|Unreported/.test(text), text: text.slice(0, 24) };
+})()
+""") or {}
+    check("probe snaps to the reported / unreported stop", probe.get("active") == ["false", "false", "true"] and probe.get("unreported"), probe)
+
+    sorting = cdp.evaluate(r"""
+(() => {
+  const table = document.querySelector('[data-signal-sort]');
+  if (!table) return { missing: true };
+  const head = table.querySelector('th[data-sort-key="1"]');
+  const first = () => (table.tBodies[0].rows[0].cells[0].textContent || '').trim();
+  const before = first();
+  head.click();
+  return { before: before, after: first(), ariaSort: head.getAttribute('aria-sort') };
+})()
+""") or {}
+    check("sortable header sorts deterministically", (not sorting.get("missing")) and sorting.get("ariaSort") == "ascending" and sorting.get("before") != sorting.get("after"), sorting)
+
+    voices = cdp.evaluate(r"""
+(() => {
+  const panel = document.querySelector('[data-signal-voice]');
+  if (!panel) return { missing: true };
+  const button = panel.querySelector('[data-voice-target="v-worker"]');
+  button.click();
+  const items = Array.from(panel.querySelectorAll('[data-voice-item]'));
+  const visible = items.filter((item) => getComputedStyle(item).display !== 'none').map((item) => item.getAttribute('data-voice-item'));
+  return { filter: panel.getAttribute('data-voice-filter'), pressed: button.getAttribute('aria-pressed'), visible: visible };
+})()
+""") or {}
+    check("voice filter focuses one voice", voices.get("filter") == "v-worker" and voices.get("pressed") == "true" and voices.get("visible") == ["v-worker"], voices)
+
+    switched = cdp.evaluate(r"""
+(() => {
+  const target = document.querySelector('[data-language="original"]');
+  if (!target) return { missing: true };
+  target.click();
+  const panel = document.querySelector('[data-signal-voice]');
+  const drawer = document.querySelector('[data-evidence-drawer]');
+  return {
+    filter: panel ? panel.getAttribute('data-voice-filter') : '',
+    lang: document.documentElement.getAttribute('data-lang-mode'),
+    drawerText: drawer && !drawer.hidden ? (drawer.querySelector('[data-evidence-excerpt]').textContent || '').trim().slice(0, 32) : '',
+  };
+})()
+""") or {}
+    check("language switch preserves the voice state", switched.get("filter") == "v-worker" and switched.get("lang") == "original", switched)
+    return findings
+
 def run_verification(args: argparse.Namespace) -> int:
     files = [Path(path).expanduser() for path in args.html]
     missing = [str(path) for path in files if not path.is_file()]
@@ -1591,6 +1772,12 @@ def run_verification(args: argparse.Namespace) -> int:
                         status = f"{len(result.findings)} finding(s)" if result.findings else "clean"
                         skipped = f" (not measured: {', '.join(sorted(result.skipped))})" if result.skipped else ""
                         print(f"  {path.name} {width}px {result.mode} js={scripting}: {status}{skipped}", file=sys.stderr)
+            if args.signals:
+                signal_findings = verify_signal_integration(chrome.cdp, path.as_uri())
+                if results:
+                    for finding in signal_findings:
+                        results[0].findings.append(Finding("signals", str(path), widths[0], "translated", "on", finding))
+                print(f"  {path.name} signal contract: {len(signal_findings)} finding(s)", file=sys.stderr)
             if args.wave1_integration:
                 integration_findings = verify_wave1_integration(chrome.cdp, path.as_uri())
                 for detail in integration_findings:
@@ -2000,6 +2187,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--chrome", default="", help="explicit Chrome/Chromium binary")
     parser.add_argument("--require-browser", action="store_true", help="exit 2 instead of skipping when no Chrome is installed")
     parser.add_argument("--wave1-integration", action="store_true", help="verify the confirmed synthetic EPUB's mixed read-only/GenUI/lightbox contract")
+    parser.add_argument("--signals", action="store_true", help="verify the declarative signal contract (drawer, step, scenario, probe, sort, voice) in real Chrome")
     parser.add_argument("--self-check", action="store_true", help="validate harness internals; runs real Chrome controls when a browser is available")
     args = parser.parse_args(argv)
     if args.self_check:

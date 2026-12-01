@@ -96,6 +96,11 @@ type ExportOptions struct {
 	// the relaxed scope is recorded in run provenance and such an export is
 	// never presented as a reviewed delivery.
 	CompatUpstream bool
+	// DisableArt opts out of the sanitized scoped Art graphic primitive (#38).
+	// An Art figure then keeps its pure v3 compiled fallback instead of the rich
+	// custom figure, so an operator can remove the primitive from a delivery
+	// cleanly if blind evaluation finds it adds no review gain over Plot/Diagram.
+	DisableArt bool
 }
 
 // ChapterExportInfo summarizes one exported book chapter.

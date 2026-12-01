@@ -673,6 +673,43 @@ table, legend, and `requires[]` qualifications beside it, while `review compile`
 compatible v3 fallback (multi-column table or original image). `deepread verify` re-measures every
 delivered `<svg>` figure (`figure-geometry`), and `--compat-upstream` keeps the pure v3 face.
 
+### Declarative interaction signals (`signals[]`)
+
+`signals[]` declares reading interactions on claim-bound content. Declare intent and live claim ids
+only; Go compiles each signal into `data-*` attributes plus one inert `<script type="application/json">`
+payload, and the one constant runtime (`runtime.go`, SHA-256 `script-src` CSP hash) reads them. With
+`--no-js` the export carries **zero** `<script>` elements and every frame stays in reading order.
+
+| Kind | Compiles to | Compile-time gate |
+| --- | --- | --- |
+| `highlight` | `data-signal-highlight="<key>"` on every claim-bound mark and step frame sharing the key | `SIGNAL_HIGHLIGHT_KEY_INVALID`, `SIGNAL_HIGHLIGHT_EMPTY` |
+| `select` | `data-signal-select` + `data-claim-id` + `data-evidence-target` on plot/diagram/art marks, plus an anchored drawer with `Jump to source` and `Return to mark` | `SIGNAL_SELECT_NO_EVIDENCE` (the claim must carry a live evidence block) |
+| `step` | `data-signal-step` on the `steps` layout container, prev/next controls, `aria-current="step"` frames, `IntersectionObserver` scrolling | `SIGNAL_STEP_TARGET`, `SIGNAL_STEP_INCOMPLETE` |
+| `predict` | choice buttons, a reveal button, and a native `<details>` fallback that shows the recorded answer | `PREDICT_MISSING_ANSWER` (answer + answerEvidence are mandatory) |
+| `sort` / `filter` | deterministic client-side ordering/filtering on `th[data-sort-key]` and `[data-signal-filter-input]` | `INCOMPARABLE_SORT_FORBIDDEN` unless the table is `sortable: true` and every row shares one unit/period/geographyLevel/definition; `SIGNAL_SORT_COLUMN_UNKNOWN` |
+| `toggle-voice` | `data-signal-voice` with per-voice quote cards; the filter state lives in a data attribute so it survives a language switch | `SIGNAL_VOICE_INCOMPLETE`, `SIGNAL_LABEL_UNRESOLVED` |
+| `scenario` / `probe` | exact reported variants and discrete stops; a gap renders `原文未报告` / `Unreported in source` | `SIGNAL_SCENARIO_INTERPOLATES`, `PROBE_NOT_REPORTED`, `SIGNAL_PROBE_MARKED_UNREPORTED` |
+
+Labels are expression ids (preferred) or literal wording; `SIGNAL_LABEL_UNRESOLVED` rejects a value that
+resolves to neither. Signals enter the semantic digest, so changing a recorded answer invalidates the
+review like any other fact. Reactive `Source` islands are split **per view**: dimensions are grouped by
+the child regions and actions they affect, so two independent views inside one `Source` never multiply
+past the 64-combination cap; only a single view that still exceeds it degrades to static
+(`REACTIVE_STATE_EXPLOSION`).
+
+### Custom graphic primitive `art` (gated, sanitized)
+
+`graphics[]` also accepts `kind: "art"`: an authored inert SVG fragment (`body`), CSS rules Go scopes to
+the figure container (`#<fig-id> ...`), an optional decorative `grid`, and `textBindings[]`. Every text
+run containing a number must bind a live claim (`data-claim` on the element or an entry in
+`textBindings`), otherwise `ART_UNBOUND_FACT`. The sanitizer rejects — with exit `3` — any `url(...)`
+beyond a same-document `#fragment`, `@import`, `<image>`/`xlink:href`/`<use>`/`<foreignObject>`,
+`<script>`, `<style>`, `on*` handler, `style=""` attribute, `javascript:`/`expression()`, and namespaced
+references (`ART_UNSAFE_SVG`, `ART_UNSAFE_CSS`). Text is measured by the same geometry checker as every
+other figure (`SVG_TEXT_OVERFLOW`, `SVG_FONT_TOO_SMALL`). Art compiles into a valid v3 fallback (a
+faithful table of its bound facts) and into the rich figure; `deepread export --disable-art` keeps the v3
+fallback instead, so the primitive can be dropped cleanly if it adds no review gain over Plot/Diagram.
+
 #### Partial revision and atomic generation publish
 
 `review revise` is the correction path for an already reviewed chapter. The patch is a JSON object

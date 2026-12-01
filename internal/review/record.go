@@ -118,7 +118,12 @@ type Record struct {
 	// AnnotatedImage, and faithful metric tables. They reference claims only; the
 	// compiler decides every coordinate and label position (ADR 0008 §1).
 	Graphics []Graphic `json:"graphics,omitempty"`
-	Reviews  []Review  `json:"reviews"`
+	// Signals declares the chapter's declarative interactions (highlight,
+	// select, step, predict, sort/filter, voice, scenario/probe). They reference
+	// live claims only and compile into data attributes plus an inert JSON
+	// payload for the one constant runtime (ADR 0008 S5; #38).
+	Signals []Signal `json:"signals,omitempty"`
+	Reviews []Review `json:"reviews"`
 	// VisualReviews records the presentation-only review loop. A visual verdict
 	// approves a chapter look, not a fact: it carries the presentation digest it
 	// observed and never touches the semantic digest.
@@ -371,7 +376,12 @@ func Save(docPath string, record Record) error {
 // recordFieldOrder is the stable top-level field order of review-record.json.
 var recordFieldOrder = []string{
 	"schemaVersion", "chapterId", "langs", "evidence", "claims", "path",
-	"relations", "calculations", "media", "expressions", "reviews", "generation",
+	"relations", "calculations", "media", "expressions",
+	// Declared typed surfaces. Listing them keeps Save authoritative: an
+	// undeclared key would be restored from the previous file, so a mutated
+	// graphic, layout, visual review, or signal would silently vanish on save.
+	"graphics", "signals", "layout", "visualReviews",
+	"reviews", "generation",
 }
 
 // recordCollections names the arrays whose entry objects are merged by id.
@@ -728,6 +738,102 @@ func Label(lang, kind string) string {
 			return "原文未報告"
 		}
 		return "Unreported in source"
+	case "jump":
+		if zh {
+			return "跳转到原文"
+		}
+		if ja {
+			return "原文へ移動"
+		}
+		return "Jump to source"
+	case "return":
+		if zh {
+			return "回到标记"
+		}
+		if ja {
+			return "マークへ戻る"
+		}
+		return "Return to mark"
+	case "close":
+		if zh {
+			return "关闭"
+		}
+		if ja {
+			return "閉じる"
+		}
+		return "Close"
+	case "predict":
+		if zh {
+			return "先猜后揭晓"
+		}
+		if ja {
+			return "予想してから開示"
+		}
+		return "Predict, then reveal"
+	case "reveal":
+		if zh {
+			return "揭晓原文答案"
+		}
+		if ja {
+			return "原文の答えを開示"
+		}
+		return "Reveal the recorded answer"
+	case "source-answer":
+		if zh {
+			return "原文记录的答案"
+		}
+		if ja {
+			return "原文が記録した答え"
+		}
+		return "The answer the source records"
+	case "step":
+		if zh {
+			return "分步阅读"
+		}
+		if ja {
+			return "段階的な読み"
+		}
+		return "Step by step"
+	case "sort":
+		if zh {
+			return "按此列排序"
+		}
+		if ja {
+			return "この列で並べ替え"
+		}
+		return "Sort by this column"
+	case "filter":
+		if zh {
+			return "筛选行"
+		}
+		if ja {
+			return "行を絞り込む"
+		}
+		return "Filter rows"
+	case "all-voices":
+		if zh {
+			return "全部声音"
+		}
+		if ja {
+			return "すべての声"
+		}
+		return "All voices"
+	case "scenario":
+		if zh {
+			return "口径切换"
+		}
+		if ja {
+			return "前提の切り替え"
+		}
+		return "Switch the recorded assumption"
+	case "probe":
+		if zh {
+			return "逐点探测"
+		}
+		if ja {
+			return "点ごとの確認"
+		}
+		return "Probe the reported points"
 	case "unit":
 		if zh {
 			return "单位"

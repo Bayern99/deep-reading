@@ -18,6 +18,10 @@ type TableSpec struct {
 	Columns         []ColumnSpec `json:"columns"`
 	Rows            []TableRow   `json:"rows"`
 	ComparisonLabel string       `json:"comparisonLabel"`
+	// Sortable marks a verified table whose rows are measured on one axis, so
+	// the reader may sort or filter it deterministically (ADR 0008 S5; #38). A
+	// table that mixes axes never sets it.
+	Sortable bool `json:"sortable,omitempty"`
 }
 
 // ColumnSpec is one table column.
@@ -55,7 +59,11 @@ func (t TableSpec) RenderHTML() string {
 		return ""
 	}
 	var out strings.Builder
-	out.WriteString(`<div class="dr-fig-table-wrap"><table class="dr-fig-table dr-metric-table" data-dr-table="` + html.EscapeString(t.ID) + `">`)
+	out.WriteString(`<div class="dr-fig-table-wrap"><table class="dr-fig-table dr-metric-table" data-dr-table="` + html.EscapeString(t.ID) + `"`)
+	if t.Sortable {
+		out.WriteString(` data-dr-sortable="true"`)
+	}
+	out.WriteString(`>`)
 	if title := strings.TrimSpace(t.Title); title != "" {
 		out.WriteString(`<caption>` + html.EscapeString(title) + `</caption>`)
 	}
@@ -65,12 +73,16 @@ func (t TableSpec) RenderHTML() string {
 		out.WriteString(`<tr class="dr-fig-table-group"><th scope="col" colspan="` + itoa(len(t.Columns)) + `">` + html.EscapeString(firstNonEmpty(t.ComparisonLabel, "Comparison")) + `</th></tr>`)
 	}
 	out.WriteString(`<tr>`)
-	for _, column := range t.Columns {
+	for index, column := range t.Columns {
 		label := column.Label
 		if comparison && strings.TrimSpace(column.Comparison) != "" {
 			label = label + " · " + column.Comparison
 		}
-		out.WriteString(`<th scope="col">` + html.EscapeString(label) + `</th>`)
+		out.WriteString(`<th scope="col"`)
+		if t.Sortable {
+			out.WriteString(` data-sort-key="` + itoa(index) + `"`)
+		}
+		out.WriteString(`>` + html.EscapeString(label) + `</th>`)
 	}
 	out.WriteString(`</tr></thead><tbody>`)
 	for _, row := range t.Rows {

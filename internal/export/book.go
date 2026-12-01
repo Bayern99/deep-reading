@@ -1438,6 +1438,14 @@ func renderChapterGenUI(chapter *exportChapter, opts ExportOptions) (string, int
 	}
 	if len(chapter.layoutBlocks()) > 0 {
 		rendered, err := renderChapterLayout(chapter, renderer, moduleByStatement, opts, &islands, &warnings, &popoverSeq)
+		if err != nil {
+			return rendered, islands, warnings, err
+		}
+		rendered, err = applyReviewedFigures(chapter, rendered, opts)
+		if err != nil {
+			return rendered, islands, warnings, err
+		}
+		rendered, err = applyChapterSignals(chapter, rendered, opts)
 		return rendered, islands, warnings, err
 	}
 	rendered, err := renderer.renderNode(chapter.root, false)
@@ -1445,6 +1453,10 @@ func renderChapterGenUI(chapter *exportChapter, opts ExportOptions) (string, int
 		return rendered, islands, warnings, err
 	}
 	rendered, err = applyReviewedFigures(chapter, rendered, opts)
+	if err != nil {
+		return rendered, islands, warnings, err
+	}
+	rendered, err = applyChapterSignals(chapter, rendered, opts)
 	return rendered, islands, warnings, err
 }
 
@@ -1729,6 +1741,10 @@ func renderChapterInline(chapter *exportChapter, opts ExportOptions, hybrid bool
 	}
 	out.WriteString(`</div>`)
 	rendered, err := applyReviewedFigures(chapter, out.String(), opts)
+	if err != nil {
+		return "", 0, nil, err
+	}
+	rendered, err = applyChapterSignals(chapter, rendered, opts)
 	if err != nil {
 		return "", 0, nil, err
 	}

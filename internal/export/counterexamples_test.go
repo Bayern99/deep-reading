@@ -38,8 +38,10 @@ import (
 
 	"deepread/internal/bundle"
 	"deepread/internal/ingest"
+	"deepread/internal/review"
 	"deepread/internal/testkit"
 	"deepread/internal/view"
+	"deepread/internal/viz"
 )
 
 const (
@@ -1599,6 +1601,125 @@ func counterexamples(t *testing.T, book *synthBook) []testkit.Counterexample {
 				}, nil
 			},
 		},
+		{
+			ID: "CX-38-01", Issue: "#38", Class: "art-sanitization",
+			Trigger:  "author a custom Art figure whose shape carries an inline event handler",
+			Expected: "the compile-time sanitizer rejects authored code instead of shipping an event attribute",
+			Run: func() (testkit.Outcome, error) {
+				art := viz.Art{ID: "art-probe", Title: "Synthetic", Width: 300, Height: 150,
+					Body: `<rect x="8" y="8" width="40" height="24" onclick="alert(1)"/>`}
+				_, diagnostics := viz.CompileArt(art, viz.Bindings{}, viz.Labels{}, viz.CompileOptions{})
+				passing := diagnostics.Has("ART_UNSAFE_SVG")
+				return testkit.Outcome{Reproduced: !passing, Passing: passing,
+					Detail: fmt.Sprintf("codes=%v", diagnostics.Issues)}, nil
+			},
+		},
+		{
+			ID: "CX-38-02", Issue: "#38", Class: "art-sanitization",
+			Trigger:  "author a custom Art figure that prints a number with no claim binding",
+			Expected: "factual Art text without a live claim binding is refused at compile time",
+			Run: func() (testkit.Outcome, error) {
+				art := viz.Art{ID: "art-probe", Title: "Synthetic", Width: 300, Height: 150,
+					Body: `<text x="10" y="40" font-size="14">47 percent</text>`}
+				_, diagnostics := viz.CompileArt(art, viz.Bindings{}, viz.Labels{}, viz.CompileOptions{})
+				passing := diagnostics.Has("ART_UNBOUND_FACT")
+				return testkit.Outcome{Reproduced: !passing, Passing: passing,
+					Detail: fmt.Sprintf("codes=%v", diagnostics.Issues)}, nil
+			},
+		},
+		{
+			ID: "CX-38-03", Issue: "#38", Class: "declarative-signals",
+			Trigger:  "declare a predict-before-reveal interaction whose source records no answer",
+			Expected: "the interaction is refused with PREDICT_MISSING_ANSWER instead of inventing a reveal",
+			Run: func() (testkit.Outcome, error) {
+				fixture, err := testkit.BuildSignalChapter(t.TempDir())
+				if err != nil {
+					return testkit.Outcome{}, err
+				}
+				mutated := fixture.Record
+				mutated.Signals = append([]review.Signal(nil), fixture.Record.Signals...)
+				for index := range mutated.Signals {
+					if mutated.Signals[index].ID == "pd-risk" {
+						mutated.Signals[index].Answer = ""
+						mutated.Signals[index].AnswerEvidence = ""
+					}
+				}
+				docBytes, err := os.ReadFile(fixture.DocPath)
+				if err != nil {
+					return testkit.Outcome{}, err
+				}
+				_, err = review.Validate(mutated, review.ValidateOptions{Input: review.Input{
+					DocBytes: docBytes, Manifest: fixture.Manifest, Blocks: fixture.Blocks, ChapterDir: filepath.Dir(fixture.DocPath),
+				}})
+				passing := err != nil && strings.Contains(err.Error(), "PREDICT_MISSING_ANSWER")
+				return testkit.Outcome{Reproduced: !passing, Passing: passing,
+					Detail: fmt.Sprintf("validation error=%v", err)}, nil
+			},
+		},
+		{
+			ID: "CX-38-04", Issue: "#38", Class: "declarative-signals",
+			Trigger:  "enable sorting on a metric table whose rows mix period, geography level, and definition",
+			Expected: "the incomparable-axis table may never be sorted; the gate reports INCOMPARABLE_SORT_FORBIDDEN",
+			Run: func() (testkit.Outcome, error) {
+				fixture, err := testkit.BuildSignalChapter(t.TempDir())
+				if err != nil {
+					return testkit.Outcome{}, err
+				}
+				mutated := fixture.Record
+				mutated.Signals = append([]review.Signal(nil), fixture.Record.Signals...)
+				for index := range mutated.Signals {
+					if mutated.Signals[index].ID == "srt-regions" {
+						mutated.Signals[index].Target = "t-incomparable"
+					}
+				}
+				docBytes, err := os.ReadFile(fixture.DocPath)
+				if err != nil {
+					return testkit.Outcome{}, err
+				}
+				_, err = review.Validate(mutated, review.ValidateOptions{Input: review.Input{
+					DocBytes: docBytes, Manifest: fixture.Manifest, Blocks: fixture.Blocks, ChapterDir: filepath.Dir(fixture.DocPath),
+				}})
+				passing := err != nil && strings.Contains(err.Error(), "INCOMPARABLE_SORT_FORBIDDEN")
+				return testkit.Outcome{Reproduced: !passing, Passing: passing,
+					Detail: fmt.Sprintf("validation error=%v", err)}, nil
+			},
+		},
+		{
+			ID: "CX-38-05", Issue: "#38", Class: "reactive-islands",
+			Trigger:  "render one Source with two independent two-state controls in sibling columns",
+			Expected: "the state space splits per view, so neither view can multiply the other past the 64-state cap",
+			Run: func() (testkit.Outcome, error) {
+				dir := t.TempDir()
+				doc := filepath.Join(dir, "article.md")
+				if err := os.WriteFile(doc, []byte("# Report\n\n## Split\n\nProse.\n"), 0o644); err != nil {
+					return testkit.Outcome{}, err
+				}
+				if err := bundle.SaveManifest(doc, bundle.Manifest{BundleID: "AA", Profile: bundle.ProfileCanvas}); err != nil {
+					return testkit.Outcome{}, err
+				}
+				statements := strings.Join([]string{
+					"root = Col([mod])",
+					"$x = 0",
+					"$y = 0",
+					`mod = Source(["s1"], [Col([Slider($x, 0, 1, 1), Text($x == 0 ? "alpha off" : "alpha on")]), Col([Slider($y, 0, 1, 1), Text($y == 0 ? "beta off" : "beta on")])])`,
+				}, "\n")
+				writeExportView(t, doc, statements, map[string]view.SourceRef{"s1": {Heading: "Split", Occurrence: 1}})
+				outPath := filepath.Join(dir, "split.html")
+				if _, err := Export(doc, outPath, ExportOptions{}); err != nil {
+					return testkit.Outcome{}, err
+				}
+				payload, err := os.ReadFile(outPath)
+				if err != nil {
+					return testkit.Outcome{}, err
+				}
+				rendered := string(payload)
+				regions := strings.Count(rendered, `data-island-region="`)
+				templates := strings.Count(rendered, `<template data-island="`)
+				passing := regions >= 2 && templates == 4 && strings.Contains(rendered, `data-island-views="2"`)
+				return testkit.Outcome{Reproduced: !passing, Passing: passing,
+					Detail: fmt.Sprintf("island regions=%d, per-view templates=%d", regions, templates)}, nil
+			},
+		},
 	}
 }
 
@@ -1808,6 +1929,11 @@ var expectedPassingIDs = []string{
 	"CX-36-01",
 	"CX-36-02",
 	"CX-80-02",
+	"CX-38-01",
+	"CX-38-02",
+	"CX-38-03",
+	"CX-38-04",
+	"CX-38-05",
 }
 
 func TestCounterexampleRegistry(t *testing.T) {

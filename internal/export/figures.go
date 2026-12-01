@@ -23,6 +23,11 @@ func applyReviewedFigures(chapter *exportChapter, rendered string, opts ExportOp
 		return rendered, nil
 	}
 	for _, graphic := range chapter.review.Record.Graphics {
+		if opts.DisableArt && strings.EqualFold(strings.TrimSpace(graphic.Kind), review.GraphicArt) {
+			// Opt-out: keep the v3 compiled fallback (a faithful table) instead of
+			// presenting the custom figure.
+			continue
+		}
 		statement := review.GraphicModuleName(graphic.ID)
 		anchor := chapter.prefix + "-g-" + safeAnchorToken(statement)
 		open := `<section id="` + anchor + `" class="dr-module">`

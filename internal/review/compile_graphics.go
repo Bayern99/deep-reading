@@ -177,6 +177,11 @@ func graphicClaimIDs(graphic Graphic) []string {
 			add(hotspot.ClaimID)
 		}
 	}
+	if art := graphic.Art; art != nil {
+		for _, binding := range art.TextBindings {
+			add(binding.ClaimID)
+		}
+	}
 	for _, table := range graphic.Tables {
 		for _, row := range table.Rows {
 			add(row.ClaimID)

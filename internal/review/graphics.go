@@ -23,6 +23,10 @@ const (
 	GraphicDiagram        = "diagram"
 	GraphicAnnotatedImage = "annotated_image"
 	GraphicMetricTables   = "metric_tables"
+	// GraphicArt is the sanitized scoped custom graphic primitive (ADR 0008 S6;
+	// #38). It ships only after the inert-subset sanitizer, the claim binding of
+	// every factual text run, and the measured geometry gate all pass.
+	GraphicArt = "art"
 )
 
 // Graphic is one declared editorial graphic of a reviewed chapter.
@@ -40,6 +44,7 @@ type Graphic struct {
 	Plot     *viz.Plot           `json:"plot,omitempty"`
 	Diagram  *viz.Diagram        `json:"diagram,omitempty"`
 	Image    *viz.AnnotatedImage `json:"image,omitempty"`
+	Art      *viz.Art            `json:"art,omitempty"`
 	Tables   []viz.TableSpec     `json:"tables,omitempty"`
 }
 
@@ -198,11 +203,20 @@ func GraphicFigure(record Record, graphic Graphic, lang string, resolveImage fun
 		figure.Body = compiled.Body
 		figure.Strategy = compiled.Strategy
 		figure.Tables = append([]viz.TableSpec{compiled.Table}, graphic.Tables...)
+	case GraphicArt:
+		compiled, diagnostics := viz.CompileArt(*graphic.Art, bindings, labels, viz.CompileOptions{})
+		if !diagnostics.Empty() {
+			return viz.Figure{}, &graphicError{diagnostics: diagnostics}
+		}
+		figure.SVG = compiled.SVG
+		figure.Strategy = compiled.Strategy
+		figure.IntrinsicWidth = compiled.Width
+		figure.Tables = append([]viz.TableSpec{compiled.Table}, graphic.Tables...)
 	case GraphicMetricTables:
 		figure.Tables = append([]viz.TableSpec(nil), graphic.Tables...)
 	default:
 		return viz.Figure{}, newError("GRAPHIC_KIND_UNKNOWN", "graphics/"+graphic.ID,
-			fmt.Sprintf("graphic kind %q is not one of plot, diagram, annotated_image, metric_tables", graphic.Kind),
+			fmt.Sprintf("graphic kind %q is not one of plot, diagram, annotated_image, metric_tables, art", graphic.Kind),
 			"Declare a graphic kind the deterministic compiler understands.")
 	}
 	return figure, nil
@@ -258,6 +272,12 @@ func checkGraphics(record Record, lang string, findings *collector) {
 					"Add the original raster asset, alt text, and numbered callouts.")
 				continue
 			}
+		case GraphicArt:
+			if graphic.Art == nil {
+				findings.add("GRAPHIC_SPEC_MISSING", path, fmt.Sprintf("graphic %q is an art figure but declares no art spec", graphic.ID),
+					"Add the inert SVG body, scoped CSS rules, and the claim binding of every factual text run.")
+				continue
+			}
 		case GraphicMetricTables:
 			if len(graphic.Tables) == 0 {
 				findings.add("GRAPHIC_SPEC_MISSING", path, fmt.Sprintf("graphic %q declares no metric table", graphic.ID),
@@ -266,7 +286,7 @@ func checkGraphics(record Record, lang string, findings *collector) {
 			}
 		default:
 			findings.add("GRAPHIC_KIND_UNKNOWN", path,
-				fmt.Sprintf("graphic kind %q is not one of plot, diagram, annotated_image, metric_tables", graphic.Kind),
+				fmt.Sprintf("graphic kind %q is not one of plot, diagram, annotated_image, metric_tables, art", graphic.Kind),
 				"Declare a graphic kind the deterministic compiler understands.")
 			continue
 		}

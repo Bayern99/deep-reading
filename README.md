@@ -235,7 +235,8 @@ rich reader, so a corrected figure or a reworded caveat updates every face from 
 | `calculations[]` | whitelisted exact `math/big.Rat` operators (`add` · `sub` · `mul` · `div` · `pct_point_add` · `pct_point_sub` · `relative_remaining_reduction` · `ratio` · `pct_change`) with inputs, unit, assumption, precision, and rounding |
 | `media[]` | every original chapter image: role, disposition, target, reason |
 | `expressions[]` | per-id multilingual wording with `{{claim:id}}`, `{{calc:id}}`, and `{{value:claim-id}}` slots resolved from Go-computed values; a declared target language must exist on every expression, and `meaning.value.unitLabels` localizes the unit per language |
-| `graphics[]` | the editorial figures of the chapter: `plot` (declarative marks, scales, facets/small multiples, reference rules, callouts, and explicit `unreported` dashed regions), `diagram` (nodes, edges, and groups only — zero host coordinates), `annotated_image` (numbered claim-bound hotspots on the original raster figure), and `metric_tables` (faithful multi-column tables with a localized comparison layer) |
+| `graphics[]` | the editorial figures of the chapter: `plot` (declarative marks, scales, facets/small multiples, reference rules, callouts, and explicit `unreported` dashed regions), `diagram` (nodes, edges, and groups only — zero host coordinates), `annotated_image` (numbered claim-bound hotspots on the original raster figure), `metric_tables` (faithful multi-column tables with a localized comparison layer), and `art` (a sanitized, scoped custom SVG fragment whose factual text is claim-bound) |
+| `signals[]` | the chapter's declarative interactions: `highlight` · `select` · `step` · `predict` · `sort`/`filter` · `toggle-voice` · `scenario`/`probe`; each references live claim ids only and compiles into `data-*` attributes plus one inert JSON payload |
 | `reviews[]` | reviewer, verdict, and the semantic / presentation digests the verdict depends on |
 
 ```bash
@@ -290,6 +291,52 @@ hand-typed for a routine diagram.
   `Mark Go Go` compatibility is unchanged and a `--compat-upstream` export keeps the pure v3 face.
 - **`deepread verify` re-measures every delivered `<svg>` figure** from the HTML itself
   (`figure-geometry`), so a tampered or hand-edited page fails publication with the same codes.
+
+### Declarative interactions, per-view islands, and the scoped Art primitive
+
+`signals[]` turn a reviewed chapter's claim-bound marks into reading interactions without a single line
+of agent-authored JavaScript. Go compiles each signal into `data-*` attributes plus one inert
+`<script type="application/json">` payload; the one constant runtime (still pinned by its exact SHA-256
+`script-src` CSP hash) reads them. With `--no-js` no `<script>` element is emitted at all and every
+frame stays in the reading order.
+
+- `highlight` — one shared key cross-highlights the same measurement across views (a figure mark, a
+  tier plate, a step frame) on hover, focus, or click; `Escape` or a second click clears it.
+- `select` — any claim-bound graphic mark opens an anchored evidence drawer with the exact localized
+  evidence excerpt (translated block, original wording, or both), a real `Jump to source` link to the
+  paragraph visible in the current language, and `Return to mark`, which restores focus to the mark that
+  opened it.
+- `step` — a `steps` container advances through `IntersectionObserver` while scrolling or through
+  keyboard prev/next controls; `aria-current="step"` marks the active rung and every frame stays
+  readable without scripting.
+- `predict` — guess, then reveal. A predict signal is refused at compile time (`PREDICT_MISSING_ANSWER`,
+  exit `3`) unless the bound source records the answer; with scripting off the answer sits behind a
+  native `<details>` disclosure.
+- `sort` / `filter` — deterministic client-side sorting and filtering, enabled **only** on a table
+  declared `sortable: true` whose rows share one unit, period, geography level, and definition.
+  Anything else is `INCOMPARABLE_SORT_FORBIDDEN` (exit `3`).
+- `toggle-voice` — filter the chapter's editorial voices or direct quotations; the state lives in a data
+  attribute, so it survives a language switch, and every voice stays visible without scripting.
+- `scenario` / `probe` — switch between exact reported assumptions (`47% + 2 pp = 49%` vs relative
+  `48.06%`) and step across discrete reported points. A point the source never reports renders
+  `原文未报告` / `Unreported in source`; a probe or scenario that would interpolate is
+  `PROBE_NOT_REPORTED` / `SIGNAL_SCENARIO_INTERPOLATES`.
+
+Reactive `Source` islands are split per view: dimensions are grouped by the child regions and actions
+they actually affect, so two independent reactive views inside the same `Source` never multiply each
+other past the 64-combination cap. A single view that still exceeds the cap degrades to a static,
+completely readable render with a `REACTIVE_STATE_EXPLOSION` warning.
+
+`art` is the one custom graphic primitive, and it is gated hard. A host authors an inert SVG fragment
+plus CSS rules that Go scopes to the figure container (`#<fig-id> ...`), a decorative alignment grid
+computed in Go, and Go-measured `<text>` placement through the same geometry checker as every other
+figure. Anything else is rejected at compile time: `url(...)` beyond a same-document fragment,
+`@import`, `<image>`/`xlink:href`/`<use>`, `<script>`, `<style>`, `<foreignObject>`, `on*` handlers,
+`style=""`, `javascript:` and `expression()` (`ART_UNSAFE_SVG`, `ART_UNSAFE_CSS`), plus any factual text
+run with a number and no live claim binding (`ART_UNBOUND_FACT`) or overflowing / sub-12px type
+(`SVG_TEXT_OVERFLOW`, `SVG_FONT_TOO_SMALL`). `Art` compiles into a valid v3 fallback (a faithful table of
+its bound facts), and `--disable-art` keeps that v3 fallback instead of the custom figure, so an operator
+can drop the primitive cleanly if blind evaluation finds it adds no review gain over `Plot`/`Diagram`.
 
 `EXPRESSION_LANG_MISSING` is what stops a silent language fallback: when `zh-CN` is declared (or is
 the requested formal target), every expression — claim, caveat, calculation, assumption, relation,
@@ -457,6 +504,6 @@ python3 scripts/verify_browser.py --self-check --require-browser    # positive/n
 
 `make browser` runs the whole width × language × scripting matrix against the synthetic book; it is optional and never part of `make check`.
 
-The harness drives an installed Headless Chrome over the Chrome DevTools Protocol (Python standard library only) at 360/390/768/1440px × translated/original/bilingual × `--no-js`. It measures overflow and clipping, SVG label clipping and overlap in one common screen coordinate space, every visible text node below 12px, WCAG AA contrast with alpha and ancestor `opacity` compositing, touch targets (standalone list links included), duplicate DOM ids, chapter stepping through the visible chapter's own controls, cold-start `#cXX` deep links plus reload plus browser back/forward, focus styles before vs after each keyboard stop, indicator images under emulated `print` media, and any non-`file:`/`data:` request as a hard failure. Language modes switch only through the real visible controls, and a mode a document does not ship is reported as *not measured* rather than as a pass; with `--no-js` the static DOM is measured untouched. `--self-check` also runs a known-good three-chapter control (must pass `--strict` with zero findings) and a known-bad control (all planted defects must be reported). Without Chrome it prints an explicit skip and exits `0`, or exits `2` with `--require-browser`.
+The harness drives an installed Headless Chrome over the Chrome DevTools Protocol (Python standard library only) at 360/390/768/1440px × translated/original/bilingual × `--no-js`. It measures overflow and clipping, SVG label clipping and overlap in one common screen coordinate space, every visible text node below 12px, WCAG AA contrast with alpha and ancestor `opacity` compositing, touch targets (standalone list links included), duplicate DOM ids, chapter stepping through the visible chapter's own controls, cold-start `#cXX` deep links plus reload plus browser back/forward, focus styles before vs after each keyboard stop, indicator images under emulated `print` media, and any non-`file:`/`data:` request as a hard failure. Language modes switch only through the real visible controls, and a mode a document does not ship is reported as *not measured* rather than as a pass; with `--no-js` the static DOM is measured untouched. `--signals` additionally exercises the declarative interaction contract in the same Chrome (one executable script plus the inert payload, the evidence drawer with `Jump to source` and `Return to mark`, the step ladder, scenario/probe switching, deterministic sorting, the voice filter, and state survival across a language switch). `--self-check` also runs a known-good three-chapter control (must pass `--strict` with zero findings) and a known-bad control (all planted defects must be reported). Without Chrome it prints an explicit skip and exits `0`, or exits `2` with `--require-browser`.
 
 See [AGENTS.md](AGENTS.md) for contributor invariants, [SKILL.md](SKILL.md) for the complete host-agent manual and exit codes (`0`–`5`), [ADR 0007](docs/adr/0007-dual-face-genui-and-translation-layer.md) for the dual-face/translation decisions, [ADR 0008](docs/adr/0008-reviewed-reading-and-editorial-studio.md) for the reviewed-reading, editorial-design, and deterministic-compiler architecture, and [UPSTREAM.md](UPSTREAM.md) for `Mark Go Go` (`f203c83`) attribution.
