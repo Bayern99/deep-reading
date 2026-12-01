@@ -69,6 +69,7 @@ var FinalOutputChecks = []string{
 	"review-record-integrity",
 	"review-visible-qualification",
 	"provenance-integrity",
+	"figure-geometry",
 }
 
 // VerifyIssue is one structured final-output diagnostic.
@@ -78,6 +79,11 @@ type VerifyIssue struct {
 	Module  string `json:"module,omitempty"`
 	Block   string `json:"block,omitempty"`
 	ID      string `json:"id,omitempty"`
+	// Mark and Label pinpoint the exact figure mark (a tick, data label, hotspot,
+	// edge label, …) and its text, so a geometry finding is a targeted edit.
+	Mark    string `json:"mark,omitempty"`
+	Label   string `json:"label,omitempty"`
+	Claim   string `json:"claimId,omitempty"`
 	Message string `json:"message"`
 	Hint    string `json:"hint,omitempty"`
 }
@@ -95,6 +101,12 @@ func (i VerifyIssue) String() string {
 	}
 	if i.ID != "" {
 		location = append(location, "id="+i.ID)
+	}
+	if i.Mark != "" {
+		location = append(location, "mark="+i.Mark)
+	}
+	if i.Claim != "" {
+		location = append(location, "claim="+i.Claim)
 	}
 	prefix := i.Code
 	if len(location) > 0 {
@@ -680,7 +692,8 @@ func verifyRendered(rendered []byte, scope verifyScope) (VerifyReport, error) {
 // evaluateRendered turns one completed scan into the report and the structured
 // rejection the gate raises.
 func evaluateRendered(scan *htmlScan, rendered []byte, scope verifyScope) (VerifyReport, error) {
-	issues := scan.issues
+	issues := append([]VerifyIssue(nil), scan.issues...)
+	issues = append(issues, figureGeometryIssues(rendered)...)
 	if scope.provenance != nil {
 		actual := bundle.SHA256Hex(rendered)
 		if recorded := strings.TrimSpace(scope.provenance.HTMLSHA256); recorded != "" && recorded != actual {

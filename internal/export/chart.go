@@ -80,7 +80,7 @@ func renderChart(el *openuilang.Element) (string, error) {
 	for _, tick := range ticks {
 		tickY := y(tick)
 		out.WriteString(`<line x1="` + chartNumber(left) + `" y1="` + chartNumber(tickY) + `" x2="` + chartNumber(width-right) + `" y2="` + chartNumber(tickY) + `" stroke="#e5e2dc" stroke-width="1"/>`)
-		out.WriteString(`<text x="` + chartNumber(left-9) + `" y="` + chartNumber(tickY+4) + `" text-anchor="end" fill="#716c63" font-size="11">` + html.EscapeString(formatChartValue(tick, frame.format)) + `</text>`)
+		out.WriteString(`<text x="` + chartNumber(left-9) + `" y="` + chartNumber(tickY+4) + `" text-anchor="end" fill="#716c63" font-size="12.5">` + html.EscapeString(formatChartValue(tick, frame.format)) + `</text>`)
 	}
 	out.WriteString(`<line x1="` + chartNumber(left) + `" y1="` + chartNumber(baseY) + `" x2="` + chartNumber(width-right) + `" y2="` + chartNumber(baseY) + `" stroke="#b8b1a8" stroke-width="1"/>`)
 	out.WriteString(`</g>`)
@@ -95,7 +95,7 @@ func renderChart(el *openuilang.Element) (string, error) {
 	out.WriteString(`<g class="dr-chart-x-labels">`)
 	for i, label := range frame.labels {
 		x := left + (float64(i)+0.5)*groupWidth
-		out.WriteString(`<text x="` + chartNumber(x) + `" y="` + chartNumber(baseY+22) + `" text-anchor="middle" fill="#716c63" font-size="11">` + html.EscapeString(label) + `</text>`)
+		out.WriteString(`<text x="` + chartNumber(x) + `" y="` + chartNumber(baseY+22) + `" text-anchor="middle" fill="#716c63" font-size="12.5">` + html.EscapeString(label) + `</text>`)
 	}
 	out.WriteString(`</g></g></svg></figure>` + "\n")
 	return out.String(), nil
@@ -270,7 +270,7 @@ func renderChartLegend(out *strings.Builder, frame *chartFrame, left float64) {
 		if label == "" {
 			label = name
 		}
-		out.WriteString(`<text x="` + chartNumber(x+21) + `" y="` + chartNumber(y+4) + `" fill="#716c63" font-size="11">` + html.EscapeString(label) + `</text>`)
+		out.WriteString(`<text x="` + chartNumber(x+21) + `" y="` + chartNumber(y+4) + `" fill="#716c63" font-size="12.5">` + html.EscapeString(label) + `</text>`)
 	}
 	out.WriteString(`</g>`)
 }
@@ -358,7 +358,7 @@ func renderLines(out *strings.Builder, frame *chartFrame, left, groupWidth float
 }
 
 func writeChartDataLabel(out *strings.Builder, x, y, value float64, format string) {
-	out.WriteString(`<text class="dr-chart-data-label" x="` + chartNumber(x) + `" y="` + chartNumber(y) + `" text-anchor="middle" fill="#716c63" font-size="10">` + html.EscapeString(formatChartValue(value, format)) + `</text>`)
+	out.WriteString(`<text class="dr-chart-data-label" x="` + chartNumber(x) + `" y="` + chartNumber(y) + `" text-anchor="middle" fill="#716c63" font-size="12.5">` + html.EscapeString(formatChartValue(value, format)) + `</text>`)
 }
 
 func formatChartValue(value float64, format string) string {
@@ -472,7 +472,7 @@ func renderScatterChart(frame *chartFrame) (string, error) {
 	out.WriteString(`<figure class="dr-chart dr-chart-scatter"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 ` + strconv.Itoa(frame.height) + `" role="img" aria-label="scatter chart"><title>scatter chart</title>`)
 	renderChartLegend(&out, frame, left)
 	for _, tick := range ticks {
-		out.WriteString(`<line x1="` + chartNumber(left) + `" y1="` + chartNumber(y(tick)) + `" x2="` + chartNumber(width-right) + `" y2="` + chartNumber(y(tick)) + `" stroke="#e5e2dc"/><text x="` + chartNumber(left-8) + `" y="` + chartNumber(y(tick)+4) + `" text-anchor="end" fill="#716c63" font-size="11">` + html.EscapeString(formatChartValue(tick, frame.format)) + `</text>`)
+		out.WriteString(`<line x1="` + chartNumber(left) + `" y1="` + chartNumber(y(tick)) + `" x2="` + chartNumber(width-right) + `" y2="` + chartNumber(y(tick)) + `" stroke="#e5e2dc"/><text x="` + chartNumber(left-8) + `" y="` + chartNumber(y(tick)+4) + `" text-anchor="end" fill="#716c63" font-size="12.5">` + html.EscapeString(formatChartValue(tick, frame.format)) + `</text>`)
 	}
 	for series := range frame.series {
 		for row, value := range frame.values[series] {
@@ -481,7 +481,7 @@ func renderScatterChart(frame *chartFrame) (string, error) {
 		}
 	}
 	for _, value := range []float64{minX, (minX + maxX) / 2, maxX} {
-		out.WriteString(`<text x="` + chartNumber(x(value)) + `" y="` + chartNumber(top+plotHeight+22) + `" text-anchor="middle" fill="#716c63" font-size="11">` + html.EscapeString(formatChartValue(value, "number")) + `</text>`)
+		out.WriteString(`<text x="` + chartNumber(x(value)) + `" y="` + chartNumber(top+plotHeight+22) + `" text-anchor="middle" fill="#716c63" font-size="12.5">` + html.EscapeString(formatChartValue(value, "number")) + `</text>`)
 	}
 	out.WriteString(`</svg></figure>`)
 	return out.String(), nil

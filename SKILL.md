@@ -503,6 +503,36 @@ changed, the facts did not), but `--require-approved`, `review compile --require
 formal `export` refuse it exactly like `stale_semantic`: a figure or caveat the reviewer never
 approved may not ship.
 
+### Declarative graphics (`graphics[]`)
+
+A reviewed chapter may also declare `graphics[]`: `plot`, `diagram`, `annotated_image`, and
+`metric_tables`. Declare data and composition only — never coordinates.
+
+- `plot` takes scales (`linear`/`band`/`time`/`ordinal`), series with marks
+  (`bar`/`line`/`area`/`dot`/`range`/`cell`), reference `rules`, `annotations`, `unreported` regions,
+  and either one axis or `facets` (small multiples). Every series carries a `claimId` plus optional
+  typed metadata; missing metadata is filled from the bound claim's `meaning`.
+- `diagram` takes `nodes[]` (`id`/`label`/`claimId`/`group`), `edges[]` (`from`/`to`/`label`/`kind` =
+  `sequence`/`causal`/`feedback`/`composition`/`contrast`/`before_after`/`flow`, optional `value`), and
+  `groups[]`. Go assigns layers, order, and coordinates; cycles keep every feedback edge on a
+  dedicated side lane; declared flow quantities must conserve.
+- `annotated_image` takes the original raster `src` + `alt` and numbered `hotspots` (each with a
+  `claimId` and evidence block), rendered as ≥44px static callouts with a visible legend.
+- `metric_tables` carries ≥3 named columns per table plus an optional localized comparison layer.
+
+Declare a narrow-screen `strategy` (`reflow` · `vertical` · `scroll_with_overview` ·
+`summary_expand`). The compiler rejects, with exit `3`: `INCOMPARABLE_AXIS` (different unit/geography/
+period/definition/denominator/money nature on one axis), `FACET_HEADER_INCOMPLETE`,
+`UNBOUND_PLOT_FACT`, `MEANINGLESS_PLOT` (uniform values or a two-bar filler),
+`PLOT_UNREPORTED_INTERPOLATED`, `FLOW_NOT_CONSERVED`, `METRIC_TABLE_TOO_NARROW`, and the geometry
+codes `SVG_TEXT_OVERFLOW`, `SVG_TEXT_OVERLAP`, `SVG_FONT_TOO_SMALL` (<12px effective type at
+360/390px), `SVG_LOW_CONTRAST` (WCAG AA), `SVG_TOUCH_TARGET_TOO_SMALL` (<44px).
+
+One record still produces both outputs: the HTML renders the measured figure with its faithful metric
+table, legend, and `requires[]` qualifications beside it, while `review compile` emits a 100% catalog-
+compatible v3 fallback (multi-column table or original image). `deepread verify` re-measures every
+delivered `<svg>` figure (`figure-geometry`), and `--compat-upstream` keeps the pure v3 face.
+
 Bundles without `.deepread/review-record.json` (legacy `v3` and `margin`) keep working unchanged.
 
 ---
