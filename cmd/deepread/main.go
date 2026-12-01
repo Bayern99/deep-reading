@@ -20,7 +20,7 @@ import (
 	"deepread/internal/view"
 )
 
-const cliVersion = "0.3.0"
+const cliVersion = "0.4.0"
 
 const usageText = `deepread — prose-preserving deep reading for Markdown articles and EPUB books.
 deepread — 为一篇 Markdown 文章或一本 EPUB 电子书生成原文保真的深读页。
@@ -28,7 +28,7 @@ deepread — 为一篇 Markdown 文章或一本 EPUB 电子书生成原文保真
 Usage / 用法:
   deepread <command> [flags] <doc.md>
 
-Commands (11) / 命令:
+Commands (12) / 命令:
   ingest   <src.md|book.epub> -o <out-dir>
            [--lang <bcp47>] [--source-lang <bcp47>] [--mode original|translated|bilingual]
       Import a Markdown file or EPUB into a new document bundle directory.
@@ -75,6 +75,11 @@ Commands (11) / 命令:
            [--model <m>] [--request <r>]
       Replace selected top-level Source modules with compare-and-swap.
 
+  verify   <html> [--json] [--book <book-dir>] [--doc <doc.md>]
+           [--provenance <path>] [--compat-upstream]
+      Re-run the final-output release gate against a published HTML delivery.
+      对已发布的 HTML 交付重新执行终检门禁。
+
   export   <doc.md> -o <out.html> [flags]
   export   <doc1.md> <doc2.md> ... -o <out.html> [--title <t>] [flags]
   export   --book <book-dir> [--chapters <spec>] [--all-chapters] [--scope <scope>]
@@ -83,7 +88,13 @@ Commands (11) / 命令:
       Flags: --face inline|dual|genui|read|margin  --lang auto|original|<bcp47>
              --mode auto|original|translated|bilingual  --no-js
              --allow-partial-translation  --external-assets
-             --allow-stale-clean  --max-bytes <n>  --max-image-bytes <n>
+             --allow-stale-clean  --compat-upstream
+             --max-bytes <n>  --max-image-bytes <n>
+      Formal export defaults to the strict editorial gate and the final-output
+      release gate; --compat-upstream is the explicit upstream-compatibility
+      opt-out and is recorded in run provenance.
+      正式导出自带严格编辑门禁与终检门禁；--compat-upstream 是显式的上游兼容
+      开关，并会记录到运行溯源中。
 
 Global / 全局:
   --help, -h    Show this help / 显示帮助.
@@ -167,6 +178,8 @@ func execute(stdin io.Reader, argv []string, stdout io.Writer) error {
 		return runPatch(stdin, args, stdout)
 	case "export":
 		return runExport(args, stdout)
+	case "verify":
+		return runVerify(args, stdout)
 	default:
 		return &usageError{message: fmt.Sprintf("unknown command %q; run `deepread help`", command)}
 	}
@@ -808,6 +821,41 @@ func runPatch(stdin io.Reader, args []string, stdout io.Writer) error {
 	return writeJSON(stdout, result)
 }
 
+func runVerify(args []string, stdout io.Writer) error {
+	fl, err := parseFlags(args, map[string]flagKind{
+		"json":            flagBool,
+		"book":            flagString,
+		"doc":             flagString,
+		"provenance":      flagString,
+		"compat-upstream": flagBool,
+		"help":            flagBool,
+	})
+	if err != nil {
+		return err
+	}
+	if fl.bool("help") {
+		fmt.Fprint(stdout, usageText)
+		return nil
+	}
+	target, err := fl.singleArg("<html>")
+	if err != nil {
+		return err
+	}
+	if bookDir := strings.TrimSpace(fl.str("book")); bookDir != "" && strings.TrimSpace(fl.str("doc")) != "" {
+		return &usageError{message: "verify accepts either --book <book-dir> or --doc <doc.md>, not both"}
+	}
+	report, err := export.Verify(target, export.VerifyOptions{
+		BookDir:        strings.TrimSpace(fl.str("book")),
+		DocPath:        strings.TrimSpace(fl.str("doc")),
+		ProvenancePath: strings.TrimSpace(fl.str("provenance")),
+		CompatUpstream: fl.bool("compat-upstream"),
+	})
+	if err != nil {
+		return err
+	}
+	return writeJSON(stdout, report)
+}
+
 func runExport(args []string, stdout io.Writer) error {
 	fl, err := parseFlags(args, map[string]flagKind{
 		"out":                       flagString,
@@ -823,6 +871,7 @@ func runExport(args []string, stdout io.Writer) error {
 		"no-js":                     flagBool,
 		"allow-partial-translation": flagBool,
 		"external-assets":           flagBool,
+		"compat-upstream":           flagBool,
 		"max-bytes":                 flagInt,
 		"max-image-bytes":           flagInt,
 		"help":                      flagBool,
@@ -861,6 +910,7 @@ func runExport(args []string, stdout io.Writer) error {
 		AllowPartialTranslation: fl.bool("allow-partial-translation"),
 		AllowStaleClean:         fl.bool("allow-stale-clean"),
 		ExternalAssets:          fl.bool("external-assets"),
+		CompatUpstream:          fl.bool("compat-upstream"),
 		Scope:                   strings.TrimSpace(fl.str("scope")),
 		AllChapters:             fl.bool("all-chapters"),
 	}
@@ -1188,11 +1238,12 @@ func writeJSON(w io.Writer, value any) error {
 }
 
 type errorBody struct {
-	Code      string `json:"code"`
-	Statement string `json:"statement,omitempty"`
-	Path      string `json:"path,omitempty"`
-	Message   string `json:"message"`
-	Hint      string `json:"hint,omitempty"`
+	Code      string               `json:"code"`
+	Statement string               `json:"statement,omitempty"`
+	Path      string               `json:"path,omitempty"`
+	Message   string               `json:"message"`
+	Hint      string               `json:"hint,omitempty"`
+	Issues    []export.VerifyIssue `json:"issues,omitempty"`
 }
 
 type errorEnvelope struct {
@@ -1204,8 +1255,12 @@ type errorEnvelope struct {
 func writeError(w io.Writer, err error) int {
 	var usage *usageError
 	var invalid *view.ValidationError
+	var invalidMany *view.ValidationErrors
 	var citation *bundle.CitationError
 	var rejection *rejectionError
+	var verification *export.VerificationError
+	var delivery *export.DeliveryValidationError
+	var unbound *export.UnboundClaimError
 
 	body := errorBody{}
 	code := 1
@@ -1213,6 +1268,40 @@ func writeError(w io.Writer, err error) int {
 	case errors.As(err, &usage):
 		code = 2
 		body = errorBody{Code: "INVALID_ARGS", Message: usage.message}
+	case errors.As(err, &verification):
+		code = 3
+		body = errorBody{Code: verification.Code, Message: verification.Message, Hint: verification.Hint, Issues: verification.Issues}
+	case errors.As(err, &delivery):
+		code = 3
+		body = errorBody{
+			Code:    delivery.Code,
+			Message: delivery.Message,
+			Hint:    "Rewrite the rejected modules (one subject-named comparison per table, no generic key-value dump) and re-run `deepread export`.",
+			Issues:  delivery.Issues,
+		}
+	case errors.As(err, &unbound):
+		code = 3
+		body = errorBody{
+			Code:      "UNBOUND_CLAIM",
+			Statement: unbound.Statement,
+			Message:   unbound.Error(),
+			Hint:      "A claim record cites a statement that no longer exists in the view; restore the module or remove the stale citation.",
+		}
+	case errors.As(err, &invalidMany):
+		code = 3
+		issues := make([]export.VerifyIssue, 0, len(invalidMany.Errors))
+		codeName := "VALIDATION_FAILED"
+		hint := ""
+		for _, validationErr := range invalidMany.Errors {
+			if codeName == "VALIDATION_FAILED" {
+				codeName = validationErr.Code
+			}
+			if hint == "" {
+				hint = validationErr.Hint
+			}
+			issues = append(issues, export.VerifyIssue{Code: validationErr.Code, Module: validationErr.Statement, Message: validationErr.Message, Hint: validationErr.Hint})
+		}
+		body = errorBody{Code: codeName, Message: invalidMany.Error(), Hint: hint, Issues: issues}
 	case errors.As(err, &invalid):
 		code = 3
 		body = errorBody{

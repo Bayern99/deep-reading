@@ -4,7 +4,7 @@
 
 一套无头、纯 Go 单二进制的长文深读能力层与 Agent 技能，面向 Markdown 与 EPUB 长文。专为由 AI Agent（云电脑、Muse、群机器人、Claude Code、Codex、Pi、Antigravity 等）自主安装与调用而设计：交付**一份**离线 HTML 阅读器——正面默认是**去文字墙、全信息量结构化精读画布**（`dual` 默认，保留约 95%+ 原文事实、人物案例、原声金句与原刊图表，结合胶囊标签要点、因果 SVG、可交互滑块/切换、对比表与时间线），背面是逐字节不可变的完整原文与并行翻译层（`中文 / EN / 双语` 一键切换，每幕支持 `查看原文 ↗` / `预览`）；同时提供 `--face inline`（段落级交错互动长文）与 `--face hybrid`（篇首导览画布 + 段落级伴读），保持与 `Mark Go Go` v3 磁盘格式的单向兼容。
 
-> 本仓库自 `v0.2.0` 起采用全新的纯 Go 架构实现，取代早期已退役的 Python 原型；`v0.3.0` 增加翻译层、canvas 画布与整书单文件导出。
+> 本仓库自 `v0.2.0` 起采用全新的纯 Go 架构实现，取代早期已退役的 Python 原型；`v0.3.0` 增加翻译层、canvas 画布与整书单文件导出；`v0.4.0` 增加正式导出严格门禁、`deepread verify` 整书终检与运行溯源。
 
 ---
 
@@ -154,6 +154,8 @@ rm -rf "$TMP_SMOKE"
 - **并行翻译层**：`deepread blocks` 列出实时可译单元，`deepread translate` 接收 JSON、`{"entries":[…]}` 或 JSONL 的 `{id, sourceHash, text}` 批次，`inspect` 回报 `coveragePct`/`staleBlocks`；覆盖率未达 100% 或有过期块时，`export` 拒绝输出 translated/bilingual 页面。
 - **EPUB 两阶段 + 单一 HTML**：`deepread ingest book.epub -o <dir>` 纯 Go 安全拆出 `index.md`、`book.json`（栏目层级、稳定 ID、清洗后字数、内容角色与原图出现清单）及每章独立的 `chapters/<NN>-<slug>/chapter.md`；用 `deepread plan` 确认 `.deepread/reading-plan.json`，再用 `deepread export --book <dir> --chapters <spec> -o <one>.html` 交付，**绝不**给用户一堆 `chapter.html`。
 - **离线双面阅读器**：`深读 ↔ 原文` 同页切换、`--cite` 生成的 `查看原文 ↗` 段落锚点、Go 预渲染的响应式孤岛，以及由 SHA-256 CSP 哈希锁定的唯一常量运行时脚本（`--no-js` 可产出静态页）。图片按硬预算内联（单图 512 KiB / 整页 1.5 MiB），或用 `--external-assets` 拷贝到 HTML 旁。
+- **正式门禁，无静默降级**：`export` 默认启用严格编辑门禁，先把渲染结果写入目标目录的暂存文件，对暂存文件跑完整终检（重复 DOM id、空阅读面、断链跳转与未绑定主张、不可见引用锚点、英文面泄漏合成 `§` 标题、残留下载站水印、被禁通用两列表、损坏的原图资产、旗舰评审记录过期），全部通过后才原子替换发布。任一项失败都会删除暂存文件、保持既有交付零字节不变，并以退出码 `3` 返回。`--compat-upstream` 是唯一的显式放宽开关，且会记录在运行溯源中。
+- **运行溯源**：每次正式导出都会写 `<out>.run-provenance.json`，并在 `<head>` 内嵌不可见的 `<meta name="deepread-provenance">` 摘要。`deepread verify <out.html>` 可对已发布文件重跑同一门禁，离线复核交付。
 - **短码批注闭环**：每个模块展示始终可见的可选中短码（`<bundleId>·<statement>@r<rev>`），群聊回复即可驱动幂等 `note add` + 压实 CAS `patch` 局部重生成。
 
 ```bash
@@ -167,9 +169,32 @@ deepread write     <doc.md> --statements <file|-> --source <id>="<Heading>"[#<oc
 deepread translate <doc.md> --lang <bcp47> --input <file|-> [--mode translated|bilingual]
 deepread note add  <doc.md> (--node <stmt> [--source <srcId>] | --heading <h>) --text "<note>" [--rev <r>] [--msg-id <id>]
 deepread patch     <doc.md> --replace <stmt> --expect-hash <sha256> --statements <file|-> [--resolve-note <id>]
-deepread export    <doc.md> -o <out.html>                     # 或：<doc1.md> <doc2.md> … / --book <dir> --chapters <spec>
+deepread export    <doc.md> -o <out.html> [--compat-upstream] # 或：<doc1.md> <doc2.md> … / --book <dir> --chapters <spec>
+deepread verify    <out.html> [--json] [--book <book-dir>|--doc <doc.md>] [--provenance <path>]
 # 多章大书默认需要已确认计划；显式 --chapters、--all-chapters 或 --scope 可覆盖范围门禁。
 ```
+
+### 正式门禁、运行溯源与 `deepread verify`
+
+`export` 是发布门禁而不是渲染器：默认严格编辑范围，先把渲染字节写入目标目录的暂存文件，对暂存文档重跑全部终检，通过后才原子改名发布并写运行溯源。任一项检查失败即删除暂存文件、既有 `<out>.html` 保持逐字节不变，并以退出码 `3` 在 `error.issues` 里逐条给出章节 / 模块 / 块 / id。默认范围没有静默降级：`--compat-upstream` 是面向未修改上游 `Mark Go Go` 包的显式开关，并把更窄的已验证范围记录进溯源。
+
+已发布交付自带说明：阅读器界面不显示任何工程信息，`<head>` 内嵌不可见的 `<meta name="deepread-provenance">` 摘要，其余信息写在同一目录的 JSON 中：
+
+| 产物 | 命名 | 内容 |
+| --- | --- | --- |
+| HTML 交付 | `/path/out.html` | 单文件离线阅读器；不含时间戳，也不含自引用哈希 |
+| 运行溯源 | `/path/out.run-provenance.json` | `schemaVersion`、`binaryVersion`/`binaryCommit`、`skillSha256`、`inputFingerprint`、`cleanRulesVersion`、`readingPlanSummary`、`chapters[]`（slug/stableId/role/tier/revision/contentHash/reviewStatus）、`exportOptions`、`validationScope`、`compatMode`、`generatedAt`（RFC3339 UTC）与 `htmlSha256` |
+
+命名规则固定：去掉结尾 `.html`/`.htm` 后追加 `.run-provenance.json`。同一固定输入连续导出两次得到逐字节相同的 HTML，只有外部 JSON 的 `generatedAt` 不同。
+
+```bash
+deepread verify out.html                       # 自动发现 out.run-provenance.json
+deepread verify out.html --book books/example  # 同时复核清洗规则版本与旗舰评审摘要
+deepread verify out.html --doc bundles/essay/essay.md   # 同时复核输入指纹
+deepread verify out.html --json                # 机器可读报告
+```
+
+`verify` 成功时退出 `0` 并输出报告（`ok`、`checks`、`compatMode`、`chapterCount`、`provenance`），失败时退出 `3` 并给出结构化诊断。对没有运行溯源的旧交付，`verify` 仍能依据文档自身的 `data-tier` / `data-lang-mode` 独立复核。
 
 ## 开发与验证
 

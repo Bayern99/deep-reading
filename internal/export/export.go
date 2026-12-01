@@ -33,6 +33,49 @@ var ErrReadingPlanRequired = errors.New("confirmed reading plan required")
 var ErrStaleCleanRules = errors.New("stale clean rules")
 var ErrChapterSelection = errors.New("chapter selection matched no exportable chapters")
 
+// UnboundClaimError is a formal-delivery rejection: a citation (claim) record
+// names a view statement that no longer exists, so the delivery would publish a
+// claim that cannot be bound to a live module.
+type UnboundClaimError struct {
+	Chapter   string
+	Statement string
+	SourceID  string
+	BlockID   string
+	Message   string
+}
+
+func (e *UnboundClaimError) Error() string {
+	location := e.Chapter
+	if location == "" {
+		location = "delivery"
+	}
+	return fmt.Sprintf("%s (%s/%s): %s", "UNBOUND_CLAIM", location, e.Statement, e.Message)
+}
+
+// ErrorCode is the stable structured code consumed by the CLI.
+func (e *UnboundClaimError) ErrorCode() string { return "UNBOUND_CLAIM" }
+
+// DeliveryValidationError aggregates every publication-blocking diagnostic of
+// one formal export, across chapters, so a single run reports the whole repair
+// surface instead of the first banned table it happened to find.
+type DeliveryValidationError struct {
+	Code    string
+	Message string
+	Issues  []VerifyIssue
+}
+
+func (e *DeliveryValidationError) Error() string {
+	var out strings.Builder
+	out.WriteString(e.Code + ": " + e.Message)
+	for _, issue := range e.Issues {
+		out.WriteString("\n- " + issue.String())
+	}
+	return out.String()
+}
+
+// ErrorCode is the stable structured code consumed by the CLI.
+func (e *DeliveryValidationError) ErrorCode() string { return e.Code }
+
 // ExportOptions configures an HTML export. Empty Face, Lang and Mode preserve
 // the bundle's reading contract while selecting the v0.3 dual-face reader.
 type ExportOptions struct {
@@ -48,6 +91,11 @@ type ExportOptions struct {
 	AllowStaleClean         bool
 	Scope                   string
 	AllChapters             bool
+	// CompatUpstream is the explicit opt-out from the formal delivery gate. It
+	// exists only so an unmodified upstream Mark Go Go bundle can still be read;
+	// the relaxed scope is recorded in run provenance and such an export is
+	// never presented as a reviewed delivery.
+	CompatUpstream bool
 }
 
 // ChapterExportInfo summarizes one exported book chapter.
@@ -76,6 +124,11 @@ type ExportResult struct {
 	ChapterCount int                 `json:"chapterCount"`
 	IslandCount  int                 `json:"islandCount"`
 	Chapters     []ChapterExportInfo `json:"chapters,omitempty"`
+	// ProvenancePath is the external run-provenance JSON written beside the HTML.
+	ProvenancePath string `json:"provenancePath,omitempty"`
+	// Verified reports that the final-output gate ran before the atomic publish.
+	Verified bool     `json:"verified"`
+	Checks   []string `json:"checks,omitempty"`
 }
 
 // Export reads one DeepRead bundle and atomically publishes its reader.

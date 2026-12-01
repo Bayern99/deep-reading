@@ -195,7 +195,7 @@ Never hand the user five separate `chapter.html` files, never ask which format t
 
 ---
 
-## The 11 commands / 十一条命令
+## The 12 commands / 十二条命令
 
 ```bash
 deepread ingest    <src.md|book.epub> -o <dir> [--lang <bcp47>] [--source-lang <bcp47>] [--mode original|translated|bilingual]
@@ -210,7 +210,8 @@ deepread note add  <doc.md> (--node <stmt> [--source <srcId>] | --heading <h> [-
 deepread patch     <doc.md> --replace <stmt> [--replace <stmt2>] --expect-hash <sha256> [--expect-source-hash <srcId>=<hash>]... --statements <file|-> [--source <id>="<Heading>"[#<occ>]]... [--cite <stmt>:<srcId>=<blockId>...]... [--resolve-note <id>]... [--profile canvas|margin] [--model <m>] [--request <r>]
 deepread export    <doc.md> -o <out.html> [flags]
 deepread export    <doc1.md> <doc2.md> ... -o <out.html> [--title <t>] [flags]
-deepread export    --book <book-dir> [--chapters <spec>|--all-chapters] [--scope <scope>] [--allow-stale-clean] -o <out.html> [--title <t>] [flags]
+deepread export    --book <book-dir> [--chapters <spec>|--all-chapters] [--scope <scope>] [--allow-stale-clean] [--compat-upstream] -o <out.html> [--title <t>] [flags]
+deepread verify    <out.html> [--json] [--book <book-dir>|--doc <doc.md>] [--provenance <path>] [--compat-upstream]
 ```
 
 ### 1. `ingest` — create the bundle
@@ -375,7 +376,7 @@ deepread export --book books/example --chapters 1,2 -o example.html
 Flags: `--out`/`-o` (required), `--title`, `--face dual|inline|hybrid|genui|read|margin`,
 `--lang auto|original|<bcp47>`, `--mode auto|original|translated|bilingual`, `--no-js`,
 `--allow-partial-translation`, `--external-assets`, `--max-bytes <n>`, `--max-image-bytes <n>`,
-`--all-chapters`, `--scope <scope>`, and `--allow-stale-clean`.
+`--all-chapters`, `--scope <scope>`, `--allow-stale-clean`, and `--compat-upstream`.
 `--chapters` accepts `1,3,5-7`, a stable ID, a slug, a title, or `all`, and may be repeated.
 For more than 5 content chapters, export requires a confirmed reading plan unless one of those
 explicit scope overrides is present. A missing/stale `cleanRulesVersion` on a large book exits `3`
@@ -404,6 +405,52 @@ Exit `3` `TRANSLATION_INCOMPLETE` means missing or stale block ids: translate th
 export again. Never bypass it with `--allow-partial-translation` unless the human explicitly asked
 for a preview of an unfinished translation.
 
+`export` is also the release gate. Formal delivery defaults to the strict editorial scope: banned
+generic two-column tables (`指标|数值`, `项目|数值`, `项目|事实`, `案例|事实`, `key|value`,
+`indicator|value`, …) are rejected with `GENERIC_KV_TABLE`, and one run reports **every** offending
+chapter/module/table in `error.issues` instead of stopping at the first. Subject-named comparison
+tables and chart accessibility tables stay valid. `read_only` chapters compile as prose-only reading
+faces and skip editorial GenUI validation; `exclude` chapters leave the delivery; `standard` and
+`flagship` chapters pass the publication gate.
+
+The rendered bytes are first written to a staging file in the destination directory, the complete
+final-output gate runs against that staged document, and only then is it atomically renamed into
+place. If any check fails, the staging file is deleted, a pre-existing `<out>.html` stays untouched,
+and the command exits `3` with `error.issues` naming the chapter / module / block / id.
+
+`--compat-upstream` is the only way to relax the scope (for an unmodified upstream `Mark Go Go`
+bundle). It never falls back silently: run provenance records `"compatMode": "upstream"` plus the
+narrower verified scope, and such a read must never be presented to the human as a reviewed
+delivery.
+
+Every formal export also writes `<out>.run-provenance.json` beside the HTML (strip a trailing
+`.html`/`.htm`, append `.run-provenance.json`), and embeds only an invisible
+`<meta name="deepread-provenance">` summary in `<head>`. The reader UI shows no engineering banner
+and the HTML carries no timestamp and no self-referential hash, so two exports of the same fixed
+input are byte-identical. The JSON records `schemaVersion`, `binaryVersion`/`binaryCommit`,
+`skillSha256`, `inputFingerprint`, `cleanRulesVersion`, `readingPlanSummary`, `chapters[]`,
+`exportOptions`, `validationScope`, `compatMode`, `generatedAt` (RFC3339 UTC), and the exact
+`htmlSha256` of the published file.
+
+### 12. `verify` — re-run the release gate on a published delivery
+
+```bash
+deepread verify out.html                                 # auto-discovers out.run-provenance.json
+deepread verify out.html --book books/example            # + clean-rule version and flagship review digests
+deepread verify out.html --doc bundles/essay/essay.md     # + input fingerprint
+deepread verify out.html --json                          # machine-readable report
+```
+
+`verify` re-opens the HTML and re-runs every final-output check: duplicate DOM ids, empty reading
+faces, dangling jumps and unbound claim targets (`UNBOUND_CLAIM`), invisible citation anchors in any
+language mode, target-language synthetic `§` headings leaking into the English face, residual
+downloader/pirate watermarks, banned generic key-value tables, broken raster assets, and stale
+flagship review records. Success prints `ok`, `checks`, `compatMode`, `chapterCount`, `provenance`
+and exits `0`; any failure exits `3` with per-issue `chapter`/`module`/`block`/`id` diagnostics.
+A file edited after export fails with `PROVENANCE_MISMATCH` because `htmlSha256` no longer matches,
+and an HTML exported before run provenance existed still verifies standalone from its own
+`data-tier` / `data-lang-mode` attributes.
+
 ---
 
 ## Exit codes / 退出码
@@ -426,6 +473,10 @@ Stable exit-`3` codes: `DISALLOWED_COMPONENT`, `DISALLOWED_CHART_TYPE`, `PROSE_O
 `UNSAFE_ARCHIVE`, `ARCHIVE_LIMIT_EXCEEDED`, `READING_PLAN_REQUIRED`, `STALE_CLEAN_RULES`,
 `INVALID_READING_PLAN`.
 
+Final-output (release-gate) codes: `DUPLICATE_DOM_ID`, `EMPTY_READING_FACE`, `DANGLING_JUMP`,
+`UNBOUND_CLAIM`, `INVISIBLE_CITATION`, `SYNTHETIC_HEADING_LEAK`, `DOWNLOADER_WATERMARK`,
+`BROKEN_ASSET`, `STALE_REVIEW_RECORD`, `PROVENANCE_MISMATCH`.
+
 `TRANSLATION_INCOMPLETE` / `CONFLICT` / `INVALID_ARGS` 三类错误各有明确修复路径，逐条照做即可，
 不要放宽限制、不要手改 `.genui.json` 或翻译文件。
 
@@ -445,7 +496,9 @@ Stable exit-`3` codes: `DISALLOWED_COMPONENT`, `DISALLOWED_CHART_TYPE`, `PROSE_O
 3. **Every figure verified.** Each number, year, unit, entity, and qualifier was re-checked
    against `deepread inspect --heading` / `deepread blocks`; localized terms are complete
    (`黑粉（black mass）`, never `黑 mass`). 所有数字、年份、单位、主体与专有名词均已逐字核对。
-4. **One unified HTML.** A single offline HTML was exported with exit `0`; it ships the full-information
+4. **One unified HTML, gate-verified.** A single offline HTML was exported with exit `0`, and
+   `deepread verify <out.html>` also exits `0` with `"ok": true` against its
+   `<out>.run-provenance.json`. It ships the full-information
    structured `深读` canvas alongside verbatim `原文` prose (`中文 / EN / 双语`) with `查看原文 ↗`
    block anchors, and (for a book) includes every requested chapter in one file with `data-chapter`
    navigation. 只交付一个 HTML，正面全信息结构化精读、背面完整原文与双语对照、锚点齐全。
@@ -462,7 +515,9 @@ Stable exit-`3` codes: `DISALLOWED_COMPONENT`, `DISALLOWED_CHART_TYPE`, `PROSE_O
 | `.deepread/citations.json` | `statement → sourceId → [blockId]` | `write`, `patch` |
 | `.deepread/ledger.json` | notes, `msgId` dedupe, revision seen | `note add`, `patch` |
 | `.deepread/history/r<rev>.genui.json` | revision snapshots | `write`, `patch` |
-| `<out>.html` | the deliverable | `export` |
+| `<out>.html` | the deliverable (formal gate passed, atomically published) | `export` |
+| `<out>.run-provenance.json` | run provenance: digests, plan summary, validation scope, `htmlSha256` | `export` |
+| `<book-dir>/.deepread/review-record.json` | optional flagship review record (`status` + `digest`) checked by the gate | host (#34) |
 
 Never hand-edit these files, never copy them across bundles, and never commit a real article's
 bundle or HTML into the tool repository. When in doubt, `inspect` is authoritative.

@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"io"
@@ -38,6 +39,7 @@ type exportChapter struct {
 	prefix    string
 	title     string
 	stableID  string
+	slug      string
 	section   string
 	role      string
 	tier      string
@@ -111,6 +113,7 @@ type bookManifest struct {
 
 type bookChapterRouting struct {
 	stableID string
+	slug     string
 	section  string
 	role     string
 	tier     string
@@ -127,14 +130,18 @@ func exportDocument(docPath, outPath string, opts ExportOptions) (ExportResult, 
 }
 
 type docPathsWithTitle struct {
-	paths       []string
-	relPaths    []string
-	routing     []bookChapterRouting
-	chapterInfo []bookChapterManifest
-	bookRoot    *os.Root
-	title       string
-	docPath     string
-	aggregate   bool
+	paths          []string
+	relPaths       []string
+	routing        []bookChapterRouting
+	chapterInfo    []bookChapterManifest
+	bookRoot       *os.Root
+	bookDir        string
+	bookRaw        []byte
+	bookCleanRules *int
+	plan           *bundle.ReadingPlan
+	title          string
+	docPath        string
+	aggregate      bool
 }
 
 // ExportChapters aggregates independently bundled chapters in the supplied order.
@@ -281,7 +288,7 @@ func ExportBook(bookDir string, chapterSelectors []string, outPath string, opts 
 				}
 			}
 		}
-		routing[i] = bookChapterRouting{stableID: chapter.StableID, section: section, role: role, tier: tier}
+		routing[i] = bookChapterRouting{stableID: chapter.StableID, slug: chapter.Slug, section: section, role: role, tier: tier}
 	}
 	selected := make([]string, 0, len(selectedIdx))
 	selectedRels := make([]string, 0, len(selectedIdx))
@@ -304,7 +311,12 @@ func ExportBook(bookDir string, chapterSelectors []string, outPath string, opts 
 		opts.Title = metadata.Title
 	}
 	extraProtected := []string{filepath.Join(bookDir, "book.json"), filepath.Join(bookDir, "index.md"), bookMetaDir}
-	return exportChapters(docPathsWithTitle{paths: selected, relPaths: selectedRels, routing: selectedRouting, chapterInfo: selectedInfo, bookRoot: root, title: opts.Title, docPath: filepath.Join(bookDir, "book.json"), aggregate: true}, outPath, opts, extraProtected, allPaths)
+	input := docPathsWithTitle{paths: selected, relPaths: selectedRels, routing: selectedRouting, chapterInfo: selectedInfo, bookRoot: root, bookDir: bookDir, bookRaw: raw, bookCleanRules: metadata.CleanRulesVersion, title: opts.Title, docPath: filepath.Join(bookDir, "book.json"), aggregate: true}
+	if hasPlan {
+		planCopy := plan
+		input.plan = &planCopy
+	}
+	return exportChapters(input, outPath, opts, extraProtected, allPaths)
 }
 
 func readBookRegularFile(root *os.Root, name string, limit int64) ([]byte, error) {
@@ -473,6 +485,8 @@ func exportChapters(input docPathsWithTitle, outPath string, opts ExportOptions,
 		}
 	}
 	chapters := make([]*exportChapter, len(input.paths))
+	var deliveryIssues []VerifyIssue
+	var deliveryCode string
 	for i, docPath := range input.paths {
 		relPath := ""
 		if i < len(input.relPaths) {
@@ -484,6 +498,19 @@ func exportChapters(input docPathsWithTitle, outPath string, opts ExportOptions,
 		}
 		chapter, err := prepareExportChapter(input.bookRoot, relPath, docPath, i, opts, route)
 		if err != nil {
+			var delivery *DeliveryValidationError
+			if errors.As(err, &delivery) {
+				if deliveryCode == "" {
+					deliveryCode = delivery.Code
+				}
+				for _, issue := range delivery.Issues {
+					if issue.Chapter == "" {
+						issue.Chapter = firstNonEmptyString(route.slug, route.stableID, fmt.Sprintf("c%02d", i+1))
+					}
+					deliveryIssues = append(deliveryIssues, issue)
+				}
+				continue
+			}
 			return ExportResult{}, err
 		}
 		if i < len(input.chapterInfo) {
@@ -491,6 +518,9 @@ func exportChapters(input docPathsWithTitle, outPath string, opts ExportOptions,
 			chapter.tocTitle = strings.TrimSpace(info.Title)
 			chapter.group = firstNonEmptyString(string(info.SectionPath), info.Section, info.Topic, info.Group, route.section)
 			chapter.number = info.Index
+			if chapter.slug == "" {
+				chapter.slug = firstNonEmptyString(info.Slug, info.StableID)
+			}
 		} else {
 			chapter.group = route.section
 		}
@@ -501,6 +531,13 @@ func exportChapters(input docPathsWithTitle, outPath string, opts ExportOptions,
 			chapter.number = i + 1
 		}
 		chapters[i] = chapter
+	}
+	if len(deliveryIssues) > 0 {
+		return ExportResult{}, &DeliveryValidationError{
+			Code:    deliveryCode,
+			Message: fmt.Sprintf("%d publication-blocking editorial rejection(s); the delivery was not published", len(deliveryIssues)),
+			Issues:  deliveryIssues,
+		}
 	}
 	face := strings.TrimSpace(opts.Face)
 	if face == "" {
@@ -597,7 +634,7 @@ func prepareExportChapter(bookRoot *os.Root, relDocPath, docPath string, index i
 	if route.tier == "" {
 		route.tier = bundle.TierStandard
 	}
-	chapter := &exportChapter{docPath: docPath, prefix: fmt.Sprintf("c%02d", index+1), title: inferTitle(docPath, string(snap.DocBytes)), stableID: route.stableID, section: route.section, role: route.role, tier: route.tier, snap: snap, lang: lang, mode: mode}
+	chapter := &exportChapter{docPath: docPath, prefix: fmt.Sprintf("c%02d", index+1), title: inferTitle(docPath, string(snap.DocBytes)), stableID: route.stableID, slug: route.slug, section: route.section, role: route.role, tier: route.tier, snap: snap, lang: lang, mode: mode}
 	if mode != bundle.ReadModeOriginal && snap.Translation != nil {
 		for _, block := range bundle.ExtractBlocks(snap.DocBytes, snap.Manifest) {
 			if block.Kind == bundle.BlockKindHeading && block.HeadingLevel == 1 {
@@ -630,9 +667,9 @@ func prepareExportChapter(bookRoot *os.Root, relDocPath, docPath string, index i
 		if err != nil {
 			return nil, fmt.Errorf("read GenUI view: %w", err)
 		}
-		validated, err := view.ValidateForExport(docPath, snap.DocBytes, parsed.Statements, parsed.Envelope.Sources, snap.Manifest.Profile)
+		validated, err := validateExportView(docPath, snap, parsed, opts, targetLang, mode)
 		if err != nil {
-			return nil, fmt.Errorf("validate GenUI view for export: %w", err)
+			return nil, err
 		}
 		generatedAt := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
 		if parsed.Envelope.GeneratedAt != "" {
@@ -654,9 +691,64 @@ func prepareExportChapter(bookRoot *os.Root, relDocPath, docPath string, index i
 		chapter.parsed, chapter.validated, chapter.program, chapter.session, chapter.root = parsed, validated, program, session, root
 	}
 	if err := bundle.ValidateCitations(snap.DocBytes, snap.Manifest, snap.Citations, view.CitationBindings(chapter.validated.Modules)); err != nil {
+		if !opts.CompatUpstream {
+			if unbound := formalCitationError(err, chapter, snap); unbound != nil {
+				return nil, unbound
+			}
+		}
 		return nil, fmt.Errorf("validate citations for export: %w", err)
 	}
 	return chapter, nil
+}
+
+// validateExportView selects the validation scope of a formal delivery. Only an
+// explicit --compat-upstream export may fall back to the structural upstream
+// entry point; the default is the publication gate.
+func validateExportView(docPath string, snap bundle.DocSnapshot, parsed *view.ParsedView, opts ExportOptions, targetLang, mode string) (view.ValidationResult, error) {
+	if opts.CompatUpstream {
+		validated, err := view.ValidateForExport(docPath, snap.DocBytes, parsed.Statements, parsed.Envelope.Sources, snap.Manifest.Profile)
+		if err != nil {
+			return view.ValidationResult{}, fmt.Errorf("validate upstream-compatible GenUI view for export: %w", err)
+		}
+		return validated, nil
+	}
+	validated, err := view.ValidateForDelivery(docPath, snap.DocBytes, parsed.Statements, parsed.Envelope.Sources, snap.Manifest.Profile, targetLang, mode)
+	if err != nil {
+		var multi *view.ValidationErrors
+		if errors.As(err, &multi) && len(multi.Errors) > 0 {
+			issues := make([]VerifyIssue, 0, len(multi.Errors))
+			for _, validationErr := range multi.Errors {
+				issues = append(issues, VerifyIssue{
+					Code:    validationErr.Code,
+					Module:  validationErr.Statement,
+					Message: validationErr.Message,
+					Hint:    validationErr.Hint,
+				})
+			}
+			return view.ValidationResult{}, &DeliveryValidationError{
+				Code:    multi.Errors[0].Code,
+				Message: fmt.Sprintf("%d publication-blocking editorial rejection(s); the delivery was not published", len(issues)),
+				Issues:  issues,
+			}
+		}
+		return view.ValidationResult{}, fmt.Errorf("validate GenUI view for formal export: %w", err)
+	}
+	return validated, nil
+}
+
+// formalCitationError upgrades an orphaned citation statement into the stable
+// UNBOUND_CLAIM delivery code. Compatibility exports keep the upstream
+// CITATION_STATEMENT_NOT_FOUND shape for existing integrations.
+func formalCitationError(err error, chapter *exportChapter, snap bundle.DocSnapshot) error {
+	var citationErr *bundle.CitationError
+	if !errors.As(err, &citationErr) || citationErr.Code != "CITATION_STATEMENT_NOT_FOUND" {
+		return nil
+	}
+	return &UnboundClaimError{
+		Chapter:   chapter.prefix,
+		Statement: citationErr.Statement,
+		Message:   fmt.Sprintf("claim target %q in chapter %s has no live GenUI module to bind to", citationErr.Statement, chapter.prefix),
+	}
 }
 
 func renderExportDocument(chapters []*exportChapter, input docPathsWithTitle, outPath string, opts ExportOptions, explicitMaxHTML bool, face string, store *sharedImageStore) (ExportResult, error) {
@@ -685,7 +777,7 @@ func renderExportDocument(chapters []*exportChapter, input docPathsWithTitle, ou
 		}
 		hasGenUI := len(chapter.validated.Modules) > 0
 		translatedTitle := localizedChapterTitle(chapter)
-		body.WriteString(`<article class="dr-chapter" id="` + chapter.prefix + `" data-chapter="` + chapter.prefix + `" data-has-genui="` + strconv.FormatBool(hasGenUI) + `" data-title-original="` + html.EscapeString(chapter.tocTitle) + `" data-title-translated="` + html.EscapeString(translatedTitle) + `" data-role="` + html.EscapeString(chapter.role) + `" data-tier="` + html.EscapeString(chapter.tier) + `">`)
+		body.WriteString(`<article class="dr-chapter" id="` + chapter.prefix + `" data-chapter="` + chapter.prefix + `" data-slug="` + html.EscapeString(chapter.slug) + `" data-stable-id="` + html.EscapeString(chapter.stableID) + `" data-has-genui="` + strconv.FormatBool(hasGenUI) + `" data-title-original="` + html.EscapeString(chapter.tocTitle) + `" data-title-translated="` + html.EscapeString(translatedTitle) + `" data-role="` + html.EscapeString(chapter.role) + `" data-tier="` + html.EscapeString(chapter.tier) + `">`)
 		switch chapterFace {
 		case "margin":
 			margin, _, err := renderLegacyBody(string(chapter.snap.DocBytes), chapter.snap.Manifest, chapter.parsed, chapter.title, chapter.images, true, chapter.prefix, chapter.root)
@@ -753,10 +845,10 @@ func renderExportDocument(chapters []*exportChapter, input docPathsWithTitle, ou
 	}
 	bodyString := dedupeInlineImagePayloads(body.String(), store)
 	if err := validateUniqueDOMIDs(bodyString); err != nil {
-		return ExportResult{}, err
+		return ExportResult{}, &VerificationError{Code: CodeDuplicateDOMID, Message: err.Error(), Hint: "Give every router popover, module, and block anchor a chapter-scoped unique id."}
 	}
 	if err := validateCitationTargets(bodyString); err != nil {
-		return ExportResult{}, err
+		return ExportResult{}, &VerificationError{Code: CodeDanglingJump, Message: err.Error(), Hint: "Re-render the navigation graph so every jump and back-link has a live target."}
 	}
 	csp := exportContentSecurityPolicy(opts.ExternalAssets, !runtimeEnabled)
 	if plainStaticRead && !opts.NoJS && !runtimeEnabled {
@@ -765,9 +857,10 @@ func renderExportDocument(chapters []*exportChapter, input docPathsWithTitle, ou
 			csp = externalContentSecurityPolicy
 		}
 	}
+	provenance := buildRunProvenance(chapters, input, opts, face, []byte{})
 	budget := &budgetWriter{limit: opts.MaxHTMLBytes, enforce: !opts.ExternalAssets || explicitMaxHTML}
 	write := func(s string) error { return budget.WriteString(s) }
-	if err := write("<!doctype html>\n<html lang=\"" + html.EscapeString(lang) + "\" data-lang-mode=\"" + html.EscapeString(chapters[0].mode) + "\" data-face=\"" + html.EscapeString(face) + "\" data-face-mode=\"" + html.EscapeString(face) + "\" data-active-chapter=\"" + chapters[0].prefix + "\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<meta http-equiv=\"Content-Security-Policy\" content=\"" + csp + "\">\n<title>" + html.EscapeString(title) + "</title>\n<style>" + documentCSS + "</style>\n</head>\n<body>\n"); err != nil {
+	if err := write("<!doctype html>\n<html lang=\"" + html.EscapeString(lang) + "\" data-lang-mode=\"" + html.EscapeString(chapters[0].mode) + "\" data-face=\"" + html.EscapeString(face) + "\" data-face-mode=\"" + html.EscapeString(face) + "\" data-active-chapter=\"" + chapters[0].prefix + "\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<meta http-equiv=\"Content-Security-Policy\" content=\"" + csp + "\">\n" + provenanceMetaTag(provenance) + "\n<title>" + html.EscapeString(title) + "</title>\n<style>" + documentCSS + "</style>\n</head>\n<body>\n"); err != nil {
 		return ExportResult{}, err
 	}
 	if err := write(`<main class="dr-document"><header class="dr-book-header"><h1>` + html.EscapeString(title) + `</h1></header>` + bodyString + `</main>` + "\n"); err != nil {
@@ -782,6 +875,7 @@ func renderExportDocument(chapters []*exportChapter, input docPathsWithTitle, ou
 		return ExportResult{}, err
 	}
 	rendered := budget.String()
+	provenance.HTMLSHA256 = bundle.SHA256Hex([]byte(rendered))
 	rollbackAssets := func() {}
 	if opts.ExternalAssets {
 		var err error
@@ -790,15 +884,136 @@ func renderExportDocument(chapters []*exportChapter, input docPathsWithTitle, ou
 			return ExportResult{}, err
 		}
 	}
-	if err := bundle.WriteFileAtomic(outPath, []byte(rendered), 0o644); err != nil {
+	// Atomic release gate: stage the rendered bytes beside the destination,
+	// re-verify the staged document, and only then swap it in and write run
+	// provenance. Any failure leaves a pre-existing delivery untouched.
+	_, verifyReport, err := publishVerifiedHTML(outPath, []byte(rendered), verifyScope{
+		compatUpstream: opts.CompatUpstream,
+		mode:           chapters[0].mode,
+		lang:           lang,
+		outPath:        outPath,
+		externalAssets: opts.ExternalAssets,
+		chapters:       verifyChaptersFor(chapters),
+		reviews:        chapterReviews(chapters, input.bookDir),
+		provenance:     &provenance,
+	})
+	if err != nil {
 		rollbackAssets()
-		return ExportResult{}, fmt.Errorf("write export: %w", err)
+		return ExportResult{}, err
+	}
+	provenancePath := ProvenancePath(outPath)
+	provenanceBytes, marshalErr := provenanceToBytes(provenance)
+	if marshalErr == nil {
+		marshalErr = bundle.WriteFileAtomic(provenancePath, provenanceBytes, 0o644)
+	}
+	if marshalErr != nil {
+		rollbackAssets()
+		return ExportResult{}, fmt.Errorf("write run provenance: %w", marshalErr)
 	}
 	assetMode := "inline"
 	if opts.ExternalAssets {
 		assetMode = "external"
 	}
-	return ExportResult{DocPath: input.docPath, OutPath: outPath, BundleID: chapters[0].snap.Manifest.BundleID, Revision: chapters[0].snap.Manifest.Revision, Bytes: len([]byte(rendered)), ModuleCount: moduleCount, ImageCount: store.uniqueCount(), AssetMode: assetMode, Warnings: warnings, Face: face, Lang: lang, Mode: chapters[0].mode, ChapterCount: len(chapters), IslandCount: islandCount, Chapters: chapterInfo}, nil
+	return ExportResult{DocPath: input.docPath, OutPath: outPath, ProvenancePath: provenancePath, Verified: true, Checks: verifyReport.Checks, BundleID: chapters[0].snap.Manifest.BundleID, Revision: chapters[0].snap.Manifest.Revision, Bytes: len([]byte(rendered)), ModuleCount: moduleCount, ImageCount: store.uniqueCount(), AssetMode: assetMode, Warnings: warnings, Face: face, Lang: lang, Mode: chapters[0].mode, ChapterCount: len(chapters), IslandCount: islandCount, Chapters: chapterInfo}, nil
+}
+
+// publishVerifiedHTML stages rendered bytes in the destination directory, runs
+// the final-output gate against the staged file, and atomically renames it into
+// place. A verification failure removes the staging file and leaves any
+// pre-existing destination byte-for-byte untouched.
+func publishVerifiedHTML(outPath string, rendered []byte, scope verifyScope) (string, VerifyReport, error) {
+	dir := filepath.Dir(outPath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", VerifyReport{}, fmt.Errorf("create export destination directory: %w", err)
+	}
+	tmp, err := os.CreateTemp(dir, ".deepread-staging-*")
+	if err != nil {
+		return "", VerifyReport{}, fmt.Errorf("create export staging file: %w", err)
+	}
+	stagedPath := tmp.Name()
+	discard := func() {
+		_ = tmp.Close()
+		_ = os.Remove(stagedPath)
+	}
+	if _, err := tmp.Write(rendered); err != nil {
+		discard()
+		return "", VerifyReport{}, fmt.Errorf("write export staging file: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		discard()
+		return "", VerifyReport{}, fmt.Errorf("flush export staging file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(stagedPath)
+		return "", VerifyReport{}, fmt.Errorf("close export staging file: %w", err)
+	}
+	stagedBytes, err := os.ReadFile(stagedPath)
+	if err != nil {
+		_ = os.Remove(stagedPath)
+		return "", VerifyReport{}, fmt.Errorf("read export staging file: %w", err)
+	}
+	report, err := verifyRendered(stagedBytes, scope)
+	if err != nil {
+		_ = os.Remove(stagedPath)
+		return "", report, err
+	}
+	if err := os.Chmod(stagedPath, 0o644); err != nil {
+		_ = os.Remove(stagedPath)
+		return "", report, fmt.Errorf("set export permissions: %w", err)
+	}
+	if err := os.Rename(stagedPath, outPath); err != nil {
+		_ = os.Remove(stagedPath)
+		return "", report, fmt.Errorf("publish export: %w", err)
+	}
+	return outPath, report, nil
+}
+
+// verifyChaptersFor exposes the exporter's routing to the gate so a diagnostic
+// names the planned tier even when the HTML carries only the default one.
+func verifyChaptersFor(chapters []*exportChapter) []VerifyChapter {
+	out := make([]VerifyChapter, 0, len(chapters))
+	for _, chapter := range chapters {
+		modules := make([]string, 0, len(chapter.validated.Modules))
+		for _, module := range chapter.validated.Modules {
+			modules = append(modules, module.Statement)
+		}
+		out = append(out, VerifyChapter{
+			Slug:     chapter.slug,
+			StableID: chapter.stableID,
+			Prefix:   chapter.prefix,
+			Role:     chapter.role,
+			Tier:     chapter.tier,
+			Modules:  modules,
+		})
+	}
+	return out
+}
+
+// chapterReviews maps each chapter key to the review digest a #34 review record
+// pinned. A missing record is not an error before #34 lands.
+func chapterReviews(chapters []*exportChapter, bookDir string) map[string]string {
+	if strings.TrimSpace(bookDir) == "" {
+		return nil
+	}
+	reviews, err := loadReviewRecord(bookDir)
+	if err != nil || len(reviews) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(reviews))
+	for _, chapter := range chapters {
+		for _, key := range []string{chapter.slug, chapter.stableID, chapter.prefix} {
+			if key == "" {
+				continue
+			}
+			if digest, ok := reviews[key]; ok {
+				out[key] = digest
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func firstNonEmptyString(values ...string) string {

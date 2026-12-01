@@ -557,9 +557,9 @@ func TestExportForExportSkipsEditorialHeuristicsAndMarginIsCompatible(t *testing
 	}
 	writeExportView(t, doc, "root = Col([mod])\nmod = Source([\"s1\"], [Title(\"Summary\"), Table([\"Metric\", \"Value\"], [[\"A\", 1]])])", map[string]view.SourceRef{"s1": {Heading: "Metrics", Occurrence: 1}})
 	out := filepath.Join(dir, "margin.html")
-	result, err := Export(doc, out, ExportOptions{Face: "margin"})
+	result, err := Export(doc, out, ExportOptions{Face: "margin", CompatUpstream: true})
 	if err != nil {
-		t.Fatalf("ValidateForExport tripped editorial heuristics: %v", err)
+		t.Fatalf("upstream-compatible margin export tripped editorial heuristics: %v", err)
 	}
 	data, _ := os.ReadFile(out)
 	if result.Face != "margin" || strings.Contains(string(data), "<script") || strings.Contains(string(data), "min-width: 30rem") {

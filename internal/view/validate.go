@@ -33,6 +33,36 @@ func (e *ValidationError) Error() string {
 	return fmt.Sprintf("%s: %s", e.Code, e.Message)
 }
 
+// ValidationErrors groups the publication-blocking rejections of one formal
+// delivery. A formal export reports the whole repair surface (every banned
+// table, in every module) instead of stopping at the first offender.
+type ValidationErrors struct {
+	Errors []*ValidationError
+}
+
+func (e *ValidationErrors) Error() string {
+	if e == nil || len(e.Errors) == 0 {
+		return "validation failed"
+	}
+	parts := make([]string, 0, len(e.Errors))
+	for _, validationErr := range e.Errors {
+		parts = append(parts, validationErr.Error())
+	}
+	return strings.Join(parts, "; ")
+}
+
+// Unwrap exposes every rejection to errors.Is/errors.As callers.
+func (e *ValidationErrors) Unwrap() []error {
+	if e == nil {
+		return nil
+	}
+	out := make([]error, 0, len(e.Errors))
+	for _, validationErr := range e.Errors {
+		out = append(out, validationErr)
+	}
+	return out
+}
+
 // ValidationWarning records a permitted but noteworthy structural fallback.
 type ValidationWarning struct {
 	Code      string `json:"code"`
@@ -94,6 +124,13 @@ type ValidateOptions struct {
 	TargetLang      string
 	Mode            string // original | translated | bilingual
 	StrictEditorial bool
+	// FormalDelivery restricts strict editorial enforcement to the rules that
+	// block publication (banned generic tables, cliché titles, untranslated
+	// canvas) and leaves the write-time scaffolding heuristic
+	// (PROSE_WRAPPER_REJECTED) to `write`/`patch`. Formal export and
+	// `deepread verify` always set it; only an explicit --compat-upstream
+	// export may relax it.
+	FormalDelivery bool
 }
 
 // ValidateStrict preserves the v0.2 margin validator for existing callers.
@@ -123,8 +160,25 @@ func ValidateWithOptions(docPath string, docBytes []byte, stmts []string, source
 
 // ValidateForExport runs structural, OpenUI, source-resolution, and security
 // checks without editorial heuristics, so upstream Mark Go Go views export.
+// It is the explicit compatibility entry point behind --compat-upstream and is
+// never reached by a formal delivery.
 func ValidateForExport(docPath string, docBytes []byte, stmts []string, sourceMap map[string]SourceSpec, profile string) (ValidationResult, error) {
 	return ValidateWithOptions(docPath, docBytes, stmts, sourceMap, ValidateOptions{Profile: profile, StrictEditorial: false})
+}
+
+// ValidateForDelivery is the formal export gate. It applies the publication
+// scope of the editorial rules: a formal delivery can never publish a banned
+// generic key-value table, a cliché summary title, or an untranslated canvas.
+// It is the default for `deepread export` and `deepread verify`; a legacy or
+// upstream bundle must opt in to ValidateForExport with --compat-upstream.
+func ValidateForDelivery(docPath string, docBytes []byte, stmts []string, sourceMap map[string]SourceSpec, profile, targetLang, mode string) (ValidationResult, error) {
+	return ValidateWithOptions(docPath, docBytes, stmts, sourceMap, ValidateOptions{
+		Profile:         profile,
+		TargetLang:      targetLang,
+		Mode:            mode,
+		StrictEditorial: true,
+		FormalDelivery:  true,
+	})
 }
 
 func normalizeProfile(profile string) (string, error) {
@@ -326,13 +380,25 @@ func validateMarginRoot(root *openuilang.Element, rootRefs []string, stmtByName 
 		if err := walkModuleSubtree(refName, element.Props.Values["children"], &hasStructural, opts.StrictEditorial); err != nil {
 			return empty, err
 		}
-		if opts.StrictEditorial && !hasStructural {
+		if opts.StrictEditorial && !opts.FormalDelivery && !hasStructural {
 			return empty, &ValidationError{Code: "PROSE_ONLY_SUMMARY_REJECTED", Statement: refName, Message: fmt.Sprintf("module %q contains only text/bullet elements and no structural cognitive primitive", refName), Hint: "Include at least one `Table`, `Chart` (bar/line), `Quote`, or `List` with `timeline=true`, or drop this module if prose alone is sufficient."}
 		}
 		modules = append(modules, module)
 	}
 	if err := walkOpenUI(root, func(element *openuilang.Element) error { return validateElementSecurity(element) }); err != nil {
 		return empty, err
+	}
+	if opts.FormalDelivery {
+		// The margin profile is a legacy reading face but a formal delivery may
+		// still not publish a banned generic key-value dump.
+		if err := walkOpenUI(root, func(element *openuilang.Element) error {
+			if element.Type == "Table" {
+				return validateGenericTablePair(element)
+			}
+			return nil
+		}); err != nil {
+			return empty, err
+		}
 	}
 	return ValidationResult{Statements: stmts, Sources: resolver.stampedSources, Modules: modules, Root: root, Warnings: resolver.warnings}, nil
 }
@@ -343,6 +409,9 @@ func validateCanvasRoot(root *openuilang.Element, stmts []string, resolver *sour
 	for _, name := range genuikit.ComponentNames() {
 		allowed[name] = true
 	}
+	publication := opts.StrictEditorial || opts.FormalDelivery
+	var tableErrors []*ValidationError
+	tableErrorStatements := map[string]bool{}
 	var sourceModules []sourceModule
 	err := walkOpenUI(root, func(element *openuilang.Element) error {
 		if !allowed[element.Type] {
@@ -351,14 +420,20 @@ func validateCanvasRoot(root *openuilang.Element, stmts []string, resolver *sour
 		if err := validateElementSecurity(element); err != nil {
 			return err
 		}
-		if opts.StrictEditorial && element.Type == "Title" {
+		if publication && element.Type == "Title" {
 			if err := validateTitle(element); err != nil {
 				return err
 			}
 		}
-		if opts.StrictEditorial && element.Type == "Table" {
+		if publication && element.Type == "Table" {
 			if err := validateGenericTablePair(element); err != nil {
-				return err
+				if !opts.FormalDelivery {
+					return err
+				}
+				if typed, ok := err.(*ValidationError); ok {
+					tableErrors = append(tableErrors, typed)
+					tableErrorStatements[typed.Statement] = true
+				}
 			}
 		}
 		if element.Type == "Source" {
@@ -383,16 +458,29 @@ func validateCanvasRoot(root *openuilang.Element, stmts []string, resolver *sour
 	modules := make([]ValidatedModule, 0, len(sourceModules))
 	for _, source := range sourceModules {
 		modules = append(modules, source.module)
-		if opts.StrictEditorial {
+		if publication && !tableErrorStatements[source.module.Statement] {
 			if err := validateSoleGenericTable(source.element); err != nil {
-				return empty, err
+				if !opts.FormalDelivery {
+					return empty, err
+				}
+				if typed, ok := err.(*ValidationError); ok {
+					tableErrors = append(tableErrors, typed)
+					tableErrorStatements[typed.Statement] = true
+				}
 			}
+		}
+		// Wrapping prose in a Card/Text box stays a write-time heuristic: a
+		// delivery may legitimately cite one claim from a text-only module.
+		if opts.StrictEditorial && !opts.FormalDelivery {
 			if err := validateSubstantiveMedium(source.element); err != nil {
 				return empty, err
 			}
 		}
 	}
-	if opts.StrictEditorial {
+	if len(tableErrors) > 0 {
+		return empty, &ValidationErrors{Errors: tableErrors}
+	}
+	if publication {
 		if err := validateMonotoneView(sourceModules); err != nil {
 			return empty, err
 		}
@@ -669,11 +757,18 @@ func validateGenericTablePair(element *openuilang.Element) error {
 	if len(columns) != 2 {
 		return nil
 	}
-	pair := normalizeTableHeader(columns[0]) + "|" + normalizeTableHeader(columns[1])
-	if genericTablePairs[pair] {
+	if GenericKVTablePair(columns[0], columns[1]) {
+		pair := normalizeTableHeader(columns[0]) + "|" + normalizeTableHeader(columns[1])
 		return &ValidationError{Code: "GENERIC_KV_TABLE", Statement: element.StatementID, Message: fmt.Sprintf("generic two-column key-value table %q is not a reading scaffold", pair), Hint: "Compare real subjects on meaningful dimensions, or use a mechanism, chart, timeline, or annotated quote."}
 	}
 	return nil
+}
+
+// GenericKVTablePair reports whether two table headers form the banned generic
+// key-value dump shape. Export verification reuses this exact list so a
+// published table can be classified from rendered HTML alone.
+func GenericKVTablePair(first, second string) bool {
+	return genericTablePairs[normalizeTableHeader(first)+"|"+normalizeTableHeader(second)]
 }
 
 func normalizeTableHeader(raw string) string {

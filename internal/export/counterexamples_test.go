@@ -494,6 +494,20 @@ func structuredCode(err error) string {
 	return "none"
 }
 
+// deliveryIssuesOf returns every structured publication diagnostic a formal
+// export reported, so a case can assert the whole repair surface.
+func deliveryIssuesOf(err error) []VerifyIssue {
+	var delivery *DeliveryValidationError
+	if errors.As(err, &delivery) {
+		return delivery.Issues
+	}
+	var verification *VerificationError
+	if errors.As(err, &verification) {
+		return verification.Issues
+	}
+	return nil
+}
+
 // chapterStepTarget reads the adjacent physical chapter rendered into a
 // chapter's own navigation control.
 func chapterStepTarget(chapter string, delta int) string {
@@ -964,7 +978,7 @@ func counterexamples(t *testing.T, book *synthBook) []testkit.Counterexample {
 				_, exportErr := ExportBook(fixture.BookDir, nil, outPath, ExportOptions{Mode: bundle.ReadModeTranslated, Lang: "zh-CN", AllChapters: true})
 				code := structuredCode(exportErr)
 				_, readErr := os.ReadFile(outPath)
-				passing := code == "CITATION_STATEMENT_NOT_FOUND" && errors.Is(readErr, os.ErrNotExist)
+				passing := code == codeUnboundClaim && errors.Is(readErr, os.ErrNotExist)
 				return testkit.Outcome{
 					Reproduced: exportErr == nil,
 					Passing:    passing,
@@ -1144,23 +1158,28 @@ func counterexamples(t *testing.T, book *synthBook) []testkit.Counterexample {
 						{Name: "t6", Heading: "Tables", Children: `Title("06 指标表", "md"), Table(["indicator", "value"], [["flow", "210"]])`},
 					},
 				}}
-				isolated := newMiniBook(t, "Banned Tables Book", specs, map[string]variantSpec{
-					variantTranslated: {mode: bundle.ReadModeTranslated},
-				})
-				chapter, err := isolated.fixture.Chapter("banned-tables")
+				// The fixture is materialized directly: a formal export of a
+				// banned table must fail, so newMiniBook would abort the case.
+				fixture, err := testkit.BuildMiniBook(t.TempDir(), "Banned Tables Book", specs)
+				if err != nil {
+					return testkit.Outcome{}, err
+				}
+				chapter, err := fixture.Chapter("banned-tables")
 				if err != nil {
 					return testkit.Outcome{}, err
 				}
 				strict := strictValidationError(t, chapter.DocPath)
 				strictCode := validationCode(strict)
-				published := bannedKVTableCount(isolated.html[variantTranslated])
-				outPath := filepath.Join(t.TempDir(), "revalidated.html")
-				_, exportErr := ExportBook(isolated.fixture.BookDir, nil, outPath, ExportOptions{Mode: bundle.ReadModeTranslated, Lang: "zh-CN"})
+				outPath := filepath.Join(t.TempDir(), "formal.html")
+				_, exportErr := ExportBook(fixture.BookDir, nil, outPath, ExportOptions{Mode: bundle.ReadModeTranslated, Lang: "zh-CN"})
 				code := structuredCode(exportErr)
-				passing := exportErr != nil && code == codeGenericKVTable && strictCode == codeGenericKVTable
-				reproduced := exportErr == nil && published == 6
-				detail := fmt.Sprintf("published banned tables=%d; export code=%s; strict validator code=%s",
-					published, code, strictCode)
+				_, readErr := os.ReadFile(outPath)
+				withheld := errors.Is(readErr, os.ErrNotExist)
+				reported := len(deliveryIssuesOf(exportErr))
+				passing := exportErr != nil && code == codeGenericKVTable && strictCode == codeGenericKVTable && withheld && reported == 6
+				reproduced := exportErr == nil && !withheld
+				detail := fmt.Sprintf("export code=%s, reported banned tables=%d, HTML withheld=%v, strict validator code=%s",
+					code, reported, withheld, strictCode)
 				return testkit.Outcome{Reproduced: reproduced, Passing: passing, Detail: detail}, nil
 			},
 		},
@@ -1273,21 +1292,15 @@ func counterexamples(t *testing.T, book *synthBook) []testkit.Counterexample {
 				outPath := filepath.Join(t.TempDir(), "unbound.html")
 				_, exportErr := ExportBook(isolated.fixture.BookDir, nil, outPath, ExportOptions{Mode: bundle.ReadModeTranslated, Lang: "zh-CN"})
 				code := structuredCode(exportErr)
-				dangling := false
-				if exportErr == nil {
-					data, readErr := os.ReadFile(outPath)
-					if readErr != nil {
-						return testkit.Outcome{}, readErr
-					}
-					prefix := isolated.prefix(t, "claim")
-					dangling = strings.Contains(string(data), fmt.Sprintf(`href="#%s-g-stale-claim"`, prefix))
-				}
-				passing := exportErr != nil && code == codeUnboundClaim
+				_, readErr := os.ReadFile(outPath)
+				withheld := errors.Is(readErr, os.ErrNotExist)
+				dangling := !withheld
+				passing := exportErr != nil && code == codeUnboundClaim && withheld
 				reproduced := !passing
 				return testkit.Outcome{
 					Reproduced: reproduced,
 					Passing:    passing,
-					Detail:     fmt.Sprintf("export code=%s, published a link to a non-existent statement=%v", code, dangling),
+					Detail:     fmt.Sprintf("export code=%s, HTML withheld=%v, published link to a live statement=%v", code, withheld, dangling),
 				}, nil
 			},
 		},
@@ -1721,9 +1734,11 @@ var expectedPassingIDs = []string{
 	"CX-22-03",
 	"CX-22-04",
 	"CX-24-01",
+	"CX-25-01",
 	"CX-25-02",
 	"CX-25-03",
 	"CX-25-04",
+	"CX-25-05",
 	"CX-26-01",
 	"CX-26-02",
 	"CX-27-04",

@@ -4,7 +4,7 @@
 
 A headless, single-binary Go deep-reading engine and agent skill for Markdown and EPUB long-form texts. Designed to be installed and operated directly by AI agents (cloud computers, Muse, group bots, Claude Code, Codex, Pi, Antigravity) to deliver **one** offline HTML reader: a **full-information structured reading canvas** (`dual` default — zero dense walls of prose while preserving ~95%+ of facts, actors, quotes, original charts, causal SVGs, interactive sliders/toggles, tables, and timelines) paired with the immutable verbatim prose + parallel translation layer (`中文 / EN / 双语`), plus optional `--face inline` (paragraph-interleaved prose) and `--face hybrid` (masthead hero + paragraph-interleaved prose), with one-way `Mark Go Go` v3 compatibility.
 
-> Built as a clean-slate pure-Go rewrite (`v0.2.0`), replacing an earlier retired Python prototype; `v0.3.0` adds the translation layer, the canvas profile, and multi-chapter book export.
+> Built as a clean-slate pure-Go rewrite (`v0.2.0`), replacing an earlier retired Python prototype; `v0.3.0` adds the translation layer, the canvas profile, and multi-chapter book export; `v0.4.0` adds the formal delivery gate, `deepread verify`, and run provenance.
 
 ---
 
@@ -156,6 +156,8 @@ Read [SKILL.md](SKILL.md) in full before running your first real deep-reading ta
 - **Parallel translation layer**: `deepread blocks` lists the live units, `deepread translate` stores `{id, sourceHash, text}` batches from JSON, `{"entries":[…]}` or JSONL, and `inspect` reports `coveragePct`/`staleBlocks`. Export refuses translated/bilingual output until coverage is 100% with zero stale blocks.
 - **Two-phase EPUB, one unified HTML**: `deepread ingest book.epub -o <dir>` extracts `index.md`, `book.json` (section hierarchy, stable IDs, post-clean counts, roles, and source-image occurrences), and isolated chapter bundles under `chapters/<NN>-<slug>/chapter.md`. Confirm `.deepread/reading-plan.json` with `deepread plan`; deliver with `deepread export --book <dir> --chapters <spec> -o <one>.html`.
 - **Dual-face offline reader**: `深读 ↔ 原文` switching, `查看原文 ↗` paragraph anchors from `--cite`, reactive islands pre-rendered by Go, and a single constant runtime script pinned by a SHA-256 CSP hash (`--no-js` for a static page). Images inline under hard byte budgets (512 KiB/image, 1.5 MiB page) or ship beside the HTML with `--external-assets`.
+- **Formal gate, no silent fallback**: `export` defaults to the strict editorial delivery gate, stages the rendered bytes, re-verifies the staged document (duplicate dom ids, empty reading faces, dangling jumps and unbound claims, invisible citations, leaked synthetic headings, residual downloader watermarks, banned generic tables, broken raster assets, stale flagship reviews), and only then publishes atomically. A failure leaves any previous delivery untouched and exits `3`. `--compat-upstream` is the only way to relax the scope, and it is recorded in run provenance.
+- **Run provenance**: every formal export writes `<out>.run-provenance.json` and an invisible `<meta name="deepread-provenance">` head summary. `deepread verify <out.html>` re-runs the same gate against a published file, so a delivery can be re-audited offline.
 - **Short-code feedback loop**: Every module shows `<bundleId>·<statement>@r<rev>` so readers can reply in chat and trigger idempotent `note add` + compacted CAS `patch`.
 
 ```bash
@@ -169,9 +171,43 @@ deepread write     <doc.md> --statements <file|-> --source <id>="<Heading>"[#<oc
 deepread translate <doc.md> --lang <bcp47> --input <file|-> [--mode translated|bilingual]
 deepread note add  <doc.md> (--node <stmt> [--source <srcId>] | --heading <h>) --text "<note>" [--rev <r>] [--msg-id <id>]
 deepread patch     <doc.md> --replace <stmt> --expect-hash <sha256> --statements <file|-> [--resolve-note <id>]
-deepread export    <doc.md> -o <out.html>                     # or: <doc1.md> <doc2.md> … / --book <dir> --chapters <spec>
+deepread export    <doc.md> -o <out.html> [--compat-upstream]  # or: <doc1.md> <doc2.md> … / --book <dir> --chapters <spec>
+deepread verify    <out.html> [--json] [--book <book-dir>|--doc <doc.md>] [--provenance <path>]
 # Large books require a confirmed plan unless --chapters, --all-chapters, or --scope is explicit.
 ```
+
+### Formal delivery gate, run provenance, and `deepread verify`
+
+`export` is a release gate, not a renderer. It defaults to the strict editorial scope, writes the
+rendered bytes to a staging file in the destination directory, re-runs every final-output check
+against that staged document, and only then atomically renames it into place and writes run
+provenance. When any check fails the staging file is removed, a pre-existing `<out>.html` stays
+byte-for-byte untouched, and the command exits `3` with the offending chapter / module / block / id
+in `error.issues`. The default scope has no silent fallback: `--compat-upstream` is an explicit opt-out
+for unmodified upstream `Mark Go Go` bundles, and it records the narrower verified scope.
+
+Published deliveries are self-describing. The reader UI shows nothing, while `<head>` carries an
+invisible `<meta name="deepread-provenance">` summary and the file beside it records the rest:
+
+| Artifact | Naming | Contents |
+| --- | --- | --- |
+| HTML delivery | `/path/out.html` | one offline reader; no timestamp, no self-referential hash |
+| Run provenance | `/path/out.run-provenance.json` | `schemaVersion`, `binaryVersion`/`binaryCommit`, `skillSha256`, `inputFingerprint`, `cleanRulesVersion`, `readingPlanSummary`, `chapters[]` (slug/stableId/role/tier/revision/contentHash/reviewStatus), `exportOptions`, `validationScope`, `compatMode`, `generatedAt` (RFC3339 UTC), and `htmlSha256` |
+
+The naming rule is deterministic: strip a trailing `.html`/`.htm` and append `.run-provenance.json`.
+Two exports of the same fixed input produce byte-identical HTML; only `generatedAt` differs in the
+external JSON.
+
+```bash
+deepread verify out.html                       # auto-discovers out.run-provenance.json
+deepread verify out.html --book books/example  # also re-checks clean rules and flagship review digests
+deepread verify out.html --doc bundles/essay/essay.md   # also re-checks the input fingerprint
+deepread verify out.html --json                # machine-readable report
+```
+
+`verify` exits `0` with a report (`ok`, `checks`, `compatMode`, `chapterCount`, `provenance`) or
+`3` with structured per-issue diagnostics. A delivery exported before run provenance existed still
+verifies standalone from the document's own `data-tier` / `data-lang-mode` attributes.
 
 ## Development & Verification
 
