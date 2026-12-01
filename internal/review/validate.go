@@ -76,6 +76,12 @@ type Report struct {
 	Unaccounted []string `json:"unaccounted,omitempty"`
 	Assets      []Asset  `json:"assets,omitempty"`
 	Warnings    []string `json:"warnings,omitempty"`
+	// PreservedClaims are the claims whose per-claim fingerprint still matches
+	// the last published generation, so they did not need re-review.
+	PreservedClaims []string `json:"preservedClaims,omitempty"`
+	// DriftedClaims are preserved claims whose content moved after that
+	// generation, so the preserved fingerprint no longer covers them.
+	DriftedClaims []string `json:"driftedClaims,omitempty"`
 }
 
 var yearRE = regexp.MustCompile(`\b(1[0-9]{3}|2[0-9]{3})\b`)
@@ -114,6 +120,7 @@ func Validate(record Record, opts ValidateOptions) (*Report, error) {
 	docText := markdown.StripNotes(string(opts.Input.DocBytes))
 
 	checkUniqueIDs(record, findings)
+	checkGeneration(record, findings, report)
 	checkEvidence(record, blocks, docText, findings)
 	checkClaims(record, blocks, findings)
 	checkRelations(record, findings)
@@ -316,6 +323,72 @@ func checkUniqueIDs(record Record, findings *collector) {
 	for _, graphic := range record.Graphics {
 		register("graphics", graphic.ID)
 	}
+}
+
+// checkGeneration verifies the additive generation metadata: applied message ids
+// must be unique and every preserved per-claim fingerprint must still describe
+// the claim it was preserved for.
+func checkGeneration(record Record, findings *collector, report *Report) {
+	generation := record.Generation
+	if generation == nil {
+		return
+	}
+	if generation.SchemaVersion != 0 && generation.SchemaVersion != GenerationSchemaVersion {
+		findings.add("INVALID_GENERATION_SCHEMA", "generation/schemaVersion",
+			fmt.Sprintf("generation schemaVersion %d is not supported (expected %d)", generation.SchemaVersion, GenerationSchemaVersion),
+			"Recompile the generation with the current deepread binary.")
+	}
+	seen := map[string]bool{}
+	for _, applied := range generation.AppliedMessages {
+		msgID := strings.TrimSpace(applied.MsgID)
+		switch {
+		case msgID == "":
+			findings.add("INVALID_GENERATION_MESSAGE", "generation/appliedMessages",
+				"an applied message entry has an empty msgId",
+				"Every idempotency entry must name the external message id it applied.")
+		case seen[msgID]:
+			findings.add("DUPLICATE_GENERATION_MESSAGE", "generation/appliedMessages/"+msgID,
+				fmt.Sprintf("message id %q is recorded more than once", msgID),
+				"Keep one idempotency entry per applied message id.")
+		}
+		seen[msgID] = true
+		if strings.TrimSpace(applied.PayloadSHA256) == "" {
+			findings.add("INVALID_GENERATION_MESSAGE", "generation/appliedMessages/"+msgID,
+				fmt.Sprintf("message id %q has no payload digest", msgID),
+				"Record the canonical patch digest so a conflicting replay can be rejected.")
+		}
+	}
+	if len(generation.PreservedReviews) == 0 {
+		return
+	}
+	current := fingerprintMap(ClaimFingerprints(record))
+	preservedSeen := map[string]bool{}
+	for _, preserved := range generation.PreservedReviews {
+		claimID := strings.TrimSpace(preserved.ClaimID)
+		claim, ok := record.ClaimByID(claimID)
+		if !ok {
+			findings.add("PRESERVED_CLAIM_UNKNOWN", "generation/preservedReviews/"+claimID,
+				fmt.Sprintf("preserved review names unknown claim %q", claimID),
+				"Drop the stale preserved fingerprint or restore the claim.")
+			continue
+		}
+		if preservedSeen[claim.ID] {
+			findings.add("DUPLICATE_PRESERVED_REVIEW", "generation/preservedReviews/"+claim.ID,
+				fmt.Sprintf("claim %q has more than one preserved review fingerprint", claim.ID),
+				"Keep one fingerprint per claim.")
+			continue
+		}
+		preservedSeen[claim.ID] = true
+		fingerprint, ok := current[claim.ID]
+		if ok && fingerprint.SemanticDigest == strings.TrimSpace(preserved.SemanticDigest) &&
+			fingerprint.PresentationDigest == strings.TrimSpace(preserved.PresentationDigest) {
+			report.PreservedClaims = append(report.PreservedClaims, claim.ID)
+			continue
+		}
+		report.DriftedClaims = append(report.DriftedClaims, claim.ID)
+	}
+	sort.Strings(report.PreservedClaims)
+	sort.Strings(report.DriftedClaims)
 }
 
 func checkEvidence(record Record, blocks map[string]bundle.Block, docText string, findings *collector) {

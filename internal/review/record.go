@@ -11,6 +11,7 @@
 package review
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -128,6 +129,11 @@ type Record struct {
 	// presentation only — it enters the presentation digest, references live
 	// claim ids, and can never introduce a fact (ADR 0008 §1, §6; #36).
 	Layout []LayoutBlock `json:"layout,omitempty"`
+	// Generation records the last immutable compilation generation: the exact
+	// mirror hash of the compiler-emitted v3 sidecar, the applied message ids
+	// for idempotent replay, and the per-claim review fingerprints that a later
+	// partial revision may preserve without re-review.
+	Generation *Generation `json:"generation,omitempty"`
 }
 
 // Evidence binds one claim to one live source block, an optional byte range and
@@ -297,14 +303,19 @@ type ExpressionText struct {
 	Template string `json:"template,omitempty"`
 }
 
-// Review is one reviewer verdict over the digests it depends on.
+// Review is one reviewer verdict over the digests it depends on. A partial
+// revision additionally records which claims kept their prior per-claim
+// fingerprint (PreservedClaims) and which were re-reviewed, so "this claim did
+// not change" is provable from the record instead of being retyped.
 type Review struct {
-	Reviewer           string `json:"reviewer,omitempty"`
-	Verdict            string `json:"verdict"`
-	ReviewedAt         string `json:"reviewedAt,omitempty"`
-	SemanticDigest     string `json:"semanticDigest,omitempty"`
-	PresentationDigest string `json:"presentationDigest,omitempty"`
-	Note               string `json:"note,omitempty"`
+	Reviewer           string   `json:"reviewer,omitempty"`
+	Verdict            string   `json:"verdict"`
+	ReviewedAt         string   `json:"reviewedAt,omitempty"`
+	SemanticDigest     string   `json:"semanticDigest,omitempty"`
+	PresentationDigest string   `json:"presentationDigest,omitempty"`
+	Note               string   `json:"note,omitempty"`
+	PreservedClaims    []string `json:"preservedClaims,omitempty"`
+	ReReviewedClaims   []string `json:"reReviewedClaims,omitempty"`
 }
 
 // VisualReview is one independent presentation-only review verdict.
@@ -344,16 +355,201 @@ func LoadFile(path string) (Record, bool, error) {
 	return record, true, nil
 }
 
-// Save persists the record atomically beside docPath.
+// Save persists the record atomically beside docPath. Extension keys this
+// binary does not model are preserved.
 func Save(docPath string, record Record) error {
 	if record.SchemaVersion == 0 {
 		record.SchemaVersion = SchemaVersion
 	}
-	raw, err := json.MarshalIndent(record, "", "  ")
+	raw, err := marshalRecordPreservingExtensions(record, RecordPath(docPath))
 	if err != nil {
 		return err
 	}
-	return bundle.WriteFileAtomic(RecordPath(docPath), append(raw, '\n'), 0o644)
+	return bundle.WriteFileAtomic(RecordPath(docPath), raw, 0o644)
+}
+
+// recordFieldOrder is the stable top-level field order of review-record.json.
+var recordFieldOrder = []string{
+	"schemaVersion", "chapterId", "langs", "evidence", "claims", "path",
+	"relations", "calculations", "media", "expressions", "reviews", "generation",
+}
+
+// recordCollections names the arrays whose entry objects are merged by id.
+var recordCollections = []string{
+	"evidence", "claims", "path", "relations", "calculations", "media", "expressions",
+}
+
+// recordCollectionFields lists every key the typed schema declares for one
+// collection entry. Only a key outside this set is an extension: a typed field
+// the renderer omitted (because it is empty) must never be resurrected from the
+// previous file.
+var recordCollectionFields = map[string][]string{
+	"evidence":     {"id", "chapterId", "blockId", "sourceHash", "byteRange", "excerptHash", "excerpt", "occurrence", "assetPath", "assetSha256", "figureIndex"},
+	"claims":       {"id", "kind", "evidence", "meaning", "requires", "module", "moduleHeading"},
+	"path":         {"id", "kind", "heading", "section", "claimIds", "relationId", "calculationId", "mediaId", "titleId", "visibility"},
+	"relations":    {"id", "kind", "from", "to", "axis", "note"},
+	"calculations": {"id", "claimId", "op", "inputs", "unit", "assumption", "precision", "rounding", "expectedDisplay"},
+	"media":        {"id", "assetPath", "assetSha256", "role", "disposition", "target", "reason"},
+	"expressions":  {"id", "langs"},
+}
+
+// marshalRecordPreservingExtensions renders the record exactly as the typed
+// schema declares it, while keeping any extension key a host agent or a future
+// schema version wrote: at the top level and inside each entry object. A rollback,
+// a compile, or a partial revision therefore never silently drops metadata this
+// binary does not model.
+func marshalRecordPreservingExtensions(record Record, existingPath string) ([]byte, error) {
+	typedRaw, err := json.Marshal(record)
+	if err != nil {
+		return nil, err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(typedRaw, &fields); err != nil {
+		return nil, err
+	}
+	existing := map[string]json.RawMessage{}
+	if raw, err := os.ReadFile(existingPath); err == nil {
+		// A hand-edited or truncated record must not block the publish: the typed
+		// record is authoritative, the old bytes only contribute extension keys.
+		_ = json.Unmarshal(raw, &existing)
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	for _, name := range recordCollections {
+		merged, err := mergeCollectionExtensions(fields[name], existing[name], recordCollectionFields[name])
+		if err != nil {
+			return nil, err
+		}
+		if merged != nil {
+			fields[name] = merged
+		}
+	}
+	declared := map[string]bool{}
+	for _, key := range recordFieldOrder {
+		declared[key] = true
+	}
+	for key, value := range existing {
+		if declared[key] {
+			continue
+		}
+		fields[key] = value
+	}
+	return encodeOrderedObject(fields, recordFieldOrder)
+}
+
+// mergeCollectionExtensions merges the extension keys of the previous entry
+// objects into the freshly rendered ones, matching by id (or by position when an
+// entry has no id).
+func mergeCollectionExtensions(typed, existing json.RawMessage, declared []string) (json.RawMessage, error) {
+	if len(typed) == 0 || len(existing) == 0 {
+		return nil, nil
+	}
+	var typedEntries []map[string]json.RawMessage
+	if err := json.Unmarshal(typed, &typedEntries); err != nil {
+		return nil, nil
+	}
+	var existingEntries []map[string]json.RawMessage
+	if err := json.Unmarshal(existing, &existingEntries); err != nil {
+		return nil, nil
+	}
+	byID := make(map[string]map[string]json.RawMessage, len(existingEntries))
+	for _, entry := range existingEntries {
+		var id string
+		if raw, ok := entry["id"]; ok {
+			_ = json.Unmarshal(raw, &id)
+		}
+		if id != "" {
+			byID[id] = entry
+		}
+	}
+	changed := false
+	for index := range typedEntries {
+		prior, ok := byID[entryID(typedEntries[index])]
+		if !ok && index < len(existingEntries) {
+			prior = existingEntries[index]
+		}
+		if prior == nil {
+			continue
+		}
+		for key, value := range prior {
+			if _, present := typedEntries[index][key]; present {
+				continue
+			}
+			if isDeclaredField(declared, key) {
+				continue
+			}
+			typedEntries[index][key] = value
+			changed = true
+		}
+	}
+	if !changed {
+		return nil, nil
+	}
+	return json.Marshal(typedEntries)
+}
+
+func isDeclaredField(declared []string, key string) bool {
+	for _, name := range declared {
+		if name == key {
+			return true
+		}
+	}
+	return false
+}
+
+func entryID(entry map[string]json.RawMessage) string {
+	raw, ok := entry["id"]
+	if !ok {
+		return ""
+	}
+	var id string
+	if err := json.Unmarshal(raw, &id); err != nil {
+		return ""
+	}
+	return id
+}
+
+// encodeOrderedObject writes a JSON object with the schema's field order first
+// and every extension key after it, keeping review-record.json diffable.
+func encodeOrderedObject(fields map[string]json.RawMessage, order []string) ([]byte, error) {
+	keys := make([]string, 0, len(fields))
+	seen := make(map[string]bool, len(order))
+	for _, key := range order {
+		if _, ok := fields[key]; !ok {
+			continue
+		}
+		keys = append(keys, key)
+		seen[key] = true
+	}
+	for _, key := range sortedKeys(fields) {
+		if !seen[key] {
+			keys = append(keys, key)
+		}
+	}
+	var out bytes.Buffer
+	if len(keys) == 0 {
+		return []byte("{}\n"), nil
+	}
+	out.WriteString("{")
+	for index, key := range keys {
+		if index > 0 {
+			out.WriteString(",")
+		}
+		name, err := json.Marshal(key)
+		if err != nil {
+			return nil, err
+		}
+		value, err := json.MarshalIndent(json.RawMessage(fields[key]), "  ", "  ")
+		if err != nil {
+			return nil, err
+		}
+		out.WriteString("\n  ")
+		out.Write(name)
+		out.WriteString(": ")
+		out.Write(value)
+	}
+	out.WriteString("\n}\n")
+	return out.Bytes(), nil
 }
 
 // ClaimByID returns the claim with the given id.
