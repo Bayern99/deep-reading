@@ -1,0 +1,515 @@
+// Package review implements the Reviewed Reading Record: one versioned claim
+// single source of truth per chapter that the deterministic Go compiler turns
+// into a Mark Go Go v3 sidecar, a bidirectional citation map, and the reviewed
+// reader (ADR 0008 §4, §8, §9).
+//
+// The record is the editable layer. It never rewrites the immutable original
+// prose, never carries agent-authored JavaScript, and never lets a rendering
+// decision justify a fact: evidence binds a claim to a live source block by
+// content-addressed hash, and every derived value is recomputed here with exact
+// rational arithmetic.
+package review
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"deepread/internal/bundle"
+)
+
+// SchemaVersion is the record contract version written by this package.
+const SchemaVersion = 1
+
+// FileName is the per-chapter record file inside the bundle's .deepread dir.
+const FileName = "review-record.json"
+
+// Claim kinds. A derived value may only ever be KindComputed; marking it
+// reported is a hard rejection (COMPUTED_MARKED_REPORTED).
+const (
+	KindReported   = "reported"
+	KindQuote      = "quote"
+	KindAttributed = "attributed"
+	KindInferred   = "inferred"
+	KindComputed   = "computed"
+)
+
+// Review verdicts.
+const (
+	VerdictApproved      = "approved"
+	VerdictNeedsRevision = "needs_revision"
+	VerdictRejected      = "rejected"
+)
+
+// Review freshness states reported by Validate. A semantic change invalidates
+// the review; a presentation-only change is reported without blocking.
+const (
+	StatusUnreviewed        = "unreviewed"
+	StatusFresh             = "fresh"
+	StatusStaleSemantic     = "stale_semantic"
+	StatusStalePresentation = "stale_presentation"
+	StatusNotApproved       = "not_approved"
+)
+
+// Path item kinds.
+const (
+	PathClaim       = "claim"
+	PathRelation    = "relation"
+	PathComparison  = "comparison"
+	PathTimeline    = "timeline"
+	PathCalculation = "calculation"
+	PathMedia       = "media"
+	PathGroup       = "group"
+)
+
+// Relation kinds.
+const (
+	RelationQualification = "qualification"
+	RelationCausal        = "causal"
+	RelationTemporal      = "temporal"
+	RelationComparison    = "comparison"
+)
+
+// Media roles and dispositions.
+const (
+	MediaPrimaryEvidence = "primary_evidence"
+	MediaSupporting      = "supporting"
+	MediaDecorative      = "decorative"
+	MediaChartSource     = "chart_source"
+	MediaPortrait        = "portrait"
+
+	DispositionKeepOnPath     = "keep_on_path"
+	DispositionKeepSupporting = "keep_supporting"
+	DispositionOmitWithReason = "omit_with_reason"
+)
+
+// Visibility of a path item. A required qualification may only live on the
+// default visible reading path; a collapsed or hover-only placement is rejected.
+const (
+	VisibilityDefault   = "default"
+	VisibilityCollapsed = "collapsed"
+	VisibilityHover     = "hover"
+)
+
+// Record is the complete per-chapter Reviewed Reading Record.
+type Record struct {
+	SchemaVersion int           `json:"schemaVersion"`
+	ChapterID     string        `json:"chapterId,omitempty"`
+	Langs         []string      `json:"langs,omitempty"`
+	Evidence      []Evidence    `json:"evidence"`
+	Claims        []Claim       `json:"claims"`
+	Path          []PathItem    `json:"path"`
+	Relations     []Relation    `json:"relations"`
+	Calculations  []Calculation `json:"calculations"`
+	Media         []Media       `json:"media"`
+	Expressions   []Expression  `json:"expressions"`
+	Reviews       []Review      `json:"reviews"`
+}
+
+// Evidence binds one claim to one live source block, an optional byte range and
+// excerpt digest, or an original chapter image asset.
+type Evidence struct {
+	ID          string     `json:"id"`
+	ChapterID   string     `json:"chapterId,omitempty"`
+	BlockID     string     `json:"blockId,omitempty"`
+	SourceHash  string     `json:"sourceHash,omitempty"`
+	ByteRange   *ByteRange `json:"byteRange,omitempty"`
+	ExcerptHash string     `json:"excerptHash,omitempty"`
+	Excerpt     string     `json:"excerpt,omitempty"`
+	Occurrence  int        `json:"occurrence,omitempty"`
+	AssetPath   string     `json:"assetPath,omitempty"`
+	AssetSHA256 string     `json:"assetSha256,omitempty"`
+	FigureIndex int        `json:"figureIndex,omitempty"`
+}
+
+// ByteRange is a UTF-8 byte span inside the note-stripped document text.
+type ByteRange struct {
+	Start int `json:"start"`
+	End   int `json:"end"`
+}
+
+// Claim is one evidenced statement and the meaning it is allowed to carry.
+type Claim struct {
+	ID            string   `json:"id"`
+	Kind          string   `json:"kind"`
+	Evidence      []string `json:"evidence"`
+	Meaning       Meaning  `json:"meaning"`
+	Requires      []string `json:"requires,omitempty"`
+	Module        string   `json:"module,omitempty"`
+	ModuleHeading string   `json:"moduleHeading,omitempty"`
+}
+
+// Meaning is the semantic payload a review approves. Changing any field here
+// invalidates the review (stale_semantic); changing only wording does not.
+type Meaning struct {
+	Subject        string  `json:"subject,omitempty"`
+	Event          string  `json:"event,omitempty"`
+	Period         string  `json:"period,omitempty"`
+	EventYear      string  `json:"eventYear,omitempty"`
+	TargetYear     string  `json:"targetYear,omitempty"`
+	PublishedYear  string  `json:"publishedYear,omitempty"`
+	Unit           string  `json:"unit,omitempty"`
+	Geography      string  `json:"geography,omitempty"`
+	GeographyLevel string  `json:"geographyLevel,omitempty"`
+	Definition     string  `json:"definition,omitempty"`
+	Denominator    string  `json:"denominator,omitempty"`
+	Baseline       string  `json:"baseline,omitempty"`
+	Precision      string  `json:"precision,omitempty"`
+	Certainty      string  `json:"certainty,omitempty"`
+	Value          *Number `json:"value,omitempty"`
+}
+
+// Number is a structured numeric value; Amount is an exact decimal or rational
+// literal so big.Rat can recompute it without floating point.
+type Number struct {
+	Amount   string    `json:"amount"`
+	Unit     string    `json:"unit,omitempty"`
+	Baseline *Baseline `json:"baseline,omitempty"`
+}
+
+// Baseline names the denominator a value is measured against.
+type Baseline struct {
+	Amount string `json:"amount,omitempty"`
+	Unit   string `json:"unit,omitempty"`
+	Label  string `json:"label,omitempty"`
+}
+
+// PathItem is one ordered step of the default reading flow.
+type PathItem struct {
+	ID            string   `json:"id"`
+	Kind          string   `json:"kind"`
+	Heading       string   `json:"heading,omitempty"`
+	Section       string   `json:"section,omitempty"`
+	ClaimIDs      []string `json:"claimIds,omitempty"`
+	RelationID    string   `json:"relationId,omitempty"`
+	CalculationID string   `json:"calculationId,omitempty"`
+	MediaID       string   `json:"mediaId,omitempty"`
+	TitleID       string   `json:"titleId,omitempty"`
+	Visibility    string   `json:"visibility,omitempty"`
+}
+
+// Relation is a named, ordered relationship between claims.
+type Relation struct {
+	ID   string   `json:"id"`
+	Kind string   `json:"kind"`
+	From []string `json:"from"`
+	To   []string `json:"to"`
+	Axis *Axis    `json:"axis,omitempty"`
+	Note string   `json:"note,omitempty"`
+}
+
+// Axis declares the shared dimensions a comparison is allowed to plot.
+type Axis struct {
+	Metric         string `json:"metric,omitempty"`
+	Unit           string `json:"unit,omitempty"`
+	GeographyLevel string `json:"geographyLevel,omitempty"`
+	Period         string `json:"period,omitempty"`
+	Definition     string `json:"definition,omitempty"`
+	Denominator    string `json:"denominator,omitempty"`
+	Baseline       string `json:"baseline,omitempty"`
+}
+
+// Calculation is one whitelisted rational arithmetic record. Every value is
+// recomputed deterministically in Go; a declared expected display that differs
+// from the recomputed one rejects the delivery.
+type Calculation struct {
+	ID              string      `json:"id"`
+	ClaimID         string      `json:"claimId"`
+	Op              string      `json:"op"`
+	Inputs          []CalcInput `json:"inputs"`
+	Unit            string      `json:"unit,omitempty"`
+	Assumption      Assumption  `json:"assumption"`
+	Precision       int         `json:"precision"`
+	Rounding        string      `json:"rounding,omitempty"`
+	ExpectedDisplay string      `json:"expectedDisplay,omitempty"`
+}
+
+// CalcInput is one operand: a claim/evidence/calculation reference, a literal
+// amount, its unit, and the role the operator requires.
+type CalcInput struct {
+	Ref      string    `json:"ref,omitempty"`
+	Amount   string    `json:"amount,omitempty"`
+	Unit     string    `json:"unit,omitempty"`
+	Role     string    `json:"role,omitempty"`
+	Baseline *Baseline `json:"baseline,omitempty"`
+	Label    string    `json:"label,omitempty"`
+}
+
+// Assumption is the explicit conditional a derived value depends on. One id may
+// only ever be reused with a dimensionally compatible unit
+// (CALC_ASSUMPTION_UNIT_CONFLICT).
+type Assumption struct {
+	ID   string `json:"id,omitempty"`
+	Text string `json:"text,omitempty"`
+	Unit string `json:"unit,omitempty"`
+}
+
+// Media accounts for one original chapter image.
+type Media struct {
+	ID          string `json:"id"`
+	AssetPath   string `json:"assetPath"`
+	AssetSHA256 string `json:"assetSha256,omitempty"`
+	Role        string `json:"role"`
+	Disposition string `json:"disposition"`
+	Target      string `json:"target,omitempty"`
+	Reason      string `json:"reason,omitempty"`
+}
+
+// Expression is the multilingual wording of one record id. Slots such as
+// {{calc:k1}} and {{claim:c1}} are resolved from Go-computed values, so a
+// corrected figure updates every language at once.
+type Expression struct {
+	ID    string                    `json:"id"`
+	Langs map[string]ExpressionText `json:"langs"`
+}
+
+// ExpressionText is one language's rendering of an id.
+type ExpressionText struct {
+	Text     string `json:"text,omitempty"`
+	BlockRef string `json:"blockRef,omitempty"`
+	Template string `json:"template,omitempty"`
+}
+
+// Review is one reviewer verdict over the digests it depends on.
+type Review struct {
+	Reviewer           string `json:"reviewer,omitempty"`
+	Verdict            string `json:"verdict"`
+	ReviewedAt         string `json:"reviewedAt,omitempty"`
+	SemanticDigest     string `json:"semanticDigest,omitempty"`
+	PresentationDigest string `json:"presentationDigest,omitempty"`
+	Note               string `json:"note,omitempty"`
+}
+
+// RecordPath returns <chapter-dir>/.deepread/review-record.json.
+func RecordPath(docPath string) string {
+	return filepath.Join(bundle.MetaDir(docPath), FileName)
+}
+
+// Load reads the per-chapter record beside docPath.
+func Load(docPath string) (Record, bool, error) {
+	return LoadFile(RecordPath(docPath))
+}
+
+// LoadFile reads one record file. A missing file is not an error.
+func LoadFile(path string) (Record, bool, error) {
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return Record{}, false, nil
+	}
+	if err != nil {
+		return Record{}, false, fmt.Errorf("read review record: %w", err)
+	}
+	var record Record
+	if err := json.Unmarshal(raw, &record); err != nil {
+		return Record{}, true, fmt.Errorf("parse review record %s: %w", path, err)
+	}
+	return record, true, nil
+}
+
+// Save persists the record atomically beside docPath.
+func Save(docPath string, record Record) error {
+	if record.SchemaVersion == 0 {
+		record.SchemaVersion = SchemaVersion
+	}
+	raw, err := json.MarshalIndent(record, "", "  ")
+	if err != nil {
+		return err
+	}
+	return bundle.WriteFileAtomic(RecordPath(docPath), append(raw, '\n'), 0o644)
+}
+
+// IsRecord reports whether raw parses as a per-chapter record rather than the
+// legacy book-level digest index ({schemaVersion, chapters:{...}}).
+func IsRecord(raw []byte) bool {
+	var probe struct {
+		SchemaVersion int             `json:"schemaVersion"`
+		Evidence      json.RawMessage `json:"evidence"`
+		Claims        json.RawMessage `json:"claims"`
+		Chapters      json.RawMessage `json:"chapters"`
+	}
+	if err := json.Unmarshal(raw, &probe); err != nil {
+		return false
+	}
+	if len(probe.Chapters) > 0 && len(probe.Claims) == 0 && len(probe.Evidence) == 0 {
+		return false
+	}
+	return len(probe.Claims) > 0 || len(probe.Evidence) > 0
+}
+
+// ClaimByID returns the claim with the given id.
+func (r Record) ClaimByID(id string) (Claim, bool) {
+	for _, claim := range r.Claims {
+		if claim.ID == strings.TrimSpace(id) {
+			return claim, true
+		}
+	}
+	return Claim{}, false
+}
+
+// EvidenceByID returns the evidence with the given id.
+func (r Record) EvidenceByID(id string) (Evidence, bool) {
+	for _, evidence := range r.Evidence {
+		if evidence.ID == strings.TrimSpace(id) {
+			return evidence, true
+		}
+	}
+	return Evidence{}, false
+}
+
+// CalculationByID returns the calculation with the given id.
+func (r Record) CalculationByID(id string) (Calculation, bool) {
+	for _, calculation := range r.Calculations {
+		if calculation.ID == strings.TrimSpace(id) {
+			return calculation, true
+		}
+	}
+	return Calculation{}, false
+}
+
+// MediaByID returns the media accounting entry with the given id.
+func (r Record) MediaByID(id string) (Media, bool) {
+	for _, media := range r.Media {
+		if media.ID == strings.TrimSpace(id) {
+			return media, true
+		}
+	}
+	return Media{}, false
+}
+
+// RelationByID returns the relation with the given id.
+func (r Record) RelationByID(id string) (Relation, bool) {
+	for _, relation := range r.Relations {
+		if relation.ID == strings.TrimSpace(id) {
+			return relation, true
+		}
+	}
+	return Relation{}, false
+}
+
+// Langs returns the declared expression languages in record order.
+func (r Record) DeclaredLangs() []string {
+	seen := map[string]bool{}
+	out := make([]string, 0, len(r.Langs))
+	for _, lang := range r.Langs {
+		lang = strings.TrimSpace(lang)
+		if lang == "" || seen[lang] {
+			continue
+		}
+		seen[lang] = true
+		out = append(out, lang)
+	}
+	if len(out) > 0 {
+		return out
+	}
+	// Fall back to whatever the expression table actually declares, sorted for
+	// determinism so a record without `langs` still compiles predictably.
+	set := map[string]bool{}
+	for _, expression := range r.Expressions {
+		for lang := range expression.Langs {
+			if strings.TrimSpace(lang) != "" {
+				set[lang] = true
+			}
+		}
+	}
+	for lang := range set {
+		out = append(out, lang)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// PrimaryLang is the language used when a caller does not name one.
+func (r Record) PrimaryLang() string {
+	if langs := r.DeclaredLangs(); len(langs) > 0 {
+		return langs[0]
+	}
+	return "en"
+}
+
+// ExpressionFor returns the expression entry for id, if any.
+func (r Record) ExpressionFor(id string) (Expression, bool) {
+	for _, expression := range r.Expressions {
+		if expression.ID == strings.TrimSpace(id) {
+			return expression, true
+		}
+	}
+	return Expression{}, false
+}
+
+// Label returns a deterministic UI label in lang for a fixed label kind. The
+// table is deliberately small: it covers the structural labels the compiler
+// emits around claims, qualifications, calculations, and media.
+func Label(lang, kind string) string {
+	zh := strings.HasPrefix(strings.ToLower(lang), "zh")
+	ja := strings.HasPrefix(strings.ToLower(lang), "ja")
+	switch kind {
+	case "requires":
+		if zh || ja {
+			return "限定"
+		}
+		return "Qualification"
+	case "assumption":
+		if zh {
+			return "假设"
+		}
+		if ja {
+			return "前提"
+		}
+		return "Assumption"
+	case "inputs":
+		if zh {
+			return "报告输入"
+		}
+		if ja {
+			return "報告値"
+		}
+		return "Reported inputs"
+	case "formula":
+		if zh {
+			return "公式"
+		}
+		if ja {
+			return "式"
+		}
+		return "Formula"
+	case "result":
+		if zh {
+			return "计算结果"
+		}
+		if ja {
+			return "計算結果"
+		}
+		return "Computed result"
+	case "subject":
+		if zh {
+			return "主体"
+		}
+		if ja {
+			return "主体"
+		}
+		return "Subject"
+	case "figure":
+		if zh {
+			return "原图"
+		}
+		if ja {
+			return "原図"
+		}
+		return "Figure"
+	case "caption":
+		if zh {
+			return "图注"
+		}
+		if ja {
+			return "図注"
+		}
+		return "Caption"
+	default:
+		return kind
+	}
+}

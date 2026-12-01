@@ -171,6 +171,7 @@ deepread note add  <doc.md> (--node <stmt> [--source <srcId>] | --heading <h>) -
 deepread patch     <doc.md> --replace <stmt> --expect-hash <sha256> --statements <file|-> [--resolve-note <id>]
 deepread export    <doc.md> -o <out.html> [--compat-upstream] # 或：<doc1.md> <doc2.md> … / --book <dir> --chapters <spec>
 deepread verify    <out.html> [--json] [--book <book-dir>|--doc <doc.md>] [--provenance <path>]
+deepread review    status|validate|compile <doc.md> [--lang <bcp47>] [--require-approved] [--no-citations]
 # 多章大书默认需要已确认计划；显式 --chapters、--all-chapters 或 --scope 可覆盖范围门禁。
 ```
 
@@ -195,6 +196,31 @@ deepread verify out.html --json                # 机器可读报告
 ```
 
 `verify` 成功时退出 `0` 并输出报告（`ok`、`checks`、`compatMode`、`chapterCount`、`provenance`），失败时退出 `3` 并给出结构化诊断。对没有运行溯源的旧交付，`verify` 仍能依据文档自身的 `data-tier` / `data-lang-mode` 独立复核。
+
+### 审读记录：每章一份主张 SSOT
+
+章节可以带一份 `.deepread/review-record.json`（`schemaVersion: 1`），与不可变的原文、并行的译文并列。它同时是 `Mark Go Go v3` 回退与富阅读页的可编辑源头：改一个数字或一句限定，所有语言、v3 侧车与引用图一起更新。
+
+| 区块 | 固定了什么 |
+| --- | --- |
+| `evidence[]` | 块 id + `sourceHash`，可选字节区间 / 摘录摘要 / 出现次序号，或原图资产摘要 |
+| `claims[]` | 类型（`reported` · `quote` · `attributed` · `inferred` · `computed`）、证据 id、`meaning`（主体、事件、时期、发生年/发布年/目标年、单位、地理、定义、分母、基准、精度、数值）与 `requires[]` |
+| `path[]` | 默认阅读路径顺序（`claim` · `relation` · `comparison` · `timeline` · `calculation` · `media` · `group`） |
+| `relations[]` | `qualification` · `causal` · `temporal` · `comparison`；跨不同地理层级、观测期、单位或定义共用坐标轴会被拒绝 |
+| `calculations[]` | 白名单精确 `math/big.Rat` 算子（`add` · `sub` · `mul` · `div` · `pct_point_add` · `pct_point_sub` · `relative_remaining_reduction` · `ratio` · `pct_change`），含输入、单位、假设、精度与取整 |
+| `media[]` | 章内每张原图：角色、处置、目标、理由 |
+| `expressions[]` | 按 id 的多语言表述，支持 `{{claim:id}}`、`{{calc:id}}`、`{{value:claim-id}}` 槽位，由 Go 计算值填充 |
+| `reviews[]` | 审阅人、结论，以及结论所依赖的语义摘要与呈现摘要 |
+
+```bash
+deepread review status   <doc.md>
+deepread review validate <doc.md> [--require-approved]
+deepread review compile  <doc.md> --lang <bcp47> [--no-citations] [--require-approved] [--model <m>] [--request <r>]
+```
+
+`review compile` 会先按当前章节校验记录、用精确有理数重算每个派生值，再从这份唯一记录写出 v3 侧车（保留 `.genui.prev.json` 与 `.deepread/history/`）和 `.deepread/citations.json`。拒绝项带稳定代码并以 `3` 退出：`EVIDENCE_SOURCE_MISMATCH`、`TEMPORAL_EVIDENCE_CONFLICT`、`COMPUTED_MARKED_REPORTED`、`CALC_MISSING_BASELINE`、`CALC_ASSUMPTION_UNIT_CONFLICT`、`CALC_CYCLE`、`CALC_DIVIDE_BY_ZERO`、`CALC_OUTPUT_MISMATCH`、`INCOMPARABLE_AXIS`、`UNACCOUNTED_MEDIA`、`MEDIA_PRIMARY_NOT_ON_PATH`、`REQUIRES_NOT_ON_PATH`、`STALE_REVIEW_RECORD`。仅措辞变化报告 `stale_presentation`；语义变化为 `stale_semantic`，在重新审阅前阻断正式交付。
+
+正式 `export` 与 `verify` 在记录存在时会重跑该门禁：v3 侧车必须正是这份记录编译出的回退；每条 `requires[]` 限定、报告输入、公式、假设与重算结果都必须出现在默认可见阅读路径上（`REQUIRES_NOT_VISIBLE`、`CALCULATION_NOT_VISIBLE`、`PRIMARY_MEDIA_NOT_VISIBLE`）；`primary_evidence` 原图必须渲染可见。没有记录的旧 `v3` 与 `margin` 包继续按原样读取、校验与导出。
 
 ## 开发与验证
 

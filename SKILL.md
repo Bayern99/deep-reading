@@ -195,7 +195,7 @@ Never hand the user five separate `chapter.html` files, never ask which format t
 
 ---
 
-## The 12 commands / 十二条命令
+## The 13 commands / 十三条命令
 
 ```bash
 deepread ingest    <src.md|book.epub> -o <dir> [--lang <bcp47>] [--source-lang <bcp47>] [--mode original|translated|bilingual]
@@ -212,6 +212,7 @@ deepread export    <doc.md> -o <out.html> [flags]
 deepread export    <doc1.md> <doc2.md> ... -o <out.html> [--title <t>] [flags]
 deepread export    --book <book-dir> [--chapters <spec>|--all-chapters] [--scope <scope>] [--allow-stale-clean] [--compat-upstream] -o <out.html> [--title <t>] [flags]
 deepread verify    <out.html> [--json] [--book <book-dir>|--doc <doc.md>] [--provenance <path>] [--compat-upstream]
+deepread review    status|validate|compile <doc.md> [--lang <bcp47>] [--require-approved] [--no-citations] [--model <m>] [--request <r>]
 ```
 
 ### 1. `ingest` — create the bundle
@@ -450,6 +451,40 @@ and exits `0`; any failure exits `3` with per-issue `chapter`/`module`/`block`/`
 A file edited after export fails with `PROVENANCE_MISMATCH` because `htmlSha256` no longer matches,
 and an HTML exported before run provenance existed still verifies standalone from its own
 `data-tier` / `data-lang-mode` attributes.
+
+### 13. `review` — the Reviewed Reading Record (claim SSOT)
+
+```bash
+deepread review status   <doc.md>                 # presence, freshness, digests, recomputed values
+deepread review validate <doc.md> [--require-approved]
+deepread review compile  <doc.md> --lang <bcp47>   # v3 sidecar + .deepread/citations.json from one record
+```
+
+`.deepread/review-record.json` (`schemaVersion: 1`) holds `evidence[]` (block id + `sourceHash`,
+excerpt digest, occurrence, or original image digest), `claims[]` (kind, evidence, `meaning`,
+`requires[]`), `path[]` (ordered default reading flow), `relations[]` (`qualification` · `causal` ·
+`temporal` · `comparison`), `calculations[]` (whitelisted exact `math/big.Rat` ops with
+inputs/unit/assumption/precision/rounding), `media[]` (role · disposition · target · reason),
+`expressions[]` (per-id multilingual wording with `{{claim:id}}`, `{{calc:id}}`, `{{value:claim-id}}`
+slots), and `reviews[]` (verdict + semantic/presentation digests).
+
+Write the record by hand or with your own tooling, then `review compile` to publish the deterministic
+fallback. The compiler rejects, with exit `3` and a stable code, a stale `sourceHash`
+(`EVIDENCE_SOURCE_MISMATCH`), a year bound to a block that does not print it
+(`TEMPORAL_EVIDENCE_CONFLICT`), a derived value marked `reported` (`COMPUTED_MARKED_REPORTED`), a
+missing baseline (`CALC_MISSING_BASELINE`), a reused assumption with an incompatible unit
+(`CALC_ASSUMPTION_UNIT_CONFLICT`), a dependency cycle (`CALC_CYCLE`), a division by zero
+(`CALC_DIVIDE_BY_ZERO`), a hand-typed display that disagrees with the recomputed value
+(`CALC_OUTPUT_MISMATCH`), a shared axis across mismatched dimensions (`INCOMPARABLE_AXIS`), an
+unaccounted original image (`UNACCOUNTED_MEDIA`), a demoted primary figure
+(`MEDIA_PRIMARY_NOT_ON_PATH`), a caveat that is not beside its claim (`REQUIRES_NOT_ON_PATH`), and a
+stale or unapproved review (`STALE_REVIEW_RECORD`).
+
+`requires[]` is never optional prose: the compiler emits it as a visible node immediately beside the
+claim, so a reader can never see the figure without the qualification. Formal `export`/`verify`
+re-check the rendered path (`REQUIRES_NOT_VISIBLE`, `CALCULATION_NOT_VISIBLE`,
+`PRIMARY_MEDIA_NOT_VISIBLE`) and require the v3 sidecar to be the compiled output of the record.
+Bundles without `.deepread/review-record.json` (legacy `v3` and `margin`) keep working unchanged.
 
 ---
 

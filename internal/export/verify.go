@@ -13,11 +13,13 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"unicode"
 
 	"deepread/internal/bundle"
 	"deepread/internal/ingest"
+	"deepread/internal/review"
 	"deepread/internal/view"
 
 	xhtml "golang.org/x/net/html"
@@ -36,6 +38,15 @@ const (
 	CodeBrokenAsset          = "BROKEN_ASSET"
 	CodeStaleReviewRecord    = "STALE_REVIEW_RECORD"
 	CodeProvenanceMismatch   = "PROVENANCE_MISMATCH"
+	// CodeRequiresNotVisible reports a required qualification that is absent
+	// from the default visible reading path (ADR 0008 §8).
+	CodeRequiresNotVisible = "REQUIRES_NOT_VISIBLE"
+	// CodeCalculationNotVisible reports a derived value whose inputs, formula,
+	// assumption, or recomputed result never reach the reader.
+	CodeCalculationNotVisible = "CALCULATION_NOT_VISIBLE"
+	// CodePrimaryMediaNotVisible reports a primary-evidence figure that is not
+	// rendered on the default reading path.
+	CodePrimaryMediaNotVisible = "PRIMARY_MEDIA_NOT_VISIBLE"
 )
 
 // FinalOutputChecks is the ordered list of checks the release gate runs. It is
@@ -51,6 +62,8 @@ var FinalOutputChecks = []string{
 	"generic-kv-table",
 	"raster-asset-integrity",
 	"flagship-review-freshness",
+	"review-record-integrity",
+	"review-visible-qualification",
 	"provenance-integrity",
 }
 
@@ -88,13 +101,14 @@ func (i VerifyIssue) String() string {
 
 // VerifyReport is the deterministic result of one verification run.
 type VerifyReport struct {
-	Target       string        `json:"target"`
-	OK           bool          `json:"ok"`
-	CompatMode   string        `json:"compatMode"`
-	Checks       []string      `json:"checks"`
-	ChapterCount int           `json:"chapterCount"`
-	Provenance   string        `json:"provenance"`
-	Issues       []VerifyIssue `json:"issues,omitempty"`
+	Target       string            `json:"target"`
+	OK           bool              `json:"ok"`
+	CompatMode   string            `json:"compatMode"`
+	Checks       []string          `json:"checks"`
+	ChapterCount int               `json:"chapterCount"`
+	Provenance   string            `json:"provenance"`
+	Reviews      map[string]string `json:"reviews,omitempty"`
+	Issues       []VerifyIssue     `json:"issues,omitempty"`
 }
 
 // VerificationError is the structured exit-3 rejection raised by the gate. It
@@ -141,6 +155,18 @@ type VerifyOptions struct {
 	FlagshipReviews map[string]string
 }
 
+// ReviewBinding is one reviewed chapter's expectation for the gate: the exact
+// qualification, calculation, and primary-figure text the default visible
+// reading path must contain in the delivered language.
+type ReviewBinding struct {
+	Keys               []string                              `json:"keys"`
+	Status             string                                `json:"status"`
+	DefaultLang        string                                `json:"defaultLang,omitempty"`
+	SemanticDigest     string                                `json:"semanticDigest,omitempty"`
+	PresentationDigest string                                `json:"presentationDigest,omitempty"`
+	Languages          map[string]review.VisibleExpectations `json:"languages,omitempty"`
+}
+
 // verifyScope is the exporter-internal form of the verification context.
 type verifyScope struct {
 	compatUpstream bool
@@ -150,6 +176,7 @@ type verifyScope struct {
 	externalAssets bool
 	chapters       []VerifyChapter
 	reviews        map[string]string
+	reviewBindings []ReviewBinding
 	provenance     *RunProvenance
 }
 
@@ -221,7 +248,55 @@ func verifyBookContext(bookDir string, scope *verifyScope) error {
 	if scope.reviews == nil {
 		scope.reviews = reviews
 	}
+	bindings, err := chapterReviewBindings(bookDir, metadata, scope)
+	if err != nil {
+		return err
+	}
+	scope.reviewBindings = append(scope.reviewBindings, bindings...)
 	return nil
+}
+
+// chapterReviewBindings loads every per-chapter .deepread/review-record.json a
+// book delivery carries and validates it against its own live chapter. A
+// chapter without a record stays a legacy bundle and is not gated here.
+func chapterReviewBindings(bookDir string, metadata bookManifest, scope *verifyScope) ([]ReviewBinding, error) {
+	root, err := os.OpenRoot(bookDir)
+	if err != nil {
+		return nil, fmt.Errorf("verify --book: open book directory: %w", err)
+	}
+	defer root.Close()
+	plan, hasPlan, planErr := bundle.ReadReadingPlanInRoot(root)
+	if planErr != nil {
+		return nil, planErr
+	}
+	var out []ReviewBinding
+	for _, chapter := range metadata.Chapters {
+		switch chapter.Role {
+		case "cover", "promo", "section_divider":
+			continue
+		}
+		docPath := filepath.Join(bookDir, filepath.FromSlash(chapter.DocPath))
+		record, found, loadErr := review.Load(docPath)
+		if loadErr != nil {
+			return nil, loadErr
+		}
+		if !found {
+			continue
+		}
+		tier := bundle.DefaultTierForRole(chapter.Role)
+		if hasPlan && plan.ConfirmedByUser {
+			if planned, ok := plan.TierFor(0, chapter.Index, chapter.StableID, chapter.Slug, chapter.Title); ok {
+				tier = planned.Tier
+			}
+		}
+		binding, bindErr := buildReviewBinding(docPath, record, tier == bundle.TierFlagship, []string{scope.lang},
+			firstNonEmptyString(chapter.Slug, chapter.StableID))
+		if bindErr != nil {
+			return nil, bindErr
+		}
+		out = append(out, binding)
+	}
+	return out, nil
 }
 
 func verifyDocContext(docPath string, scope *verifyScope) error {
@@ -237,7 +312,88 @@ func verifyDocContext(docPath string, scope *verifyScope) error {
 			Hint:    "Re-export the delivery after re-preparing the bundle, or verify the HTML that was actually published.",
 		}
 	}
+	record, found, err := review.Load(docPath)
+	if err != nil {
+		return fmt.Errorf("verify --doc: %w", err)
+	}
+	if !found {
+		return nil
+	}
+	// A reviewed chapter must stay approved and semantically fresh for any
+	// formal delivery; the flagship tier additionally requires the book-level
+	// digest index, which verifyBookContext checks separately.
+	binding, err := buildReviewBinding(docPath, record, true, []string{scope.lang}, "c01")
+	if err != nil {
+		return fmt.Errorf("verify --doc: %w", err)
+	}
+	scope.reviewBindings = append(scope.reviewBindings, binding)
 	return nil
+}
+
+// buildReviewBinding validates one record against its live chapter and records
+// the visible text the delivery must contain in every candidate language.
+func buildReviewBinding(docPath string, record review.Record, requireApproved bool, langs []string, key string) (ReviewBinding, error) {
+	docBytes, err := os.ReadFile(docPath)
+	if err != nil {
+		return ReviewBinding{}, err
+	}
+	manifest, _, err := bundle.LoadManifest(docPath, docBytes)
+	if err != nil {
+		return ReviewBinding{}, err
+	}
+	blocks := bundle.ExtractBlocks(docBytes, manifest)
+	report, err := review.Validate(record, review.ValidateOptions{
+		Input:           review.Input{DocBytes: docBytes, Manifest: manifest, Blocks: blocks, ChapterDir: filepath.Dir(docPath)},
+		RequireApproved: requireApproved,
+	})
+	if err != nil {
+		return ReviewBinding{}, err
+	}
+	declared := record.DeclaredLangs()
+	if len(declared) == 0 {
+		declared = []string{record.PrimaryLang()}
+	}
+	candidates := make([]string, 0, len(langs)+len(declared))
+	for _, candidate := range langs {
+		if strings.TrimSpace(candidate) != "" {
+			candidates = append(candidates, strings.TrimSpace(candidate))
+		}
+	}
+	for _, candidate := range declared {
+		if strings.TrimSpace(candidate) != "" {
+			candidates = append(candidates, strings.TrimSpace(candidate))
+		}
+	}
+	seen := map[string]bool{}
+	languages := map[string]review.VisibleExpectations{}
+	for _, candidate := range candidates {
+		if seen[candidate] {
+			continue
+		}
+		seen[candidate] = true
+		languages[candidate] = review.Expectations(record, candidate, blocks, report.Computed)
+	}
+	keys := make([]string, 0, 3)
+	for _, candidate := range []string{key, record.ChapterID} {
+		if strings.TrimSpace(candidate) != "" {
+			keys = append(keys, candidate)
+		}
+	}
+	defaultLang := ""
+	if len(langs) > 0 {
+		defaultLang = strings.TrimSpace(langs[0])
+	}
+	if defaultLang == "" {
+		defaultLang = record.PrimaryLang()
+	}
+	return ReviewBinding{
+		Keys:               keys,
+		Status:             report.Status,
+		DefaultLang:        defaultLang,
+		SemanticDigest:     report.SemanticDigest,
+		PresentationDigest: report.PresentationDigest,
+		Languages:          languages,
+	}, nil
 }
 
 // ReviewRecordPath is the book-level flagship review record (#34 hook).
@@ -374,6 +530,8 @@ type scanChapter struct {
 	modules   int
 	proseText int
 	assets    int
+	text      strings.Builder
+	alts      map[string]bool
 }
 
 type scanAnchor struct {
@@ -392,6 +550,7 @@ type openFrame struct {
 	prose     bool
 	inactive  bool
 	header    bool
+	deferred  bool
 	citation  *scanAnchor
 	generated bool
 	lang      string
@@ -533,6 +692,15 @@ func (s *htmlScan) inactive() bool {
 	return false
 }
 
+func (s *htmlScan) deferred() bool {
+	for i := len(s.frames) - 1; i >= 0; i-- {
+		if s.frames[i].deferred {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *htmlScan) addIssue(issue VerifyIssue) { s.issues = append(s.issues, issue) }
 
 func (s *htmlScan) startElement(token *xhtml.Token, selfClosing bool) {
@@ -569,6 +737,7 @@ func (s *htmlScan) startElement(token *xhtml.Token, selfClosing bool) {
 			slug: attrs["data-slug"],
 			tier: attrs["data-tier"],
 			role: attrs["data-role"],
+			alts: map[string]bool{},
 		}
 		s.chapters = append(s.chapters, chapter)
 		s.byPrefix[chapter.key] = chapter
@@ -592,6 +761,12 @@ func (s *htmlScan) startElement(token *xhtml.Token, selfClosing bool) {
 	if _, hidden := attrs["hidden"]; hidden || strings.EqualFold(attrs["aria-hidden"], "true") {
 		frame.hidden = true
 	}
+	// Deferred content (a collapsed disclosure, a hover card, a preview pane)
+	// is present in the DOM but is not the default reading path (ADR 0008 §8).
+	if tag == "details" || strings.Contains(class, "dr-preview") || attrs["data-popover"] != "" ||
+		strings.EqualFold(attrs["data-disclosure"], "collapsed") {
+		frame.deferred = true
+	}
 	switch tag {
 	case "p", "li", "td", "th", "dd", "blockquote", "h2", "h3", "h4":
 		frame.prose = true
@@ -610,6 +785,9 @@ func (s *htmlScan) startElement(token *xhtml.Token, selfClosing bool) {
 		s.images = append(s.images, scanImage{chapter: s.activeChapterKey(), src: attrs["src"], alt: attrs["alt"], labels: attrs})
 		if chapter := s.activeChapter(); chapter != nil {
 			chapter.assets++
+			if alt := strings.TrimSpace(attrs["alt"]); alt != "" && !s.hidden() && !s.inactive() && !s.deferred() {
+				chapter.alts[alt] = true
+			}
 		}
 	}
 	if tag == "a" && !inert && (hasClass(attrs, "dr-source-chip") || hasClass(attrs, "dr-citation-reverse")) {
@@ -765,6 +943,10 @@ func (s *htmlScan) text(raw string) {
 		return
 	}
 	chapter := s.activeChapter()
+	if chapter != nil && !s.inactive() && !s.hidden() && !s.deferred() {
+		chapter.text.WriteString(raw)
+		chapter.text.WriteString(" ")
+	}
 	if chapter != nil && s.proseDepth > 0 && !s.inactive() && !s.hidden() {
 		chapter.proseText += len([]rune(strings.Join(strings.Fields(raw), "")))
 	}
@@ -909,6 +1091,12 @@ func (s *htmlScan) finish() {
 			})
 		}
 	}
+	// Reviewed reading records: the mandatory qualification, the audited
+	// calculation, and the primary-evidence figure must all sit on the default
+	// visible reading path in the delivered language.
+	for _, binding := range s.scope.reviewBindings {
+		s.checkReviewBinding(binding)
+	}
 	// Banned generic key-value tables, unless the delivery is an explicit
 	// upstream compatibility export.
 	if !s.scope.compatUpstream {
@@ -996,4 +1184,118 @@ func looksLikeModuleTarget(id string) bool {
 		return false
 	}
 	return strings.HasPrefix(id, "c")
+}
+
+// chapterForBinding resolves the rendered chapter a review binding describes.
+func (s *htmlScan) chapterForBinding(binding ReviewBinding) *scanChapter {
+	for _, chapter := range s.chapters {
+		for _, key := range binding.Keys {
+			if key == "" {
+				continue
+			}
+			if key == chapter.key || key == chapter.slug {
+				return chapter
+			}
+		}
+	}
+	return nil
+}
+
+// checkReviewBinding verifies the reviewed reading path of one chapter. It
+// passes when any candidate language's expectations are fully visible, so a
+// bilingual or originally-read delivery is judged in its own language.
+func (s *htmlScan) checkReviewBinding(binding ReviewBinding) {
+	chapter := s.chapterForBinding(binding)
+	if chapter == nil {
+		if len(binding.Keys) == 0 {
+			return
+		}
+		s.addIssue(VerifyIssue{
+			Code: CodeStaleReviewRecord, ID: binding.Keys[0],
+			Message: fmt.Sprintf("reviewed chapter %q has a review record but is absent from the delivery", binding.Keys[0]),
+			Hint:    "Compile the reviewed chapter into the delivery or remove its stale record.",
+		})
+		return
+	}
+	langs := make([]string, 0, len(binding.Languages))
+	if binding.DefaultLang != "" {
+		langs = append(langs, binding.DefaultLang)
+	}
+	for lang := range binding.Languages {
+		if lang != binding.DefaultLang {
+			langs = append(langs, lang)
+		}
+	}
+	sort.Strings(langs[1:])
+	visible := normalizeVisibleText(chapter.text.String())
+	var defaultIssues []VerifyIssue
+	for index, lang := range langs {
+		expectations, ok := binding.Languages[lang]
+		if !ok {
+			continue
+		}
+		issues := reviewVisibilityIssues(chapter, visible, expectations)
+		if len(issues) == 0 {
+			return
+		}
+		if index == 0 {
+			defaultIssues = issues
+		}
+	}
+	s.issues = append(s.issues, defaultIssues...)
+}
+
+// reviewVisibilityIssues lists the reviewed text the default path does not show.
+func reviewVisibilityIssues(chapter *scanChapter, visible string, expectations review.VisibleExpectations) []VerifyIssue {
+	var issues []VerifyIssue
+	add := func(code, id, message string) {
+		issues = append(issues, VerifyIssue{Code: code, Chapter: chapter.key, ID: id, Message: message,
+			Hint: "Render the reviewed record on the default reading path; a collapsed disclosure, hover card, or tooltip does not satisfy the review contract."})
+	}
+	for _, text := range expectations.Qualifications {
+		if !strings.Contains(visible, normalizeVisibleText(text)) {
+			add(CodeRequiresNotVisible, firstNonEmptyID(text), fmt.Sprintf("required qualification %q is not on the default visible reading path", truncateForMessage(text, 80)))
+		}
+	}
+	for _, text := range expectations.CalculationInputs {
+		if !strings.Contains(visible, normalizeVisibleText(text)) {
+			add(CodeCalculationNotVisible, "inputs", fmt.Sprintf("reported calculation input %q is not visible", text))
+		}
+	}
+	for _, text := range expectations.CalculationFormulas {
+		if !strings.Contains(visible, normalizeVisibleText(text)) {
+			add(CodeCalculationNotVisible, "formula", fmt.Sprintf("calculation formula %q is not visible", truncateForMessage(text, 80)))
+		}
+	}
+	for _, text := range expectations.CalculationResults {
+		if !strings.Contains(visible, normalizeVisibleText(text)) {
+			add(CodeCalculationNotVisible, "result", fmt.Sprintf("recomputed result %q is not visible", text))
+		}
+	}
+	for _, text := range expectations.Assumptions {
+		if !strings.Contains(visible, normalizeVisibleText(text)) {
+			add(CodeCalculationNotVisible, "assumption", fmt.Sprintf("assumption %q is not visible", truncateForMessage(text, 80)))
+		}
+	}
+	for _, alt := range expectations.PrimaryMediaAlts {
+		if !chapter.alts[alt] {
+			add(CodePrimaryMediaNotVisible, firstNonEmptyID(alt), fmt.Sprintf("primary-evidence figure %q is not on the default visible reading path", truncateForMessage(alt, 80)))
+		}
+	}
+	return issues
+}
+
+func firstNonEmptyID(text string) string {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return ""
+	}
+	if index := strings.IndexFunc(trimmed, func(r rune) bool { return unicode.IsSpace(r) }); index > 0 {
+		return trimmed[:index]
+	}
+	return trimmed
+}
+
+func normalizeVisibleText(text string) string {
+	return strings.Join(strings.Fields(text), " ")
 }

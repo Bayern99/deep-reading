@@ -55,6 +55,7 @@ type exportChapter struct {
 	images    *imageTransformer
 	lang      string
 	mode      string
+	review    *reviewGate
 }
 
 const MultiChapterPlanThreshold = 5
@@ -645,6 +646,11 @@ func prepareExportChapter(bookRoot *os.Root, relDocPath, docPath string, index i
 			}
 		}
 	}
+	gate, err := loadReviewGate(docPath, snap, lang, !opts.CompatUpstream)
+	if err != nil {
+		return nil, err
+	}
+	chapter.review = gate
 	if mode == bundle.ReadModeTranslated || mode == bundle.ReadModeBilingual {
 		status := snap.TranslationStatus
 		if !opts.AllowPartialTranslation {
@@ -895,6 +901,7 @@ func renderExportDocument(chapters []*exportChapter, input docPathsWithTitle, ou
 		externalAssets: opts.ExternalAssets,
 		chapters:       verifyChaptersFor(chapters),
 		reviews:        chapterReviews(chapters, input.bookDir),
+		reviewBindings: reviewBindingsForScope(chapters),
 		provenance:     &provenance,
 	})
 	if err != nil {

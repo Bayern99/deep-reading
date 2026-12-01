@@ -314,6 +314,23 @@ func buildRunProvenance(chapters []*exportChapter, input docPathsWithTitle, opts
 		}
 		contentHash := chapterContentHash(chapter.stableID, chapter.snap.Manifest.Revision, chapter.snap.ViewBytes, bundle.SHA256Hex(chapter.snap.DocBytes))
 		reviewStatus := "unreviewed"
+		if chapter.review != nil && chapter.review.Report != nil {
+			reviewStatus = chapter.review.Report.Status
+		}
+		if chapter.review != nil && chapter.review.Report != nil {
+			provenanceChapters = append(provenanceChapters, ProvenanceChapter{
+				Slug:         chapter.slug,
+				StableID:     chapter.stableID,
+				Prefix:       chapter.prefix,
+				Title:        chapter.tocTitle,
+				Role:         chapter.role,
+				Tier:         chapter.tier,
+				Revision:     chapter.snap.Manifest.Revision,
+				ContentHash:  contentHash,
+				ReviewStatus: reviewStatus,
+			})
+			continue
+		}
 		for _, key := range []string{chapter.slug, chapter.stableID, chapter.prefix} {
 			if key == "" {
 				continue

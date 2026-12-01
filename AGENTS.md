@@ -7,14 +7,14 @@
 ## Navigate / 导航
 
 - Quickstart and CLI overview: [README.md](README.md) · [README.zh-CN.md](README.zh-CN.md)
-- Host-agent operating manual (Step-0 reading contract, 12-command workflow, exit codes): [SKILL.md](SKILL.md)
+- Host-agent operating manual (Step-0 reading contract, 13-command workflow, exit codes): [SKILL.md](SKILL.md)
 - Upstream `Mark Go Go` (`f203c83`) sync attribution: [UPSTREAM.md](UPSTREAM.md)
 - Architecture decision records: [ADR 0006](docs/adr/0006-headless-go-deepread-engine.md) · [ADR 0006 (中文)](docs/adr/0006-headless-go-deepread-engine.zh-CN.md) · [ADR 0007](docs/adr/0007-dual-face-genui-and-translation-layer.md) · [ADR 0007 (中文)](docs/adr/0007-dual-face-genui-and-translation-layer.zh-CN.md) · [ADR 0008](docs/adr/0008-reviewed-reading-and-editorial-studio.md) · [ADR 0008 (中文)](docs/adr/0008-reviewed-reading-and-editorial-studio.zh-CN.md)
 - Counterexample registry and offline browser harness (ADR 0008 §11): `internal/testkit/` + `internal/export/counterexamples_test.go`, `scripts/verify_browser.py`
 
 ## Repository Layout / 代码布局
 
-- `cmd/deepread/` — Thin 12-command CLI (`ingest`, `inspect`, `plan`, `prepare`, `catalog`, `blocks`, `write`, `translate`, `note add`, `patch`, `export`, `verify`), structured stderr JSON errors, stable exit codes `0..5`.
+- `cmd/deepread/` — Thin 13-command CLI (`ingest`, `inspect`, `plan`, `prepare`, `catalog`, `blocks`, `write`, `translate`, `note add`, `patch`, `export`, `verify`, `review`), structured stderr JSON errors, stable exit codes `0..5`.
 - `internal/ingest/` — Pure-Go Markdown and EPUB 2/3 secure two-phase ingestion (`os.OpenRoot`, non-blocking regular-file opens, zip-slip/zip-bomb caps, atomic sibling staging, one chapter per isolated directory) plus the persisted reading contract, TOC section hierarchy, content-role triage, and versioned cleaning metadata.
 - `internal/bundle/` — Single-doc-per-dir manifest, note ledger, advisory locks (`flock_unix.go`/`flock_other.go`), synthetic H2 `prepare`, attributed `note add`, `inspect`, deterministic translatable `blocks`, the parallel translation layer (`translate.go`), the citation map (`contracts.go`), and the persistent book reading plan (`reading_plan.go`).
 - `internal/view/` — Canvas (50-component) and legacy margin (10-primitive) catalogs, zero-fault strict validation, anti-cliché guardrails (`GENERIC_KV_TABLE`, `MONOTONE_VIEW`, `UNTRANSLATED_GENUI`), and compacted CAS `patch` (`.genui.json`, `.genui.prev.json`, `.deepread/history/`).

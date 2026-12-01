@@ -173,6 +173,7 @@ deepread note add  <doc.md> (--node <stmt> [--source <srcId>] | --heading <h>) -
 deepread patch     <doc.md> --replace <stmt> --expect-hash <sha256> --statements <file|-> [--resolve-note <id>]
 deepread export    <doc.md> -o <out.html> [--compat-upstream]  # or: <doc1.md> <doc2.md> … / --book <dir> --chapters <spec>
 deepread verify    <out.html> [--json] [--book <book-dir>|--doc <doc.md>] [--provenance <path>]
+deepread review    status|validate|compile <doc.md> [--lang <bcp47>] [--require-approved] [--no-citations]
 # Large books require a confirmed plan unless --chapters, --all-chapters, or --scope is explicit.
 ```
 
@@ -208,6 +209,44 @@ deepread verify out.html --json                # machine-readable report
 `verify` exits `0` with a report (`ok`, `checks`, `compatMode`, `chapterCount`, `provenance`) or
 `3` with structured per-issue diagnostics. A delivery exported before run provenance existed still
 verifies standalone from the document's own `data-tier` / `data-lang-mode` attributes.
+
+### Reviewed Reading Record: one claim SSOT per chapter
+
+A chapter may carry `.deepread/review-record.json` (`schemaVersion: 1`) beside the untouched original
+and the parallel translation. It is the editable source for both the `Mark Go Go v3` sidecar and the
+rich reader, so a corrected figure or a reworded caveat updates every face from one place.
+
+| Section | What it pins |
+| --- | --- |
+| `evidence[]` | block id + `sourceHash`, optional byte range / excerpt digest / occurrence, or an original image asset digest |
+| `claims[]` | kind (`reported` · `quote` · `attributed` · `inferred` · `computed`), evidence ids, `meaning` (subject, event, period, event/published/target year, unit, geography, definition, denominator, baseline, precision, value), and `requires[]` |
+| `path[]` | the ordered default reading flow (`claim` · `relation` · `comparison` · `timeline` · `calculation` · `media` · `group`) |
+| `relations[]` | `qualification` · `causal` · `temporal` · `comparison`; a shared axis across mismatched geography, period, unit, or definition is rejected |
+| `calculations[]` | whitelisted exact `math/big.Rat` operators (`add` · `sub` · `mul` · `div` · `pct_point_add` · `pct_point_sub` · `relative_remaining_reduction` · `ratio` · `pct_change`) with inputs, unit, assumption, precision, and rounding |
+| `media[]` | every original chapter image: role, disposition, target, reason |
+| `expressions[]` | per-id multilingual wording with `{{claim:id}}`, `{{calc:id}}`, and `{{value:claim-id}}` slots resolved from Go-computed values |
+| `reviews[]` | reviewer, verdict, and the semantic / presentation digests the verdict depends on |
+
+```bash
+deepread review status   <doc.md>
+deepread review validate <doc.md> [--require-approved]
+deepread review compile  <doc.md> --lang <bcp47> [--no-citations] [--require-approved] [--model <m>] [--request <r>]
+```
+
+`review compile` validates the record against the live chapter, recomputes every derived value, and
+writes the v3 sidecar (with `.genui.prev.json` and `.deepread/history/`) plus `.deepread/citations.json`
+from that single record. Rejections keep stable codes and exit `3`: `EVIDENCE_SOURCE_MISMATCH`,
+`TEMPORAL_EVIDENCE_CONFLICT`, `COMPUTED_MARKED_REPORTED`, `CALC_MISSING_BASELINE`,
+`CALC_ASSUMPTION_UNIT_CONFLICT`, `CALC_CYCLE`, `CALC_DIVIDE_BY_ZERO`, `CALC_OUTPUT_MISMATCH`,
+`INCOMPARABLE_AXIS`, `UNACCOUNTED_MEDIA`, `MEDIA_PRIMARY_NOT_ON_PATH`, `REQUIRES_NOT_ON_PATH`,
+`STALE_REVIEW_RECORD`. Wording-only drift reports `stale_presentation`; a semantic change is
+`stale_semantic` and blocks a formal delivery until the record is re-reviewed.
+
+Formal `export` and `verify` re-run the record gate whenever the file exists: the v3 sidecar must be
+the compiled fallback of the record, every `requires[]` caveat, reported input, formula, assumption,
+and recomputed result must be visible on the default reading path (`REQUIRES_NOT_VISIBLE`,
+`CALCULATION_NOT_VISIBLE`, `PRIMARY_MEDIA_NOT_VISIBLE`), and every `primary_evidence` image must render.
+Bundles without a record — legacy `v3` and `margin` — keep reading, verifying, and exporting unchanged.
 
 ## Development & Verification
 

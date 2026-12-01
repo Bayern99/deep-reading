@@ -11,12 +11,14 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 
 	"deepread/internal/bundle"
 	"deepread/internal/export"
 	"deepread/internal/ingest"
+	"deepread/internal/review"
 	"deepread/internal/view"
 )
 
@@ -28,7 +30,7 @@ deepread — 为一篇 Markdown 文章或一本 EPUB 电子书生成原文保真
 Usage / 用法:
   deepread <command> [flags] <doc.md>
 
-Commands (12) / 命令:
+Commands (13) / 命令:
   ingest   <src.md|book.epub> -o <out-dir>
            [--lang <bcp47>] [--source-lang <bcp47>] [--mode original|translated|bilingual]
       Import a Markdown file or EPUB into a new document bundle directory.
@@ -74,6 +76,16 @@ Commands (12) / 命令:
            [--resolve-note <id>]... [--profile canvas|margin]
            [--model <m>] [--request <r>]
       Replace selected top-level Source modules with compare-and-swap.
+
+  review   validate <doc.md> [--require-approved]
+  review   compile  <doc.md> [--lang <bcp47>] [--no-citations]
+           [--require-approved] [--model <m>] [--request <r>]
+  review   status   <doc.md> [--lang <bcp47>]
+      Read or compile the per-chapter Reviewed Reading Record
+      (.deepread/review-record.json): evidence, claims, requires[], relations,
+      audited calculations, media accounting, reviews, and the v3 fallback.
+      读取或编译每章的审读记录（证据、主张、必需限定、关系、可审计计算、
+      原图处置与审读结论），并生成 v3 回退与引用图。
 
   verify   <html> [--json] [--book <book-dir>] [--doc <doc.md>]
            [--provenance <path>] [--compat-upstream]
@@ -178,6 +190,8 @@ func execute(stdin io.Reader, argv []string, stdout io.Writer) error {
 		return runPatch(stdin, args, stdout)
 	case "export":
 		return runExport(args, stdout)
+	case "review":
+		return runReview(stdin, args, stdout)
 	case "verify":
 		return runVerify(args, stdout)
 	default:
@@ -821,6 +835,105 @@ func runPatch(stdin io.Reader, args []string, stdout io.Writer) error {
 	return writeJSON(stdout, result)
 }
 
+// reviewStatusReport is the structured read state of one review record.
+type reviewStatusReport struct {
+	DocPath    string         `json:"docPath"`
+	RecordPath string         `json:"recordPath"`
+	Present    bool           `json:"present"`
+	Report     *review.Report `json:"report,omitempty"`
+	Missing    string         `json:"missing,omitempty"`
+}
+
+func runReview(stdin io.Reader, args []string, stdout io.Writer) error {
+	_ = stdin
+	if len(args) == 0 {
+		return &usageError{message: "review needs a subcommand: validate, compile, or status"}
+	}
+	action, rest := args[0], args[1:]
+	switch action {
+	case "validate", "compile", "status":
+	default:
+		return &usageError{message: fmt.Sprintf("unknown review subcommand %q; use validate, compile, or status", action)}
+	}
+	fl, err := parseFlags(rest, map[string]flagKind{
+		"lang":             flagString,
+		"json":             flagBool,
+		"write-citations":  flagBool,
+		"no-citations":     flagBool,
+		"require-approved": flagBool,
+		"model":            flagString,
+		"request":          flagString,
+		"help":             flagBool,
+	})
+	if err != nil {
+		return err
+	}
+	if fl.bool("help") {
+		fmt.Fprint(stdout, usageText)
+		return nil
+	}
+	docPath, err := fl.singleDoc()
+	if err != nil {
+		return err
+	}
+	switch action {
+	case "compile":
+		result, err := review.Commit(docPath, review.CommitOptions{
+			Lang:            strings.TrimSpace(fl.str("lang")),
+			Model:           strings.TrimSpace(fl.str("model")),
+			Request:         strings.TrimSpace(fl.str("request")),
+			RequireApproved: fl.bool("require-approved"),
+			WriteCitations:  fl.bool("write-citations") || !fl.bool("no-citations"),
+		})
+		if err != nil {
+			return err
+		}
+		return writeJSON(stdout, result)
+	}
+
+	record, found, err := review.Load(docPath)
+	if err != nil {
+		return err
+	}
+	if !found {
+		if fl.bool("require-approved") {
+			return &review.Error{
+				Code:    "REVIEW_RECORD_NOT_FOUND",
+				Path:    review.RecordPath(docPath),
+				Message: "this chapter has no reviewed reading record",
+				Hint:    "A formal reviewed delivery needs .deepread/review-record.json; a legacy v3 or margin bundle stays exportable without one.",
+			}
+		}
+		return writeJSON(stdout, reviewStatusReport{
+			DocPath: docPath, RecordPath: review.RecordPath(docPath), Present: false,
+			Missing: "the bundle has no reviewed reading record; legacy v3 and margin bundles are read unchanged",
+		})
+	}
+	docBytes, err := os.ReadFile(docPath)
+	if err != nil {
+		return err
+	}
+	manifest, _, err := bundle.LoadManifest(docPath, docBytes)
+	if err != nil {
+		return err
+	}
+	report, err := review.Validate(record, review.ValidateOptions{
+		Input: review.Input{
+			DocBytes:   docBytes,
+			Manifest:   manifest,
+			Blocks:     bundle.ExtractBlocks(docBytes, manifest),
+			ChapterDir: filepath.Dir(docPath),
+		},
+		RequireApproved: fl.bool("require-approved"),
+	})
+	if err != nil {
+		return err
+	}
+	return writeJSON(stdout, reviewStatusReport{
+		DocPath: docPath, RecordPath: review.RecordPath(docPath), Present: true, Report: report,
+	})
+}
+
 func runVerify(args []string, stdout io.Writer) error {
 	fl, err := parseFlags(args, map[string]flagKind{
 		"json":            flagBool,
@@ -1261,6 +1374,8 @@ func writeError(w io.Writer, err error) int {
 	var verification *export.VerificationError
 	var delivery *export.DeliveryValidationError
 	var unbound *export.UnboundClaimError
+	var reviewMany *review.Errors
+	var reviewOne *review.Error
 
 	body := errorBody{}
 	code := 1
@@ -1268,6 +1383,31 @@ func writeError(w io.Writer, err error) int {
 	case errors.As(err, &usage):
 		code = 2
 		body = errorBody{Code: "INVALID_ARGS", Message: usage.message}
+	case errors.As(err, &reviewMany):
+		code = 3
+		issues := make([]export.VerifyIssue, 0, len(reviewMany.Errors))
+		for _, item := range reviewMany.Errors {
+			issues = append(issues, export.VerifyIssue{Code: item.Code, ID: item.Path, Message: item.Message, Hint: item.Hint})
+		}
+		body = errorBody{
+			Code:    reviewMany.ErrorCode(),
+			Message: reviewMany.Error(),
+			Hint:    firstReviewHint(reviewMany.Errors),
+			Issues:  issues,
+		}
+	case errors.As(err, &reviewOne):
+		code = 3
+		issues := make([]export.VerifyIssue, 0, len(reviewOne.Details))
+		body = errorBody{
+			Code:    reviewOne.Code,
+			Path:    reviewOne.Path,
+			Message: reviewOne.Message,
+			Hint:    reviewOne.Hint,
+			Issues:  issues,
+		}
+		for _, detail := range reviewOne.Details {
+			body.Issues = append(body.Issues, export.VerifyIssue{Code: reviewOne.Code, Message: detail})
+		}
 	case errors.As(err, &verification):
 		code = 3
 		body = errorBody{Code: verification.Code, Message: verification.Message, Hint: verification.Hint, Issues: verification.Issues}
@@ -1413,4 +1553,14 @@ func writeError(w io.Writer, err error) int {
 	}
 	fmt.Fprintf(w, "%s\n", data)
 	return code
+}
+
+// firstReviewHint returns the first actionable hint of an aggregated rejection.
+func firstReviewHint(items []*review.Error) string {
+	for _, item := range items {
+		if strings.TrimSpace(item.Hint) != "" {
+			return item.Hint
+		}
+	}
+	return "Repair each reviewed-reading rejection and re-run `deepread review compile`."
 }

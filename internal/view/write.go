@@ -21,6 +21,17 @@ type WriteOptions struct {
 	Model          string
 	Request        string
 	Now            time.Time
+	// FormalDelivery applies the publication gate (ValidateForDelivery) instead
+	// of the write-time strict-editorial heuristics. The reviewed-record
+	// compiler sets it so a claim module is judged by the delivery rules rather
+	// than by the prose-wrapper heuristic intended for host-authored modules.
+	FormalDelivery bool
+	// TargetLang overrides the bundle's recorded target language for this
+	// write, so the reviewed-record compiler can commit an English source-language
+	// sidecar without tripping the target-language canvas rule.
+	TargetLang string
+	// Mode overrides the bundle's recorded reading mode for this write.
+	Mode string
 }
 
 // WriteResult summarizes a committed v3 view.
@@ -77,8 +88,15 @@ func Write(docPath string, opts WriteOptions) (WriteResult, error) {
 		if reader != nil {
 			targetLang, mode = reader.TargetLang, reader.Mode
 		}
+		if opts.TargetLang != "" {
+			targetLang = opts.TargetLang
+		}
+		if opts.Mode != "" {
+			mode = opts.Mode
+		}
 		validated, err := ValidateWithOptions(docPath, docBytes, SplitStatementStrings(opts.StatementsText), opts.Sources, ValidateOptions{
 			Profile: profile, TargetLang: targetLang, Mode: mode, StrictEditorial: true,
+			FormalDelivery: opts.FormalDelivery,
 		})
 		if err != nil {
 			return err
